@@ -107,7 +107,7 @@ func (active *mobileSubscription) toolFacts(event v4MobileFact, send func(mobile
 		active.toolBytes -= len(input)
 		state.call.Input = nil
 		active.tools[key] = state
-		if send != nil {
+		if send != nil && (active.questions == nil || state.call.Name != mobileQuestionTool) {
 			return send(mobileNotification{"2.0", "event/tool:started", mobileToolNotice{
 				SessionID: active.SessionID, CallID: mobileToolID(active.v4MobileTarget, event.RequestID, event.CallID),
 				Name: state.call.Name, Input: string(input),
@@ -138,7 +138,7 @@ func (active *mobileSubscription) toolFacts(event v4MobileFact, send func(mobile
 			active.toolBytes -= len(state.call.Input)
 			state.call.Input = nil
 			active.tools[key] = state
-			if send != nil {
+			if send != nil && (active.questions == nil || state.call.Name != mobileQuestionTool) {
 				method := "event/tool:completed"
 				params := mobileToolNotice{SessionID: active.SessionID, CallID: mobileToolID(active.v4MobileTarget, event.RequestID, result.CallID), Name: state.call.Name}
 				if result.IsError != nil && *result.IsError {

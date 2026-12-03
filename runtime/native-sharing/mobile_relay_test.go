@@ -190,9 +190,9 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 
 			pair := mobileFixturePair
 			if updated {
-				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1"`, 1)
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1"`, 1)
 			} else if unrestrictedControls {
-				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1"`, 1)
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1"`, 1)
 			}
 			if name == "other key" {
 				pair = strings.Replace(pair, "D6po", "A6po", 1)
@@ -205,7 +205,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				if updated {
 					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1"]}}`
 				} else if unrestrictedControls {
-					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1"]}}`
+					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1"]}}`
 				}
 				if reply := read(); reply != want {
 					t.Fatalf("unexpected pair reply %s", reply)
@@ -264,7 +264,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				wantFeatures := mobileCapabilities{
 					history: name == "updated Nano", groupWorktrees: name == "updated Nano", mergeCatalog: updated,
 					cancel: unrestrictedControls || name == "updated Nano", steer: unrestrictedControls,
-					approvals: approvals,
+					approvals: approvals, questions: approvals,
 				}
 				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(nativeRead, writable, restricted, wantFeatures).Capabilities) {
 					t.Fatalf("unexpected authenticated ping: %+v %v", ping, err)
@@ -425,6 +425,11 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						t.Fatalf("unnegotiated approval reached the backend: %s", wire)
 					}
 				}
+				var ask mobileResponse
+				if wire := call(22, "ask_cancel", `{"sessionId":"session-fixture","askId":"unseen"}`); json.Unmarshal(wire, &ask) != nil || ask.Result != nil || ask.Error == nil ||
+					(!approvals && ask.Error.Code != -32601) || (approvals && ask.Error.Message != errMobileQuestionMissing.Error()) {
+					t.Fatalf("question command crossed its capability or pending card: %s", wire)
+				}
 				if restricted {
 					policyRevoked.Store(true)
 					send(15, "workspace.list", `{}`)
@@ -517,7 +522,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 		reply = strings.Replace(reply, `"session.input_lookup"`, `"session.input_lookup","session.stop"`, 1)
 	}
 	if name == "updated Nano" || name == "updated unrestricted" {
-		reply = strings.Replace(reply, `"session.stop"`, `"session.stop","session.attach.mobile.approvals"`, 1)
+		reply = strings.Replace(reply, `"session.stop"`, `"session.stop","session.attach.mobile.approvals","session.attach.mobile.questions"`, 1)
 	}
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
@@ -591,6 +596,10 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 				}
 			}
 			result = `{"items":[],"through":29,"nextAfter":29,"done":true,"historySource":"live_owner","execution":"idle"}`
+		case name == "updated unrestricted" && request.Method == "session.methods" && request.Params.SessionID == "session-fixture":
+			result = `{"methods":[{"name":"session.question.pending","mutating":false},{"name":"session.question.respond","mutating":true}]}`
+		case name == "updated unrestricted" && request.Method == "session.question.pending" && request.Params.SessionID == "session-fixture" && request.Params.BranchID == "branch-fixture":
+			result = `{"branchId":"branch-fixture","through":29,"batches":[],"next":null}`
 		case name == "updated unrestricted" && !approvalSettled && request.Method == "approval.respond" && request.Params.SessionID == "session-fixture" &&
 			request.Params.BranchID == "branch-fixture" && request.Params.RequestID == "ask-fixture" && request.Params.Decision == "allow":
 			approvalSettled = true

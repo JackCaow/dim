@@ -237,7 +237,7 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 		}
 		reply, err := b.loadSession(ctx, mobileLoadParams{
 			SessionID: created.SessionID, ProjectID: target.WorkspaceID, IncludeTarget: true,
-		}, 50)
+		}, 50, false)
 		if err != nil || reply.BranchID == "" || b.inputAuthorize(ctx) != nil {
 			return record.reply(record.ID), nil
 		}

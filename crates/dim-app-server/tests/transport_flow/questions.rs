@@ -268,6 +268,19 @@ async fn a_client_answers_a_waiting_question_through_rpc() {
     let server = launch_questions(&store).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let sid = session(&mut client, true).await;
+    let mut mobile = Client::new_version(&server, false, 4).await;
+    assert!(
+        mobile
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.attach.mobile.questions"))
+    );
+    assert_ok(
+        &mobile
+            .rpc("session.attach", json!({"sessionId":sid,"mobile":true}))
+            .await,
+    );
     let methods = client
         .rpc("session.methods", json!({"sessionId":sid}))
         .await;
@@ -301,6 +314,18 @@ async fn a_client_answers_a_waiting_question_through_rpc() {
     let call_id = call["id"].as_str().unwrap().to_owned();
     let request_id = request(&asked);
     let call_sequence = asked["event"]["sequence"].as_u64().unwrap();
+    loop {
+        let notice = mobile.notice("session.mobile.event").await;
+        let event = &notice["params"]["event"];
+        if event["sequence"] == call_sequence {
+            assert_eq!(event["kind"], "tool_calls");
+            assert_eq!(event["dispatched"], true);
+            assert_eq!(&event["calls"][0], call);
+            break;
+        }
+        assert!(event["sequence"].as_u64().unwrap() < call_sequence);
+        assert_ne!(event["kind"], "incomplete");
+    }
     waiting(&mut client, &sid, &request_id, &call_id).await;
 
     let pending = client
@@ -474,6 +499,20 @@ async fn a_client_answers_a_waiting_question_through_rpc() {
             "structuredContent": {"answers":[{"questionId":"1","selected":["SQLite"]}],"declined":false}
         })
     );
+    loop {
+        let notice = mobile.notice("session.mobile.event").await;
+        let event = &notice["params"]["event"];
+        assert_ne!(event["kind"], "incomplete", "{event}");
+        if event["kind"] == "tool_results" {
+            assert_eq!(event["callEventId"], asked["event"]["id"]);
+            assert_eq!(event["results"][0]["callId"], call_id);
+            assert_eq!(
+                event["results"][0]["structuredContent"],
+                data["results"][0]["result"]["structuredContent"]
+            );
+            break;
+        }
+    }
     assert_ok(
         &client
             .rpc("session.idle", json!({"sessionId":sid,"branchId":"main"}))

@@ -1,6 +1,7 @@
 //! The local mobile adapter sees display facts, without ambient runtime input,
 //! native resource handles, or arbitrary event payloads.
 use dim_agent_capabilities::workspace_tools::files::inline_text_read_display_fields;
+use dim_agent_questions::{QuestionToolInput, QuestionToolOutput};
 use dim_agent_runtime::{
     QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec,
     TimelineQuery, TimelineQueryReply, TimelineQueryScope,
@@ -9,7 +10,7 @@ use dim_agent_types::{
     AgentEvent, ContentBlock, EventKind, InputMessageData, JsonObject, MessagePart, ToolCall,
     ToolContent, ToolResult, TurnOutcome, markup::runtime_context,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Serialize)]
@@ -107,6 +108,22 @@ impl MobileToolResult {
             {
                 Some(fields.clone())
             }
+            Some(fields)
+                if QuestionToolOutput::deserialize(Value::Object(fields.clone())).is_ok_and(
+                    |output| {
+                        output.answers.iter().all(|answer| {
+                            portable_tool_text(&answer.question_id)
+                                && answer
+                                    .selected
+                                    .iter()
+                                    .all(|label| portable_tool_text(label))
+                                && answer.custom.as_deref().is_none_or(portable_tool_text)
+                        })
+                    },
+                ) =>
+            {
+                Some(fields.clone())
+            }
             Some(fields) => Some(inline_text_read_display_fields(fields)?),
             None => None,
         };
@@ -173,6 +190,11 @@ fn portable_tool_value(value: &Value) -> bool {
 
 fn portable_tool_calls(request_id: &str, calls: &[ToolCall], dispatched: bool) -> MobileFact {
     if calls.iter().all(|call| {
+        if call.name == "ask_user"
+            && QuestionToolInput::deserialize(Value::Object(call.input.clone())).is_ok()
+        {
+            return true;
+        }
         let fields: &[_] = match call.name.as_str() {
             "read" => &["path", "encoding"],
             "exec" => &["command", "title", "cwd"],

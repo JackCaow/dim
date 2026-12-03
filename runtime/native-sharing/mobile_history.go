@@ -158,6 +158,7 @@ type mobileSubscription struct {
 	tools        map[mobileToolKey]mobileToolProgress
 	toolBytes    int
 	approvals    map[string]v4MobileApprovalRef
+	questions    *mobileQuestionState
 }
 
 func readMobileLoad(raw json.RawMessage, older bool) (mobileLoadParams, int, error) {
@@ -467,10 +468,10 @@ func (b *mobileBusiness) load(ctx context.Context, raw json.RawMessage) (mobileL
 			return mobileLoadReply{}, errMobileHistoryAuthorization
 		}
 	}
-	return b.loadSession(ctx, params, limit)
+	return b.loadSession(ctx, params, limit, b.features.questions)
 }
 
-func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParams, limit int) (mobileLoadReply, error) {
+func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParams, limit int, recoverQuestions bool) (mobileLoadReply, error) {
 	page, err := b.directory.sessions(ctx, v4CatalogParams{
 		mobileCatalogWindow: mobileCatalogWindow{Limit: 1},
 		SessionIDs:          []string{params.SessionID}, WithACPSessions: true, WithAutomation: true,
@@ -540,6 +541,12 @@ func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParam
 	}
 	if *cursor.through < *attached.DefaultBranch.Sequence {
 		return mobileLoadReply{}, errMobileHistoryIncomplete
+	}
+	if recoverQuestions {
+		candidate.questions, err = b.readQuestions(ctx, target, *cursor.through)
+		if err != nil {
+			return mobileLoadReply{}, err
+		}
 	}
 	if b.active != nil && b.active.SessionID != params.SessionID {
 		if err := b.detach(ctx, b.active.SessionID); err != nil {
@@ -640,6 +647,21 @@ func (b *mobileBusiness) flushNotices(send func(mobileNotification) error) error
 	if active == nil {
 		return nil
 	}
+	if active.questions != nil && active.questions.replay {
+		for _, notice := range b.notices {
+			if notice.approval == nil && notice.v4MobileTarget == active.v4MobileTarget {
+				if err := active.questionFacts(notice.Fact, nil); err != nil {
+					return err
+				}
+			}
+		}
+		active.questions.replay = false
+		for _, card := range active.questions.cards {
+			if err := send(card.requested(active.SessionID)); err != nil {
+				return err
+			}
+		}
+	}
 	for _, notice := range b.notices {
 		if notice.approval != nil {
 			if notice.SessionID == active.SessionID {
@@ -653,6 +675,11 @@ func (b *mobileBusiness) flushNotices(send func(mobileNotification) error) error
 			continue
 		}
 		event := notice.Fact
+		if active.questions != nil {
+			if err := active.questionFacts(event, send); err != nil {
+				return err
+			}
+		}
 		if event.Sequence <= *active.history.through || (event.Sequence == active.lastSequence && event.ID == active.lastID) {
 			continue
 		}

@@ -78,10 +78,10 @@ struct Question {
     allow_custom: bool,
 }
 
-/// The tool input as the model writes it (A.1).
+/// The `ask_user` input as the model writes it (A.1).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub struct QuestionToolInput {
     questions: Vec<QuestionInput>,
 }
 #[derive(Deserialize)]
@@ -109,7 +109,7 @@ struct OptionInput {
 
 /// Checks the tool input; the error is the reason the model reads.
 fn parse(input: serde_json::Map<String, Value>) -> Result<Vec<Question>, String> {
-    let input: Input =
+    let input: QuestionToolInput =
         serde_json::from_value(Value::Object(input)).map_err(|error| error.to_string())?;
     if !(1..=MAX_QUESTIONS).contains(&input.questions.len()) {
         return Err(format!(
@@ -166,23 +166,27 @@ fn parse(input: serde_json::Map<String, Value>) -> Result<Vec<Question>, String>
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Answer {
-    question_id: String,
-    selected: Vec<String>,
+pub struct QuestionAnswer {
+    pub question_id: String,
+    pub selected: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    custom: Option<String>,
+    pub custom: Option<String>,
 }
 
 /// The output `respond` hands to a waiting call; also its `structuredContent`.
-#[derive(Serialize)]
-struct Answered {
-    answers: Vec<Answer>,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionToolOutput {
+    pub answers: Vec<QuestionAnswer>,
     declined: bool,
 }
 
 /// Checks `answers` against the call's questions (A.3) and returns them in
 /// question order; the error is the `invalid_params` reason.
-fn check(questions: &[Question], mut answers: Vec<Answer>) -> Result<Vec<Answer>, String> {
+fn check(
+    questions: &[Question],
+    mut answers: Vec<QuestionAnswer>,
+) -> Result<Vec<QuestionAnswer>, String> {
     if let Some(unknown) = answers
         .iter()
         .find(|answer| !questions.iter().any(|q| q.id == answer.question_id))
@@ -234,7 +238,7 @@ fn check(questions: &[Question], mut answers: Vec<Answer>) -> Result<Vec<Answer>
 }
 
 /// The `ToolResult` of an answered or declined call (A.1).
-fn result(questions: &[Question], answered: Answered) -> ToolResult {
+fn result(questions: &[Question], answered: QuestionToolOutput) -> ToolResult {
     let content = if answered.declined {
         DECLINED.to_owned()
     } else {
@@ -261,7 +265,7 @@ fn result(questions: &[Question], answered: Answered) -> ToolResult {
         text
     };
     let Ok(Value::Object(structured)) = serde_json::to_value(&answered) else {
-        unreachable!("Answered serializes to an object")
+        unreachable!("QuestionToolOutput serializes to an object")
     };
     ToolResult {
         structured_content: Some(structured),
@@ -273,7 +277,7 @@ struct Waiter {
     started_at: u64,
     publication: Option<ToolCallPublication>,
     questions: Arc<[Question]>,
-    sender: oneshot::Sender<Answered>,
+    sender: oneshot::Sender<QuestionToolOutput>,
 }
 
 #[derive(Default)]
@@ -293,7 +297,7 @@ struct Claim {
     /// call id.
     key: (String, String, String),
     questions: Arc<[Question]>,
-    answer: Mutex<Option<oneshot::Receiver<Answered>>>,
+    answer: Mutex<Option<oneshot::Receiver<QuestionToolOutput>>>,
     waiters: Arc<Mutex<Waiters>>,
 }
 
@@ -485,7 +489,7 @@ impl Questions {
             /// The `request_id` of the call's `step/tool-call`.
             request_id: String,
             call_id: String,
-            answers: Option<Vec<Answer>>,
+            answers: Option<Vec<QuestionAnswer>>,
             #[serde(default)]
             declined: bool,
         }
@@ -507,11 +511,11 @@ impl Questions {
             )
         })?;
         let answered = match answers {
-            Some(answers) => Answered {
+            Some(answers) => QuestionToolOutput {
                 answers: check(&waiter.questions, answers).map_err(RpcError::invalid)?,
                 declined: false,
             },
-            None => Answered {
+            None => QuestionToolOutput {
                 answers: Vec::new(),
                 declined: true,
             },

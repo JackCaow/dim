@@ -779,6 +779,8 @@ async fn run_connection(
                                                     features.push("session.history.mobile.forward");
                                                     features
                                                         .push("session.attach.mobile.approvals");
+                                                    features
+                                                        .push("session.attach.mobile.questions");
                                                 }
                                             }
                                         }
