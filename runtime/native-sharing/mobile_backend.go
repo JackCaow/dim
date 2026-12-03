@@ -15,10 +15,11 @@ import (
 const mobileBackendVersion = 4
 
 type mobileBackend struct {
-	conn       io.ReadWriteCloser
-	frames     *bufio.Scanner
-	mobileRead bool
-	modelQuery bool
+	conn        io.ReadWriteCloser
+	frames      *bufio.Scanner
+	mobileRead  bool
+	modelQuery  bool
+	mobileInput bool
 }
 
 type mobileBackendPipe struct {
@@ -124,10 +125,13 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 		return nil, ctx.Err()
 	}
 	ready = true
+	canRead := mobileBackendCanRead(reply.Result.Features)
 	return &mobileBackend{
 		conn: conn, frames: reader,
-		mobileRead: mobileBackendCanRead(reply.Result.Features),
+		mobileRead: canRead,
 		modelQuery: slices.Contains(reply.Result.Features, mobileModelQuery),
+		mobileInput: canRead && slices.Contains(reply.Result.Features, "session.create") &&
+			slices.Contains(reply.Result.Features, "session.submit") && slices.Contains(reply.Result.Features, "session.input_lookup"),
 	}, nil
 }
 

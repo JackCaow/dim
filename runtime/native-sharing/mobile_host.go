@@ -34,6 +34,25 @@ func mountMobileHostTicket(lifetime, startup context.Context, dir, endpoint, own
 	if err != nil {
 		return err
 	}
+	authorize := func(ctx context.Context, admitted bool) error {
+		check, cancel := context.WithTimeout(ctx, accountCheckTimeout)
+		defer cancel()
+		receiver, err := currentHostReceiver(check, dir, owner, t, login, admitted)
+		if err != nil {
+			return err
+		}
+		if receiver != accountReceiverMobile {
+			return errors.New("mobile ticket receiver changed")
+		}
+		return nil
+	}
+	if t.ClientPolicy == nil {
+		store := newMobileInputStore(dir, t)
+		mobile.input = &store
+		mobile.inputAuthorize = func(ctx context.Context) error {
+			return authorize(ctx, true)
+		}
+	}
 	ctx, stop := context.WithCancel(lifetime)
 	link := &linkHost{stop: stop, done: make(chan struct{})}
 	peer := accountPeer{link: link, mobile: mobile, owner: owner, computer: t.ComputerID, generation: t.Generation, clientID: t.ClientDeviceID, ticket: t.ID, expires: t.ExpiresAt}
@@ -46,14 +65,7 @@ func mountMobileHostTicket(lifetime, startup context.Context, dir, endpoint, own
 		defer close(link.done)
 		defer stop()
 		link.err = mobile.serve(ctx, func(ctx context.Context) error {
-			receiver, err := currentHostReceiver(ctx, dir, owner, t, login)
-			if err != nil {
-				return err
-			}
-			if receiver != accountReceiverMobile {
-				return errors.New("mobile ticket receiver changed")
-			}
-			return nil
+			return authorize(ctx, false)
 		}, checkPolicy, mobileBackendDialer(ctx, endpoint), func(firstPing func() error) error {
 			return peers.promote(t.AuthorizedClientID, peer, firstPing)
 		})

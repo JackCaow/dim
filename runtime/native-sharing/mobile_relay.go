@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,11 +32,15 @@ const (
 )
 
 type mobileRelay struct {
-	ticket   accountTicket
-	socket   *websocket.Conn
-	key      cipher.AEAD
-	attached atomic.Bool
-	writeMu  sync.Mutex
+	ticket         accountTicket
+	socket         *websocket.Conn
+	key            cipher.AEAD
+	attached       atomic.Bool
+	writeMu        sync.Mutex
+	input          *mobileInputStore
+	inputAuthorize func(context.Context) error
+	paired         bool
+	pairedInput    bool
 }
 
 // The relay dial precedes Manager readiness. Mounting the relay does not attach a business connection.
@@ -120,7 +125,8 @@ func (r *mobileRelay) pair(data []byte) error {
 		return errors.New("expected a mobile RCP pairing request")
 	}
 	var params struct {
-		PublicKey string `json:"publicKey"`
+		PublicKey    string   `json:"publicKey"`
+		Capabilities []string `json:"capabilities"`
 	}
 	if json.Unmarshal(request.Params, &params) != nil {
 		return errors.New("invalid mobile RCP pairing request")
@@ -132,9 +138,18 @@ func (r *mobileRelay) pair(data []byte) error {
 	if r.attached.Load() {
 		return nil
 	}
-	return r.write(mobileResponse{Version: "2.0", ID: request.ID, Result: struct {
-		OK bool `json:"ok"`
-	}{true}}, r.ticket.ExpiresAt)
+	if !r.paired {
+		r.paired = true
+		r.pairedInput = r.input != nil && slices.Contains(params.Capabilities, mobileInputCapability)
+	}
+	result := struct {
+		OK           bool     `json:"ok"`
+		Capabilities []string `json:"capabilities,omitempty"`
+	}{OK: true}
+	if r.pairedInput {
+		result.Capabilities = []string{mobileInputCapability}
+	}
+	return r.write(mobileResponse{Version: "2.0", ID: request.ID, Result: result}, r.ticket.ExpiresAt)
 }
 
 // The backend connection stays live until the relay closes. It opens only after the ticket's
@@ -221,7 +236,11 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		if err != nil {
 			return err
 		}
-		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead)}
+		var input *mobileInputStore
+		if r.pairedInput && backend.mobileInput && checkPolicy == nil {
+			input = r.input
+		}
+		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil)}
 		if err := confirm(func() error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -247,7 +266,7 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		}); err != nil {
 			return err
 		}
-		return r.serveBusiness(ctx, backend, backendFrames, backendClosed, checkPolicy, eligibility)
+		return r.serveBusiness(ctx, backend, backendFrames, backendClosed, checkPolicy, eligibility, input)
 	}
 }
 

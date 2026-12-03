@@ -1051,7 +1051,7 @@ async function mobilePeer({ ticket, privateKey, clientPublicKey }) {
     await once(ws, 'open', { signal: AbortSignal.timeout(5000) });
     const pair = response();
     ws.send(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'rcp.pair', params: {
-      publicKey: clientPublicKey, capabilities: ['input_accepted_v1', 'host_message_chunks_v1'],
+      publicKey: clientPublicKey, capabilities: ['host_message_chunks_v1'],
     } }));
     assert.deepEqual(await pair, { jsonrpc: '2.0', id: 0, result: { ok: true } });
   } catch (error) {
@@ -1059,12 +1059,12 @@ async function mobilePeer({ ticket, privateKey, clientPublicKey }) {
     throw error;
   }
   let id = 0;
-  return { ws, closed, ticket, async call(method) {
+  return { ws, closed, ticket, async call(method, params = {}) {
     const reply = response();
     const nonce = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', key, nonce);
     ws.send(Buffer.concat([Buffer.from([0, 0, 0, 12]), nonce, cipher.update(JSON.stringify({
-      jsonrpc: '2.0', id: ++id, method, params: {},
+      jsonrpc: '2.0', id: ++id, method, params,
     })), cipher.final(), cipher.getAuthTag()]));
     const result = await reply;
     assert.equal(result.id, id);

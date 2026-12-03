@@ -14,6 +14,8 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 	t.Cleanup(func() { conn.Close(); native.Close() })
 	frames := make(chan mobileBackendMessage)
 	business := mobileBusiness{reader: frames, writer: json.NewEncoder(conn), closer: conn, mobileRead: true}
+	store := newMobileInputStore(t.TempDir(), accountTicket{Generation: "fixture"})
+	business.input = &store
 	business.directory.call = business.call
 	workspace := filepath.Join(t.TempDir(), "project")
 	go func() {

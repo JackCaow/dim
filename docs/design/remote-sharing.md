@@ -160,7 +160,9 @@ dim-sharing（本机共享进程）
 
 受限策略通过管理服务控制连接的 `supportedClientPolicies` 逐项声明。声明要求宿主显式启用策略、当前账号的官方 OAuth 所有者支持资格查询，以及本地 v4 提供会话读取和可选模型查询。票据须属于当前 iOS 授权，并匹配宿主账号的 issuer 和 subject。宿主在挂载前与首次业务 ping 确认前查询资格。Android 和原生接收器拒绝携带 iOS 策略的票据。
 
-受限连接在每次业务请求前重新查询资格。两次业务请求间隔达到 15 秒时，订阅也会重新核对资格。查询失败或策略收回会关闭对应连接。模型目录只投影当前官方 Provider 中获准且可选的模型。同会话的历史和订阅可继续读取。手机提交保持只读拒绝，后续写入需由模型执行所有者对实际采用的模型做授权检查。这条流程使用 [OAuth 所有者的私有进程接口](../../crates/dim-oauth/docs/runtime-contract.md#private-ios-eligibility) 和 [App Server v4 可选模型查询](appserver/provider-management.md)，沿用各自现有接口。
+受限连接在每次业务请求前重新查询资格。两次业务请求间隔达到 15 秒时，订阅也会重新核对资格。查询失败或策略收回会关闭对应连接。模型目录只投影当前官方 Provider 中获准且可选的模型。同会话的历史和订阅可继续读取。受限连接保持只读，写入需由模型执行所有者对实际采用的模型做授权检查。这条流程使用 [OAuth 所有者的私有进程接口](../../crates/dim-oauth/docs/runtime-contract.md#private-ios-eligibility) 和 [App Server v4 可选模型查询](appserver/provider-management.md)，沿用各自现有接口。
+
+无策略连接可按 [手机协议转换](research/mobile-appserver-protocol.md#4-输入回执和不能转换的成功回复) 协商增强发送。宿主在派发新建或输入前重新核对已准入通道对应的授权代次和账号。在已经完成对端校验的通道上，此检查针对当前授予的授权。票据过期仍阻止用该票据打开新通道。
 
 ### 4.3 两层职责
 

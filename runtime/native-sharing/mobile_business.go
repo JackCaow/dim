@@ -35,20 +35,22 @@ type mobileSocketFrame struct {
 }
 
 type mobileBusiness struct {
-	reader      <-chan mobileBackendMessage
-	writer      *json.Encoder
-	closer      io.Closer
-	requestID   uint64
-	directory   mobileDirectory
-	mobileRead  bool
-	modelQuery  bool
-	eligibility *accountIOSEligibility
-	endpointID  string
-	active      *mobileSubscription
-	attaching   string
-	notices     []v4MobileNotice
-	noticeBytes int
-	noticeErr   error
+	reader         <-chan mobileBackendMessage
+	writer         *json.Encoder
+	closer         io.Closer
+	requestID      uint64
+	directory      mobileDirectory
+	mobileRead     bool
+	modelQuery     bool
+	input          *mobileInputStore
+	inputAuthorize func(context.Context) error
+	eligibility    *accountIOSEligibility
+	endpointID     string
+	active         *mobileSubscription
+	attaching      string
+	notices        []v4MobileNotice
+	noticeBytes    int
+	noticeErr      error
 }
 
 var (
@@ -57,7 +59,23 @@ var (
 	errMobileBackendRejected      = errors.New("The App Server rejected the read. Refresh and try again.")
 )
 
-func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage, backendClosed <-chan struct{}, checkPolicy mobilePolicyCheck, eligibility accountIOSEligibility) error {
+type mobileBackendError struct {
+	Code int `json:"code"`
+	Data struct {
+		Kind string `json:"appError"`
+	} `json:"data"`
+}
+
+func (e *mobileBackendError) Error() string { return e.Unwrap().Error() }
+
+func (e *mobileBackendError) Unwrap() error {
+	if e.Code == -32602 {
+		return errMobileBackendInvalidParams
+	}
+	return errMobileBackendRejected
+}
+
+func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage, backendClosed <-chan struct{}, checkPolicy mobilePolicyCheck, eligibility accountIOSEligibility, input *mobileInputStore) error {
 	if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
 		return err
 	}
@@ -93,7 +111,7 @@ func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend,
 						return
 					default:
 					}
-					reply := mobileResponse{Version: "2.0", ID: frame.request.ID, Result: mobileBusinessPing(backend.mobileRead)}
+					reply := mobileResponse{Version: "2.0", ID: frame.request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil)}
 					if err := r.write(reply, time.Time{}); err != nil {
 						return
 					}
@@ -113,6 +131,7 @@ func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend,
 	business := mobileBusiness{
 		reader: serverFrames, writer: json.NewEncoder(backend.conn), closer: backend.conn, requestID: 1,
 		mobileRead: backend.mobileRead, modelQuery: backend.modelQuery, endpointID: "native-" + r.ticket.ComputerID,
+		input: input, inputAuthorize: r.inputAuthorize,
 	}
 	business.directory.call = business.call
 	var refresh <-chan time.Time
@@ -212,16 +231,11 @@ func (b *mobileBusiness) call(ctx context.Context, method string, params, result
 				return errMobileBackendRead
 			}
 			if len(message.Error) != 0 {
-				var failure struct {
-					Code int `json:"code"`
-				}
+				var failure mobileBackendError
 				if len(message.Result) != 0 || json.Unmarshal(message.Error, &failure) != nil || failure.Code == 0 {
 					return errMobileBackendRead
 				}
-				if failure.Code == -32602 {
-					return errMobileBackendInvalidParams
-				}
-				return errMobileBackendRejected
+				return &failure
 			}
 			if len(message.Result) == 0 || string(message.Result) == "null" {
 				return errMobileBackendRead
@@ -258,6 +272,14 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 		} else {
 			reply.Result, err = b.loadOlder(read, request.Params)
 		}
+	case "session.send_input", "session.send_status":
+		if b.input == nil {
+			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
+		} else if request.Method == "session.send_input" {
+			reply.Result, err = b.sendInput(read, request.Params)
+		} else {
+			reply.Result, err = b.sendStatus(read, request.Params)
+		}
 	case "submit", "session.create_and_submit", "session.steer":
 		reply.Error = &mobileError{Code: -32602, Message: "This host is available for read-only mobile access. The message was not sent."}
 	default:
@@ -265,8 +287,8 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 	}
 	if err != nil {
 		reply.Result = nil
-		if errors.Is(err, errMobileDirectoryParams) {
-			reply.Error = &mobileError{Code: -32602, Message: errMobileDirectoryParams.Error()}
+		if errors.Is(err, errMobileDirectoryParams) || errors.Is(err, errMobileInputParams) {
+			reply.Error = &mobileError{Code: -32602, Message: err.Error()}
 		} else {
 			reply.Error = &mobileError{Code: -32000, Message: err.Error()}
 		}
@@ -281,7 +303,7 @@ type mobilePing struct {
 	Capabilities    []string `json:"capabilities"`
 }
 
-func mobileBusinessPing(read bool) mobilePing {
+func mobileBusinessPing(read, input bool) mobilePing {
 	capabilities := []string{"dim.app-server.v4"}
 	if read {
 		capabilities = append(capabilities,
@@ -289,6 +311,9 @@ func mobileBusinessPing(read bool) mobilePing {
 			"workspace_terminal_sessions_v1", "session_catalog_page_v1",
 			"session_load_summary_v1",
 		)
+	}
+	if input {
+		capabilities = append(capabilities, mobileInputCapability)
 	}
 	return mobilePing{true, time.Now().UnixMilli(), mobileRCPVersion, capabilities}
 }

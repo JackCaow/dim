@@ -359,6 +359,7 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 				return result, keyErr
 			}
 			op.AuthorizedClientID, op.Generation = credential.AuthorizedClientID, credential.Generation
+			op.Admitted = credential.Admitted
 			result.receiver, err = op.hostReceiver(ctx, key, *credential.Ticket)
 			if err == nil && result.receiver == accountReceiverMobile && !st.MobileEnabled {
 				err = errors.New("mobile account receiver is disabled")
