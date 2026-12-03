@@ -155,12 +155,10 @@ func accountCredential(ctx context.Context, dir string, op accountOperation) (rc
 	if !validSegment(ticket.ID) || ticket.AccountID == "" || ticket.ComputerID != op.ComputerID || ticket.AuthorizedClientID == "" || op.AuthorizedClientID != "" && ticket.AuthorizedClientID != op.AuthorizedClientID || ticket.Generation != op.Generation || !time.Now().Before(ticket.ExpiresAt) || len(ticket.ClientPolicy) > 0 && string(ticket.ClientPolicy) != "null" {
 		return empty, errors.New("invalid or expired connection ticket")
 	}
-	base, err := url.Parse(ticket.Relay)
-	if err != nil || base.User != nil || base.Hostname() == "" || base.RawQuery != "" || base.Fragment != "" || !(base.Scheme == "wss" || base.Scheme == "ws" && net.ParseIP(base.Hostname()).IsLoopback()) {
-		return empty, errors.New("invalid ticket relay address")
+	address, err := ticket.relayAddress(role)
+	if err != nil {
+		return empty, err
 	}
-	address := base.JoinPath("connect", ticket.ID)
-	address.RawQuery = url.Values{"ticket": {ticket.ID}, "role": {role}}.Encode()
 	remote, err := ecdh.X25519().NewPublicKey(peer)
 	if err != nil {
 		return empty, errors.New("invalid remote device key")
@@ -170,7 +168,17 @@ func accountCredential(ctx context.Context, dir string, op accountOperation) (rc
 	}
 	binding, _ := json.Marshal([]string{ticket.AccountID, ticket.ComputerID, ticket.AuthorizedClientID, ticket.Generation, ticket.ID})
 	digest := sha256.Sum256(binding)
-	return rcp.Credentials{Role: role, Address: address.String(), GrantID: op.Generation, Binding: digest[:], PrivateKey: key.Bytes(), PeerKey: peer, ExpiresAt: ticket.ExpiresAt}, nil
+	return rcp.Credentials{Role: role, Address: address, GrantID: op.Generation, Binding: digest[:], PrivateKey: key.Bytes(), PeerKey: peer, ExpiresAt: ticket.ExpiresAt}, nil
+}
+
+func (t accountTicket) relayAddress(role string) (string, error) {
+	base, err := url.Parse(t.Relay)
+	if err != nil || base.User != nil || base.Hostname() == "" || base.RawQuery != "" || base.Fragment != "" || !(base.Scheme == "wss" || base.Scheme == "ws" && net.ParseIP(base.Hostname()).IsLoopback()) {
+		return "", errors.New("invalid ticket relay address")
+	}
+	address := base.JoinPath("connect", t.ID)
+	address.RawQuery = url.Values{"ticket": {t.ID}, "role": {role}}.Encode()
+	return address.String(), nil
 }
 
 type accountTarget struct {
