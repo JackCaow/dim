@@ -1,5 +1,11 @@
 # Rust 会话存储格式
 
+## #2446 v58：受限输入及拒绝结果
+
+v58 是只更新标记的格式决定 `(57, &[])`。`input/message` 可携带共享宿主验证过的 `ios_execution_policy`，`input/deleted` 可携带 `reason`。现有记录继续缺省这些字段。升级沿用原生准入事务，不扫描或改写业务行。v57 守护进程在打开 v58 时拒绝准入，保留数据。
+
+使用一次性 SQLite 库验证从 v57 升级后原提交仍可查询。以尚未完成 InputQueue 决策的受限输入重开服务，验证原 UUID 恢复、拒绝结果和后续普通请求的模型上下文。 [输入执行约束](../research/mobile-appserver-protocol.md#受限-ios-写入前件)
+
 ## #2417 v57：sessions.launch 幂等键
 
 v57 是格式决定 `(56, &["session_launch_keys"])`：新增 `session_launch_keys` 表，保存 `launchId`、请求指纹、Session id、生效 policy、worktree 回复、`published` 标记与 reservation 时间。创建 Session 的事务同时写入该行；用户删除 Session 会先把映射标为已发布再删除 Session 行，因此键回答 `session_closed`；回滚的创建删除未发布行。旧 v56 库原样升级，不扫描或重写业务行。

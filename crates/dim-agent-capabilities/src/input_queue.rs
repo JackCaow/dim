@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 enum Decision {
     Apply(String, InputMode),
     Delete(String, Option<InputMessageData>),
+    RejectExecution(String),
 }
 /// InputQueue's answer to one `input/withdraw`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +87,9 @@ struct QueueState {
 impl QueueState {
     fn step(&mut self, event: &AgentEvent) -> Vec<Decision> {
         match &event.kind {
+            EventKind::InputMessage(data) if data.ios_execution_policy.is_some() => {
+                vec![Decision::RejectExecution(event.id.clone())]
+            }
             EventKind::InputMessage(data) => self.input(
                 &event.id,
                 data.effective_mode(),

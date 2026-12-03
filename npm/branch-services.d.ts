@@ -725,6 +725,19 @@ export type InputBlock = { type: "raw"; text: string; key?: string | null; retir
 
 export type InputMode = "queue" | "steer" | "append"
 
+export type IosPolicyName = "ios_nano_v1" | "ios_store_v1"
+
+export type IosClientPolicy = {
+  name: IosPolicyName
+  issuer: string
+  subject: string
+}
+
+export type IosExecutionPolicy = {
+  owner: string
+  clientPolicy: IosClientPolicy
+}
+
 /**
  * The handover one input is addressed to: only the continuation of that
  * handover consumes it, and InputQueue deletes it otherwise.
@@ -739,6 +752,8 @@ export type InputMessageData = {
   user?: UserInput | null
   blocks?: InputBlock[]
   mode?: InputMode | null
+  /** Verified by the sharing host before handing this input to the branch. */
+  ios_execution_policy?: IosExecutionPolicy | null
   handover?: InputHandover | null
 }
 
@@ -1050,19 +1065,6 @@ export type ModelStartup = {
    * carries, so their serialization stays unchanged.
    */
   autoCompactWindowExplicit?: boolean
-}
-
-export type IosPolicyName = "ios_nano_v1" | "ios_store_v1"
-
-export type IosClientPolicy = {
-  name: IosPolicyName
-  issuer: string
-  subject: string
-}
-
-export type IosExecutionPolicy = {
-  owner: string
-  clientPolicy: IosClientPolicy
 }
 
 export type RequestMetadata = {

@@ -89,6 +89,12 @@ loss is uncertain too. Clients retain the Session handle and must not blindly
 resubmit. The native CLI exits with its uncertain-outcome guidance; this does
 not add automatic retry or recovery. See the [CLI submission contract](../../docs/design/cli-attachment-input.md#submission-rejection-and-cancellation).
 
+For a committed protected input, `session.input_lookup` returns its original
+`accepted` receipt and adds `executionRejection` once the input owner has
+published an execution rejection. `execution_authorization_unavailable`
+means the input was discarded before application. The receiver can retain
+its draft and show the recorded result under the original submission ID.
+
 ### Business settings
 
 SettingsService reads and updates generic `BusinessDocument` values with per-source

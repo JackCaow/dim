@@ -1870,6 +1870,7 @@ async fn restoring_pending_inputs_runs_each_queued_input_in_its_own_turn() {
             timeline
                 .append(
                     EventKind::InputDeleted(InputDeletedData {
+                        reason: None,
                         input_id: input.id.clone(),
                     })
                     .into(),

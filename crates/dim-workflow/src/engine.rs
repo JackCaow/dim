@@ -989,6 +989,7 @@ pub(crate) async fn execute(
         return;
     }
     let input = InputMessageData {
+        ios_execution_policy: None,
         submission_id: Some(submission_id.clone()),
         mode: Some(InputMode::Queue),
         blocks: vec![InputBlock::Raw {
@@ -2228,6 +2229,7 @@ pub async fn report(shared: &Shared, run_id: &str) {
             return;
         }
         let input = InputMessageData {
+            ios_execution_policy: None,
             submission_id: Some(submission_id.clone()),
             mode: Some(InputMode::Steer),
             blocks: vec![InputBlock::Raw {

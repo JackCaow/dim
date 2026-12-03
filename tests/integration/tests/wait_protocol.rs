@@ -357,6 +357,7 @@ async fn wait_timeline_traces_match_the_notification_contract() {
                         } else {
                             EventKind::InputDeleted(InputDeletedData {
                                 input_id: input_id(latest),
+                                reason: None,
                             })
                         };
                         timeline.append(kind.into()).unwrap();

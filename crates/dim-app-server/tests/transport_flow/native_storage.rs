@@ -5,6 +5,170 @@ use dim_agent_runtime::testing::{branch_events, chain_events};
 use rusqlite::Connection;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protected_input_without_execution_authorization_stays_out_of_context() {
+    use dim_agent_runtime::{StoredEvent, TimelineKey, TimelineStore};
+    use dim_agent_types::{InputMessageData, IosClientPolicy, IosExecutionPolicy, IosPolicyName};
+    use dim_app_server::storage::{SqliteStorage, SqliteTimelineStore};
+
+    let home = tempfile::tempdir().unwrap();
+    let database = home.path().join("dimcode.sqlite");
+    let config = ServerConfig {
+        database_path: Some(database.clone()),
+        ..Default::default()
+    };
+    let server = launch(Arc::new(MockTools), config.clone()).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap();
+    let branch = json!({"sessionId":session_id,"branchId":"main"});
+    let legacy = uuid::Uuid::new_v4().to_string();
+    let seeded = client.rpc("session.submit", json!({
+        "sessionId":session_id,"branchId":"main","submissionId":legacy,"text":"ordinary before upgrade"
+    })).await;
+    assert_ok(&seeded);
+    assert_ok(&client.rpc("session.idle", branch.clone()).await);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let previous = Connection::open(&database).unwrap();
+    previous
+        .execute_batch(
+            "DROP TABLE agent_store_format;
+        CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
+        INSERT INTO agent_store_format VALUES (57);",
+        )
+        .unwrap();
+    drop(previous);
+    let storage = SqliteStorage::open(database).unwrap();
+    assert_eq!(storage.upgraded_from(), Some(57));
+    let timeline = SqliteTimelineStore::new(storage.clone());
+    let key = TimelineKey {
+        session_id: session_id.into(),
+        branch_id: "main".into(),
+    };
+    let sequence = timeline.head(&key).await.unwrap() + 1;
+    let guarded = |text: &str, name| InputMessageData {
+        submission_id: Some(uuid::Uuid::new_v4().to_string()),
+        ios_execution_policy: Some(IosExecutionPolicy {
+            owner: "fixture-account/1".into(),
+            client_policy: IosClientPolicy {
+                name,
+                issuer: "https://accounts.example.test".into(),
+                subject: "fixture-account".into(),
+            },
+        }),
+        ..InputMessageData::text(text, None)
+    };
+    let pending = guarded("unexecuted Store text", IosPolicyName::Store);
+    let persisted = Arc::new(dim_agent_types::AgentEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        sequence,
+        create_at: 1,
+        tags: None,
+        parent_call_id: None,
+        kind: EventKind::InputMessage(pending.clone()),
+    });
+    let (committed, published) = tokio::sync::oneshot::channel();
+    timeline
+        .append(
+            key,
+            vec![StoredEvent {
+                event: persisted.clone(),
+                trace: None,
+                batch_end: sequence,
+            }],
+            Box::new(move |result| {
+                let _ = committed.send(result);
+            }),
+        )
+        .unwrap();
+    settled("the pending protected input commits", published)
+        .await
+        .unwrap()
+        .unwrap();
+    timeline.close().await.unwrap();
+    storage.close().await.unwrap();
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), config).await;
+    let mut reader = Client::new_version(&server, false, 4).await;
+    assert_ok(
+        &reader
+            .rpc("session.attach", json!({"sessionId":session_id}))
+            .await,
+    );
+    let line = agent
+        .routed_session(session_id)
+        .unwrap()
+        .line("main")
+        .unwrap();
+    let session = agent.get_session(session_id).unwrap();
+    let live = guarded("unexecuted Nano text", IosPolicyName::Nano);
+    let accepted = line.context().input(live.clone()).await.unwrap().event;
+    let repeated = line.context().input(live.clone()).await.unwrap();
+    assert!(!repeated.written);
+    assert_eq!(repeated.event.id, accepted.id);
+    assert_ok(&reader.rpc("session.idle", branch.clone()).await);
+
+    let lookup =
+        |submission| json!({"sessionId":session_id,"branchId":"main","submissionId":submission});
+    for (data, event) in [(&pending, &persisted), (&live, &accepted)] {
+        let found = reader
+            .rpc(
+                "session.input_lookup",
+                lookup(data.submission_id.as_ref().unwrap()),
+            )
+            .await;
+        assert_ok(&found);
+        assert_eq!(found["result"]["status"], "accepted");
+        assert_eq!(
+            found["result"]["event"],
+            serde_json::to_value(event).unwrap()
+        );
+        assert_eq!(
+            found["result"]["executionRejection"],
+            "execution_authorization_unavailable"
+        );
+    }
+    let legacy_receipt = reader.rpc("session.input_lookup", lookup(&legacy)).await;
+    assert_eq!(
+        legacy_receipt["result"],
+        json!({"status":"accepted","event":seeded["result"]["event"]})
+    );
+    assert_ok(
+        &reader
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId":session_id,"branchId":"main","text":"ordinary after rejection"
+                }),
+            )
+            .await,
+    );
+    assert_ok(&reader.rpc("session.idle", branch).await);
+    let events = branch_events(&session, "main", (sequence + 1)..=line.sequence())
+        .await
+        .unwrap();
+    let model = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelCall(call) => {
+                Some(serde_json::to_string(&call.request.messages).unwrap())
+            }
+            _ => None,
+        })
+        .expect("the ordinary input runs");
+    assert!(model.contains("ordinary after rejection"));
+    assert!(!model.contains("unexecuted"), "{model}");
+    assert_eq!(events.iter().filter(|event| matches!(&event.kind,
+        EventKind::InputDeleted(deleted) if deleted.input_id == accepted.id || deleted.input_id == persisted.id
+    )).count(), 2);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn summaries_read_dormant_sessions_without_loading_them() {
     let directory = std::env::temp_dir().join(format!("dim-summary-{}", uuid::Uuid::new_v4()));
     let config = ServerConfig {

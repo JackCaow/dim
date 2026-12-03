@@ -175,6 +175,13 @@ pub struct InputMessageData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub mode: Option<InputMode>,
+    /// Verified by the sharing host before handing this input to the branch.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub ios_execution_policy: Option<crate::IosExecutionPolicy>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -206,6 +213,14 @@ impl InputMessageData {
     /// Checks input arriving from outside: user content, if present, carries
     /// operator content, and the input carries user content or blocks.
     pub fn validate(&self) -> Result<(), &'static str> {
+        if self.ios_execution_policy.is_some()
+            && (self.effective_mode() != InputMode::Queue
+                || self.user.is_none()
+                || self.submission_id.is_none()
+                || self.handover.is_some())
+        {
+            return Err("an iOS execution policy requires identified queued operator input");
+        }
         if self
             .user
             .as_ref()
@@ -265,11 +280,23 @@ impl InputWithdrawData {
     }
 }
 
-/// InputQueue's result for a withdrawn input: it is never applied.
+/// InputQueue's result for an input it discarded before applying it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputDeletedData {
     pub input_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub reason: Option<InputDeletionReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputDeletionReason {
+    ExecutionAuthorizationUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

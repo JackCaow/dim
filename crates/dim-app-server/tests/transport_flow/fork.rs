@@ -1119,6 +1119,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
         let deleted = timeline
             .append(
                 EventKind::InputDeleted(InputDeletedData {
+                    reason: None,
                     input_id: pending.id.clone(),
                 })
                 .into(),

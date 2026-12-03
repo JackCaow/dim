@@ -215,6 +215,7 @@ impl Flow {
             .expect("the record fixture mounts in the Session");
         tree.append(
             EventKind::InputMessage(InputMessageData {
+                ios_execution_policy: None,
                 submission_id: Some(format!("goal-record-{}", uuid::Uuid::new_v4())),
                 user: None,
                 blocks: vec![InputBlock::Raw {

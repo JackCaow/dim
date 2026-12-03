@@ -1622,7 +1622,11 @@ pub struct SubmitResult {
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum InputLookupResult {
-    Accepted { event: Arc<AgentEvent> },
+    Accepted {
+        event: Arc<AgentEvent>,
+        #[serde(rename = "executionRejection", skip_serializing_if = "Option::is_none")]
+        execution_rejection: Option<dim_agent_types::InputDeletionReason>,
+    },
     Unknown,
 }
 #[derive(Debug, Serialize)]

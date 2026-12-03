@@ -2823,6 +2823,7 @@ fn an_input_that_never_counted_and_thinking_are_not_told() {
         steer: None,
     }));
     recorded.push(EventKind::InputDeleted(InputDeletedData {
+        reason: None,
         input_id: withdrawn.clone(),
     }));
     let pending = recorded.push(input_message("still waiting"));

@@ -1045,6 +1045,9 @@ fn replay(
             EventKind::InputMessage(data) => {
                 inputs.insert(event.id.clone(), data.clone());
             }
+            EventKind::InputDeleted(data) if data.reason.is_some() => {
+                inputs.remove(&data.input_id);
+            }
             EventKind::InputConsumed(data) => {
                 let input = inputs.remove(data.input_id.as_str()).ok_or_else(|| {
                     format!(

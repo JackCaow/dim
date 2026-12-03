@@ -2064,6 +2064,7 @@ async fn indexed_text_hits_and_misses_do_not_scan_the_growing_history() {
             vec![record(
                 size + 1,
                 EventKind::InputDeleted(InputDeletedData {
+                    reason: None,
                     input_id: format!("event-{size}"),
                 }),
             )],
@@ -2237,6 +2238,7 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
         record(
             2,
             EventKind::InputDeleted(InputDeletedData {
+                reason: None,
                 input_id: "event-1".into(),
             }),
         ),
@@ -2352,6 +2354,7 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
     let mut tail = record(
         4,
         EventKind::InputDeleted(InputDeletedData {
+            reason: None,
             input_id: "child-1".into(),
         }),
     );

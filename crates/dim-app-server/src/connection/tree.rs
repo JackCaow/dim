@@ -13,7 +13,7 @@ use dim_agent_runtime::{
     QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue,
     TimelineQuery,
 };
-use dim_agent_types::{BranchSource, InputBlock, InputMode, TimelinePosition};
+use dim_agent_types::{BranchSource, EventKind, InputBlock, InputMode, TimelinePosition};
 
 fn publication_unknown() -> RpcError {
     RpcError::app(
@@ -280,18 +280,57 @@ impl Connection {
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
         let branch = params.branch_id.as_deref().expect("validated branchId");
-        Ok(Reply::InputLookup(
-            match self
-                .line_ended_aware(&session, branch)?
-                .context()
-                .lookup(params.submission_id.clone())
-                .await
-                .map_err(RpcError::from)?
-            {
-                Some(event) => InputLookupResult::Accepted { event },
-                None => InputLookupResult::Unknown,
-            },
-        ))
+        let line = self.line_ended_aware(&session, branch)?;
+        let Some(event) = line.context().lookup(params.submission_id).await? else {
+            return Ok(Reply::InputLookup(InputLookupResult::Unknown));
+        };
+        let execution_rejection = if matches!(&event.kind, EventKind::InputMessage(input) if input.ios_execution_policy.is_some())
+        {
+            let matched = |path: &str, value: String| QueryFilter::Compare {
+                left: QueryOperand::Field { path: path.into() },
+                comparison: QueryComparison::Eq,
+                right: QueryOperand::Value {
+                    value: value.into(),
+                },
+            };
+            let receipt = line
+                .query(TimelineQuery {
+                    scope: dim_agent_runtime::TimelineQueryScope::Branch,
+                    from: None,
+                    through: None,
+                    include_publishing: false,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::And {
+                            conditions: vec![
+                                matched("kind", "input/deleted".into()),
+                                matched("data.input_id", event.id.clone()),
+                            ],
+                        }),
+                        select: QuerySelect::Events,
+                        group_by: vec![],
+                        pick: None,
+                        order_by: vec![],
+                    },
+                    page: Some(QueryPage {
+                        limit: std::num::NonZeroU64::MIN,
+                        after: None,
+                    }),
+                })
+                .await?;
+            let QueryOutput::Events { events } = receipt.result else {
+                unreachable!("input deletion query returns events")
+            };
+            events.first().and_then(|row| match &row.event.kind {
+                EventKind::InputDeleted(data) => data.reason,
+                _ => unreachable!("input deletion query selects deletions"),
+            })
+        } else {
+            None
+        };
+        Ok(Reply::InputLookup(InputLookupResult::Accepted {
+            event,
+            execution_rejection,
+        }))
     }
 
     pub(super) async fn history(

@@ -134,6 +134,12 @@ No background tasks or external resources.
 An idle append is pending until a driving input; an interrupt is not permission
 to start a new turn from previously unapplied input.
 
+An input carrying an iOS execution policy requires execution authorization
+before application. If the owner cannot authorize the input, InputQueue writes
+`input/deleted` with an execution rejection reason and completes the entry
+without `input/applied`. Recovery decides from the committed input and keeps
+the same rejection rule for a pending record. [Mobile execution requirements](../../../design/research/mobile-appserver-protocol.md#受限-ios-写入前件)
+
 For an accepted queued-input Steer, the replacement `input/message` precedes
 the original input's `input/deleted` in one atomic result batch. A `notHeld`
 decision writes neither result nor replacement, even though its command remains

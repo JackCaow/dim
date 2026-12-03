@@ -79,7 +79,22 @@ impl InputQueue {
                         drafts.push(EventKind::InputMessage(input).into());
                     }
                     deleted = Some(drafts.len());
-                    drafts.push(EventKind::InputDeleted(InputDeletedData { input_id }).into());
+                    drafts.push(
+                        EventKind::InputDeleted(InputDeletedData {
+                            input_id,
+                            reason: None,
+                        })
+                        .into(),
+                    );
+                }
+                Decision::RejectExecution(input_id) => {
+                    drafts.push(
+                        EventKind::InputDeleted(InputDeletedData {
+                            input_id,
+                            reason: Some(InputDeletionReason::ExecutionAuthorizationUnavailable),
+                        })
+                        .into(),
+                    );
                 }
             }
         }
@@ -157,6 +172,7 @@ impl InputQueue {
                     "position.sequence",
                     "data.mode",
                     "data.handover.turn_id",
+                    "data.ios_execution_policy",
                 ],
             );
             let present = QueryFilter::Present {
@@ -304,10 +320,14 @@ impl InputQueue {
                     }
                 }
                 for row in rows {
-                    let [id, sequence, mode, target] =
-                        <[_; 4]>::try_from(row.values).expect("input control fields");
+                    let [id, sequence, mode, target, ios_policy] =
+                        <[_; 5]>::try_from(row.values).expect("input control fields");
                     let id: String = decode(id)?;
                     let sequence: u64 = decode(sequence)?;
+                    if ios_policy != QueryValue::Missing {
+                        decisions.push((sequence, Decision::RejectExecution(id)));
+                        continue;
+                    }
                     let withdraw = withdrawn.remove(&id);
                     let mut steer = None;
                     if !applied.contains_key(&id)

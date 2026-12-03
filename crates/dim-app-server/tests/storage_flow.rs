@@ -2179,6 +2179,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
                     vec![
                         EventKind::InputMessage(candidate).into(),
                         EventKind::InputDeleted(InputDeletedData {
+                            reason: None,
                             input_id: old.id.clone(),
                         })
                         .into(),
@@ -2220,6 +2221,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
         )
         .unwrap();
     write(EventKind::InputDeleted(InputDeletedData {
+        reason: None,
         input_id: legacy.id.clone(),
     }));
     for id in [&driving.id, &legacy.id, "unknown"] {

@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 57;
+pub const FORMAT: u32 = 58;
 /// The oldest schema the startup transaction upgrades: the first step of
 /// `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -95,7 +95,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 58))",
     ),
     (
         "settings_documents",
@@ -373,7 +373,7 @@ const V55_COLUMNS: &str = "ALTER TABLE session_worktrees ADD COLUMN source_cwd T
 /// The one-way upgrade steps, oldest first: the format a step starts from
 /// and the `SCHEMA` entries it adds, which are created in `SCHEMA` order,
 /// tables before their indexes. An upgrade also replaces the marker table.
-const UPGRADES: [(u32, &[&str]); 43] = [
+const UPGRADES: [(u32, &[&str]); 44] = [
     (
         13,
         &[
@@ -549,6 +549,8 @@ const UPGRADES: [(u32, &[&str]); 43] = [
     (55, &["session_catalog_by_workspace"]),
     // #2417: durable idempotency keys for sessions.launch.
     (56, &["session_launch_keys"]),
+    // #2446: persisted iOS execution policy and input deletion reason.
+    (57, &[]),
 ];
 
 fn format_table(version: u32) -> String {

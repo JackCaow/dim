@@ -6403,6 +6403,7 @@ async fn a_move_while_a_block_is_held_is_written_after_the_block_is_deleted() {
     timeline
         .append(
             EventKind::InputDeleted(InputDeletedData {
+                reason: None,
                 input_id: block.id.clone(),
             })
             .into(),
