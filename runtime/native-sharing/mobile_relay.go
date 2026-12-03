@@ -113,8 +113,9 @@ type mobileError struct {
 }
 
 type mobileOperationErrorData struct {
-	Kind      string `json:"kind"`
-	SessionID string `json:"sessionId,omitempty"`
+	Kind       string `json:"kind"`
+	SessionID  string `json:"sessionId,omitempty"`
+	NextOffset *int64 `json:"nextOffset,omitempty"`
 }
 
 func parseMobileRequest(data []byte) (mobileRequest, error) {

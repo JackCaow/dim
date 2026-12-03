@@ -168,6 +168,7 @@ func (p *accountPeers) retireConfirmed(dir string) {
 }
 
 func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, changed <-chan struct{}) {
+	go (mobileAttachmentStore{dir: dir}).reclaimWhileServing(ctx)
 	peers := &accountPeers{active: make(map[string]accountPeer), pending: make(map[string]accountPeer)}
 	var done chan struct{}
 	var stop context.CancelFunc

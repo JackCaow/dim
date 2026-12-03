@@ -16,7 +16,12 @@ import (
 	"github.com/google/uuid"
 )
 
-const mobileAttachmentMaxBytes = 16 << 20
+const (
+	mobileAttachmentMaxBytes      = 16 << 20
+	mobileAttachmentIdle          = 15 * time.Minute
+	mobileAttachmentSweepInterval = time.Minute
+	mobileAttachmentPrefix        = "rcp-attachment-v1-"
+)
 
 var (
 	errMobileAttachmentParams   = errors.New("Invalid attachment chunk or target.")
@@ -24,6 +29,10 @@ var (
 	errMobileAttachmentPending  = errors.New("The attachment import is pending confirmation.")
 	errMobileAttachmentStore    = errors.New("The attachment could not be staged or read.")
 )
+
+type mobileAttachmentExpired struct{ NextOffset int64 }
+
+func (mobileAttachmentExpired) Error() string { return "The attachment staging bytes expired." }
 
 type mobileAttachmentSlot struct {
 	Operation uuid.UUID             `json:"operation"`
@@ -34,11 +43,18 @@ type mobileAttachmentSlot struct {
 }
 
 type mobileAttachmentRecord struct {
-	Slot      mobileAttachmentSlot `json:"slot"`
-	Offset    int64                `json:"offset"`
-	Staged    bool                 `json:"staged"`
-	Importing *v4MobileTarget      `json:"importing,omitempty"`
-	Imported  *mobileNativeFile    `json:"imported,omitempty"`
+	Slot      mobileAttachmentSlot  `json:"slot"`
+	Offset    int64                 `json:"offset"`
+	Staged    bool                  `json:"staged"`
+	Importing *v4MobileTarget       `json:"importing,omitempty"`
+	Imported  *mobileNativeFile     `json:"imported,omitempty"`
+	Final     *mobileAttachmentTail `json:"finalChunk,omitempty"`
+	Released  bool                  `json:"stagingReleased,omitempty"`
+}
+
+type mobileAttachmentTail struct {
+	Offset int64  `json:"offset"`
+	Digest string `json:"digest"`
 }
 
 type mobileAttachmentStore struct {
@@ -50,7 +66,7 @@ func mobileAttachmentID(operation uuid.UUID, index uint64) string {
 }
 
 func (s mobileAttachmentStore) path(id, extension string) string {
-	return filepath.Join(s.dir, "rcp-attachment-v1-"+id+extension)
+	return filepath.Join(s.dir, mobileAttachmentPrefix+id+extension)
 }
 
 func (s mobileAttachmentStore) lock(ctx context.Context, id string) (func(), error) {
@@ -68,7 +84,11 @@ func (s mobileAttachmentStore) read(id string) (mobileAttachmentRecord, error) {
 	if err == nil && (record.Slot.Ref.ID != id || mobileAttachmentID(record.Slot.Operation, record.Slot.Index) != id ||
 		record.Offset < 0 || uint64(record.Offset) > record.Slot.Ref.Size || record.Slot.Ref.Size > mobileAttachmentMaxBytes ||
 		(record.Staged && uint64(record.Offset) != record.Slot.Ref.Size) ||
-		(record.Importing != nil && !record.Staged) || (record.Imported != nil && record.Importing == nil)) {
+		(record.Importing != nil && !record.Staged) || (record.Imported != nil && record.Importing == nil) ||
+		(record.Final != nil && (!record.Staged || record.Final.Offset < 0 || record.Final.Offset > record.Offset ||
+			!mobileAttachmentDigest.MatchString(record.Final.Digest))) ||
+		(record.Released && record.Imported != nil && record.Final == nil) ||
+		(record.Released && record.Importing == nil && (record.Offset != 0 || record.Staged))) {
 		return mobileAttachmentRecord{}, errMobileAttachmentStore
 	}
 	return record, err
@@ -100,6 +120,32 @@ func (s mobileAttachmentStore) stage(ctx context.Context, slot mobileAttachmentS
 		return record, errMobileAttachmentConflict
 	}
 	end := offset + int64(len(chunk))
+	if record.Released {
+		if record.Importing != nil {
+			if record.Imported == nil {
+				return record, errMobileAttachmentPending
+			}
+			replay := mobileAttachmentExpired{NextOffset: record.Final.Offset}
+			if !eof || end != record.Offset {
+				return record, replay
+			}
+			digest := mobileAttachmentChunkDigest(chunk)
+			switch {
+			case offset == 0 && digest == slot.Digest:
+				return record, nil
+			case offset == record.Final.Offset && digest == record.Final.Digest:
+				return record, nil
+			case offset == 0 || offset == record.Final.Offset:
+				return record, errMobileAttachmentConflict
+			default:
+				return record, replay
+			}
+		}
+		if offset != 0 {
+			return record, mobileAttachmentExpired{}
+		}
+		record.Released = false
+	}
 	if offset > record.Offset || (offset < record.Offset && end > record.Offset) {
 		return record, errMobileAttachmentParams
 	}
@@ -122,6 +168,10 @@ func (s mobileAttachmentStore) stage(ctx context.Context, slot mobileAttachmentS
 		}
 	}
 	if record.Staged {
+		if eof && record.Final == nil {
+			record.Final = &mobileAttachmentTail{offset, mobileAttachmentChunkDigest(chunk)}
+			return record, s.save(record)
+		}
 		return record, nil
 	}
 	if offset == record.Offset {
@@ -142,8 +192,14 @@ func (s mobileAttachmentStore) stage(ctx context.Context, slot mobileAttachmentS
 			return record, errMobileAttachmentConflict
 		}
 		record.Staged = true
+		record.Final = &mobileAttachmentTail{offset, mobileAttachmentChunkDigest(chunk)}
 	}
 	return record, s.save(record)
+}
+
+func mobileAttachmentChunkDigest(chunk []byte) string {
+	digest := sha256.Sum256(chunk)
+	return "sha256:" + hex.EncodeToString(digest[:])
 }
 
 func (s mobileAttachmentStore) importFile(ctx context.Context, id string, target v4MobileTarget, upload mobileFileImport, authorize func(context.Context) error) (mobileNativeFile, error) {

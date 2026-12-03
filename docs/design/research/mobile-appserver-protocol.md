@@ -140,6 +140,8 @@ Nano 和 Store 的写入需要 App Server 支持按输入限制执行目标，�
 
 已有会话的 `complete:true` 包含原生导入确认。新建首发的 `complete:true` 确认暂存，宿主创建并确认原生会话后才导入。 `session.send_input` 的附件数组顺序与槽位一一对应，正文与原生附件按顺序组成 `user.content`。图片使用所有者返回的文件引用，普通文件使用原生路径的附件链接。原生导入结果未知时，上传重放报 `error.data.kind:"attachment_import_unknown"`。已创建的会话可继续按原意图查询，首发保持 `notSubmitted`。受限 iOS 的 `session.submit.ios` 继续按该入口的文本契约协商。
 
+手机暂存字节从最后一次分块写入或原生回执更新起保留至少 15 分钟，回收跳过正在上传或提交的操作。宿主保留槽位身份、已确认的原生回执及未确认导入标记。回收后，上传收到 `error.data.{kind:"attachment_staging_expired",nextOffset}` 时，按指定偏移重放原槽位内容。待导入的槽位从零开始，已确认的槽位只需重放原末块。导入结果未知继续返回 `attachment_import_unknown`。创建会话前发现暂存已回收时，首发返回 `notWritten`，其 `reason` 为 `attachment_staging_expired`，手机保留原发送意图及文件并恢复暂存。会话已经创建时继续回报原会话及 `notSubmitted`。
+
 静态统计按两平台生产请求名及通知解码分支去重，不含账号管理、配对或底层分片。下表数字是范围盘点，不是本规格宣告支持的方法数。
 
 | 手机功能族 | 请求 | 通知 |

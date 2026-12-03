@@ -326,6 +326,9 @@
     "value": {"sessionId": "s1", "clientMessageId": "12345678-8c60-4d54-9000-123456789abc", "attachmentIndex": 0, "contentDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "large.bin", "mediaType": "application/octet-stream", "size": 16777217, "offset": 0, "base64": "aGVsbG8=", "eof": false}
   },
   {"shape": "AttachmentImportUnknown", "valid": true, "value": {"kind": "attachment_import_unknown"}},
+  {"shape": "AttachmentStagingExpired", "valid": true, "value": {"kind": "attachment_staging_expired", "nextOffset": 0}},
+  {"shape": "AttachmentStagingExpired", "valid": true, "value": {"kind": "attachment_staging_expired", "nextOffset": 65536}},
+  {"shape": "AttachmentStagingExpired", "valid": false, "value": {"kind": "attachment_staging_expired"}},
   {
     "shape": "ModelGuardFields",
     "valid": true,

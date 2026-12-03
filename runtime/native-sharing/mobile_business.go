@@ -358,8 +358,11 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 			reply.Error = &mobileError{Code: -32602, Message: err.Error()}
 		} else {
 			reply.Error = &mobileError{Code: -32000, Message: err.Error()}
-			if errors.Is(err, errMobileAttachmentPending) {
-				reply.Error.Data = &mobileOperationErrorData{Kind: "attachment_import_unknown"}
+			var expired mobileAttachmentExpired
+			if errors.As(err, &expired) {
+				reply.Error.Data = &mobileOperationErrorData{Kind: "attachment_staging_expired", NextOffset: &expired.NextOffset}
+			} else if errors.Is(err, errMobileAttachmentPending) {
+				reply.Error.Data = &mobileOperationErrorData{Kind: mobileAttachmentReason(err)}
 			}
 		}
 	}

@@ -281,6 +281,15 @@
       "required": ["kind"],
       "additionalProperties": false
     },
+    "AttachmentStagingExpired": {
+      "type": "object",
+      "properties": {
+        "kind": {"const": "attachment_staging_expired"},
+        "nextOffset": {"type": "integer", "minimum": 0, "maximum": 16777216}
+      },
+      "required": ["kind", "nextOffset"],
+      "additionalProperties": false
+    },
     "ModelGuardFields": {
       "type": "object",
       "properties": {"expectedTarget": {"$ref": "#/$defs/ModelTarget"}},

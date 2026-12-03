@@ -7,13 +7,16 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -81,6 +84,18 @@ func TestMobileAttachmentResumesOnOriginalTargetAndSettlesOneNativeImport(t *tes
 	if finalError != nil || final.ID != startResult.ID || final.Offset != int64(len(data)) || !final.Complete {
 		t.Fatalf("final block: %+v %+v", final, finalError)
 	}
+	legacy, err := next.attachments.read(final.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.Final = nil
+	if err := next.attachments.save(legacy); err != nil {
+		t.Fatal(err)
+	}
+	next.attachments.reclaimIdle(t.Context(), time.Now().Add(mobileAttachmentIdle+time.Minute))
+	if _, err := os.Stat(next.attachments.path(final.ID, ".bin")); err != nil {
+		t.Fatalf("discarded a prior receipt's bytes before establishing a terminal proof: %v", err)
+	}
 	reconnected := configure(ticket)
 	for _, request := range []string{end, start} {
 		if got, failure := mobileAttachmentTestCall(t, reconnected, request); failure != nil || got != final {
@@ -106,6 +121,17 @@ func TestMobileAttachmentResumesOnOriginalTargetAndSettlesOneNativeImport(t *tes
 	if got := inputTestCall(t, configure(ticket), "session.send_input", params); got.State != "notWritten" || sends.Load() != 0 {
 		t.Fatalf("cross-grant reference accepted: %+v", got)
 	}
+	assertMobileSpoolReclaimed(t, *reconnected.attachments, final.ID)
+	if got, failure := mobileAttachmentTestCall(t, reconnected, end); failure != nil || got != final {
+		t.Fatalf("verified terminal chunk lost its receipt after reclamation: %+v %+v", got, failure)
+	}
+	if _, failure := mobileAttachmentTestCall(t, reconnected, changed); failure == nil || failure.Code != -32602 {
+		t.Fatalf("accepted altered terminal replay after reclamation: %+v", failure)
+	}
+	if _, failure := mobileAttachmentTestCall(t, reconnected, start); failure == nil || failure.Data == nil ||
+		failure.Data.Kind != "attachment_staging_expired" || failure.Data.NextOffset == nil || *failure.Data.NextOffset != 2 {
+		t.Fatalf("acknowledged an earlier chunk without its bytes: %+v", failure)
+	}
 	for range 2 {
 		if got := inputTestCall(t, reconnected, "session.send_input", params); got.State != "accepted" || got.Event != "written" {
 			t.Fatalf("attached input receipt: %+v", got)
@@ -113,6 +139,69 @@ func TestMobileAttachmentResumesOnOriginalTargetAndSettlesOneNativeImport(t *tes
 	}
 	if imports.Load() != 1 || sends.Load() != 1 {
 		t.Fatalf("imported %d times, submitted %d times", imports.Load(), sends.Load())
+	}
+}
+
+func assertMobileSpoolReclaimed(t *testing.T, store mobileAttachmentStore, id string) {
+	t.Helper()
+	store.reclaimIdle(t.Context(), time.Now().Add(mobileAttachmentIdle+time.Minute))
+	if _, err := os.Stat(store.path(id, ".bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging bytes were not reclaimed: %v", err)
+	}
+}
+
+func TestMobileAttachmentExpiredStagingRestartsWithoutCreatingASession(t *testing.T) {
+	dir := t.TempDir()
+	workspace := filepath.Join(dir, "project")
+	hash, _ := mobileWorkspaceIdentity(workspace)
+	input := newMobileInputStore(dir, accountTicket{AccountID: "owner", Generation: "g1"})
+	b := inputTestBusiness(t, input, func(request mobileInputTestRequest) string {
+		t.Errorf("expired staging caused native operation %s", request.Method)
+		return ""
+	})
+	b.attachments = &mobileAttachmentStore{dir}
+	b.directory.workspace = map[string]string{hash: workspace}
+	target := fmt.Sprintf(`"createSession":{"clientMessageId":%q,"workspaceRootHash":%q}`, fixtureInputID, hash)
+	data := []byte("prefix and tail")
+	start := attachmentFrame(fixtureInputID, target, "notes.txt", "text/plain", 0, data[:6], data, 0, false)
+	end := attachmentFrame(fixtureInputID, target, "notes.txt", "text/plain", 0, data[6:], data, 6, true)
+	first, failure := mobileAttachmentTestCall(t, b, start)
+	if failure != nil || first.Offset != 6 {
+		t.Fatalf("initial staging: %+v %+v", first, failure)
+	}
+	complete, failure := mobileAttachmentTestCall(t, b, end)
+	if failure != nil || !complete.Complete || complete.ID != first.ID {
+		t.Fatalf("completed staging: %+v %+v", complete, failure)
+	}
+	native, err := input.operationID(fixtureInputID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := b.attachments.lock(t.Context(), native.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.attachments.reclaimIdle(t.Context(), time.Now().Add(mobileAttachmentIdle+time.Minute))
+	_, busyErr := os.Stat(b.attachments.path(first.ID, ".bin"))
+	unlock()
+	if busyErr != nil {
+		t.Fatalf("reclaimed bytes held by the original input operation: %v", busyErr)
+	}
+	assertMobileSpoolReclaimed(t, *b.attachments, first.ID)
+	ref, _ := json.Marshal(mobileInputAttachment{first.ID, "notes.txt", "text/plain", uint64(len(data))})
+	send := fmt.Sprintf(`{"target":{"workspaceId":%q},"clientMessageId":%q,"message":"keep this draft","attachments":[%s]}`, hash, fixtureInputID, ref)
+	if got := inputTestCall(t, b, "session.send_input", send); got.State != "notWritten" || got.Reason != "attachment_staging_expired" {
+		t.Fatalf("expired staging did not reject before creation: %+v", got)
+	}
+	if _, failure := mobileAttachmentTestCall(t, b, end); failure == nil || failure.Data == nil ||
+		failure.Data.Kind != "attachment_staging_expired" || failure.Data.NextOffset == nil || *failure.Data.NextOffset != 0 {
+		t.Fatalf("expired offset was accepted: %+v", failure)
+	}
+	if got, failure := mobileAttachmentTestCall(t, b, start); failure != nil || got != first {
+		t.Fatalf("original slot could not restart: %+v %+v", got, failure)
+	}
+	if got, failure := mobileAttachmentTestCall(t, b, end); failure != nil || got != complete {
+		t.Fatalf("restarted slot did not complete: %+v %+v", got, failure)
 	}
 }
 
@@ -197,6 +286,7 @@ func testMobileAttachmentCreatedInput(t *testing.T, lostReceipt bool) {
 			t.Fatalf("lost the original session or claimed the input was sent: %+v", got)
 		}
 	}
+	assertMobileSpoolReclaimed(t, *first.attachments, staged.ID)
 	latest, failure := mobileAttachmentTestCall(t, configure(), upload)
 	if lostReceipt {
 		if failure == nil || failure.Data == nil || failure.Data.Kind != "attachment_import_unknown" {

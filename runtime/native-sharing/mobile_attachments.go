@@ -92,6 +92,11 @@ func (b *mobileBusiness) attachmentUpload(ctx context.Context, raw json.RawMessa
 	if params.ID != "" && params.ID != id {
 		return empty, errMobileAttachmentConflict
 	}
+	unlock, err := b.attachments.lock(ctx, nativeID.String())
+	if err != nil {
+		return empty, err
+	}
+	defer unlock()
 	if err := b.inputAuthorize(ctx); err != nil {
 		return empty, errMobileControlDenied
 	}
@@ -128,7 +133,13 @@ func (b *mobileBusiness) validateInputAttachments(operation mobileInputRecord, r
 			return errMobileAttachmentConflict
 		}
 		saved, err := b.attachments.read(ref.ID)
-		if err != nil || !saved.Staged || saved.Slot.Target != target || saved.Slot.Ref != ref {
+		if err != nil || saved.Slot.Target != target || saved.Slot.Ref != ref {
+			return errMobileAttachmentConflict
+		}
+		if !saved.Staged {
+			if saved.Released {
+				return mobileAttachmentExpired{}
+			}
 			return errMobileAttachmentConflict
 		}
 		if saved.Importing != nil && saved.Imported == nil {
@@ -178,6 +189,10 @@ func (b *mobileBusiness) attachmentContent(ctx context.Context, target v4MobileT
 }
 
 func mobileAttachmentReason(err error) string {
+	var expired mobileAttachmentExpired
+	if errors.As(err, &expired) {
+		return "attachment_staging_expired"
+	}
 	if errors.Is(err, errMobileAttachmentPending) {
 		return "attachment_import_unknown"
 	}
