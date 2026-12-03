@@ -41,6 +41,8 @@ type mobileRelay struct {
 	inputAuthorize func(context.Context) error
 	paired         bool
 	pairedInput    bool
+	historyTokens  mobileHistoryTokens
+	pairedHistory  bool
 }
 
 // The relay dial precedes Manager readiness. Mounting the relay does not attach a business connection.
@@ -84,7 +86,10 @@ func mountMobileRelay(ctx context.Context, ticket accountTicket, key *ecdh.Priva
 		return nil, errors.New("mobile account relay unavailable")
 	}
 	socket.SetReadLimit(mobileFrameLimit)
-	return &mobileRelay{ticket: ticket, socket: socket, key: aead}, nil
+	privateKey := key.Bytes()
+	historyTokens := newMobileHistoryTokens(privateKey, ticket)
+	clear(privateKey)
+	return &mobileRelay{ticket: ticket, socket: socket, key: aead, historyTokens: historyTokens}, nil
 }
 
 type mobileRequest struct {
@@ -142,6 +147,7 @@ func (r *mobileRelay) pair(data []byte) error {
 		r.paired = true
 		r.pairedInput = r.input != nil && slices.Contains(params.Capabilities, mobileInputCapability) &&
 			(r.ticket.ClientPolicy == nil || slices.Contains(params.Capabilities, mobileIOSExecutionCapability))
+		r.pairedHistory = r.inputAuthorize != nil && slices.Contains(params.Capabilities, mobileHistoryResumeCapability)
 	}
 	result := struct {
 		OK           bool     `json:"ok"`
@@ -152,6 +158,9 @@ func (r *mobileRelay) pair(data []byte) error {
 		if r.ticket.ClientPolicy != nil {
 			result.Capabilities = append(result.Capabilities, mobileIOSExecutionCapability)
 		}
+	}
+	if r.pairedHistory {
+		result.Capabilities = append(result.Capabilities, mobileHistoryResumeCapability)
 	}
 	return r.write(mobileResponse{Version: "2.0", ID: request.ID, Result: result}, r.ticket.ExpiresAt)
 }
@@ -244,7 +253,8 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		if r.pairedInput && backend.mobileInput && (checkPolicy == nil || backend.iosInput) {
 			input = r.input
 		}
-		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil)}
+		history := r.pairedHistory && backend.mobileHistoryForward
+		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil, history)}
 		if err := confirm(func() error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -270,7 +280,7 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		}); err != nil {
 			return err
 		}
-		return r.serveBusiness(ctx, backend, backendFrames, backendClosed, checkPolicy, eligibility, input)
+		return r.serveBusiness(ctx, backend, backendFrames, backendClosed, checkPolicy, eligibility, input, history)
 	}
 }
 

@@ -187,7 +187,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 
 			pair := mobileFixturePair
 			if updated {
-				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1"`, 1)
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1","history_resume_v1"`, 1)
 			}
 			if name == "other key" {
 				pair = strings.Replace(pair, "D6po", "A6po", 1)
@@ -198,7 +198,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			if name != "other key" {
 				want := `{"jsonrpc":"2.0","id":0,"result":{"ok":true}}`
 				if updated {
-					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","ios_execution_policy_v1"]}}`
+					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","ios_execution_policy_v1","history_resume_v1"]}}`
 				}
 				if reply := read(); reply != want {
 					t.Fatalf("unexpected pair reply %s", reply)
@@ -254,7 +254,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						Capabilities    []string
 					}
 				}
-				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(restricted, writable, restricted).Capabilities) {
+				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(restricted, writable, restricted, name == "updated Nano").Capabilities) {
 					t.Fatalf("unexpected authenticated ping: %+v %v", ping, err)
 				}
 				prefix := []byte{0, 0, 0, 12, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 0, 0}
@@ -449,6 +449,9 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, iosRead, ios
 	if iosInput {
 		reply = strings.Replace(reply, `"session.input_lookup"]`, `"session.input_lookup","session.submit.ios"]`, 1)
 	}
+	if name == "updated Nano" {
+		reply = strings.Replace(reply, `"session.submit.ios"]`, `"session.submit.ios","session.history.mobile.forward"]`, 1)
+	}
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
 	}
@@ -505,13 +508,13 @@ func TestMobileReadCapabilitiesRequireTheFullNativeReadContract(t *testing.T) {
 	for i, missing := range features {
 		t.Run(missing, func(t *testing.T) {
 			partial := append(append([]string{}, features[:i]...), features[i+1:]...)
-			ping := mobileBusinessPing(mobileBackendCanRead(partial), false, false)
+			ping := mobileBusinessPing(mobileBackendCanRead(partial), false, false, false)
 			if len(ping.Capabilities) != 1 || ping.Capabilities[0] != "dim.app-server.v4" {
 				t.Fatalf("missing %s, but ping enabled reads: %v", missing, ping.Capabilities)
 			}
 		})
 	}
-	ping := mobileBusinessPing(mobileBackendCanRead(features), false, false)
+	ping := mobileBusinessPing(mobileBackendCanRead(features), false, false, false)
 	if strings.Join(ping.Capabilities, ",") != "dim.app-server.v4,workspace_catalog_v1,workspace_catalog_page_v1,workspace_terminal_sessions_v1,session_catalog_page_v1,session_load_summary_v1" {
 		t.Fatalf("unexpected capabilities for a ready read-only host: %v", ping.Capabilities)
 	}

@@ -24,14 +24,15 @@ var (
 )
 
 type mobileLoadParams struct {
-	SessionID       string `json:"sessionId"`
-	EndpointID      string `json:"endpointId"`
-	ProjectID       string `json:"projectId"`
-	BeforeMessageID string `json:"beforeMessageId"`
-	Limit           *int   `json:"limit"`
-	DiagnosticID    string `json:"diagnosticId"`
-	ReadAccess      bool   `json:"readAccess"`
-	IncludeTarget   bool   `json:"includeTarget"`
+	SessionID         string `json:"sessionId"`
+	EndpointID        string `json:"endpointId"`
+	ProjectID         string `json:"projectId"`
+	BeforeMessageID   string `json:"beforeMessageId"`
+	Limit             *int   `json:"limit"`
+	DiagnosticID      string `json:"diagnosticId"`
+	ReadAccess        bool   `json:"readAccess"`
+	IncludeTarget     bool   `json:"includeTarget"`
+	IncludeCheckpoint bool   `json:"includeCheckpoint"`
 }
 
 type v4MobileAttach struct {
@@ -58,6 +59,7 @@ type v4MobileHistoryParams struct {
 	v4MobileTarget
 	Limit   int     `json:"limit"`
 	Before  *uint64 `json:"before,omitempty"`
+	After   *uint64 `json:"after,omitempty"`
 	Through *uint64 `json:"through,omitempty"`
 }
 
@@ -128,6 +130,7 @@ type mobileLoadReply struct {
 	HasMore         bool               `json:"hasMore"`
 	BeforeMessageID string             `json:"beforeMessageId,omitempty"`
 	BranchID        string             `json:"branchId,omitempty"`
+	Checkpoint      string             `json:"checkpoint,omitempty"`
 	Access          *mobileReadAccess  `json:"access,omitempty"`
 	Source          string             `json:"historySource,omitempty"`
 	execution       string
@@ -161,7 +164,7 @@ func readMobileLoad(raw json.RawMessage, older bool) (mobileLoadParams, int, err
 		return params, 0, err
 	}
 	if params.SessionID == "" || strings.TrimSpace(params.SessionID) != params.SessionID ||
-		older != (params.BeforeMessageID != "") || older && (params.IncludeTarget || params.DiagnosticID != "") {
+		older != (params.BeforeMessageID != "") || older && (params.IncludeTarget || params.IncludeCheckpoint || params.DiagnosticID != "") {
 		return params, 0, errMobileDirectoryParams
 	}
 	limit := mobileHistoryLimit
@@ -366,13 +369,7 @@ func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget,
 		if err != nil {
 			return mobileLoadReply{}, cursor, err
 		}
-		if b.input != nil {
-			for i := range projected {
-				if projected[i].ClientMessageID != "" {
-					projected[i].ClientMessageID = b.input.projectedID(projected[i].ClientMessageID, target)
-				}
-			}
-		}
+		b.projectInputIDs(target, projected)
 		rows = projected
 		if !done {
 			cursor.before = &events[start].Sequence
@@ -419,6 +416,17 @@ func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget,
 	return reply, cursor, nil
 }
 
+func (b *mobileBusiness) projectInputIDs(target v4MobileTarget, rows []mobileMessage) {
+	if b.input == nil {
+		return
+	}
+	for i := range rows {
+		if rows[i].ClientMessageID != "" {
+			rows[i].ClientMessageID = b.input.projectedID(rows[i].ClientMessageID, target)
+		}
+	}
+}
+
 type mobileNotification struct {
 	Version string `json:"jsonrpc"`
 	Method  string `json:"method"`
@@ -448,6 +456,14 @@ func (b *mobileBusiness) load(ctx context.Context, raw json.RawMessage) (mobileL
 	}
 	if params.IncludeTarget && b.input == nil {
 		return mobileLoadReply{}, errMobileInputParams
+	}
+	if params.IncludeCheckpoint {
+		if b.historyTokens == nil {
+			return mobileLoadReply{}, errMobileDirectoryParams
+		}
+		if err := b.inputAuthorize(ctx); err != nil {
+			return mobileLoadReply{}, errMobileHistoryAuthorization
+		}
 	}
 	return b.loadSession(ctx, params, limit)
 }
@@ -527,8 +543,11 @@ func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParam
 	summary.Execution = reply.execution
 	summary.PendingInteraction = false
 	reply.Session = &summary
-	if params.IncludeTarget {
+	if params.IncludeTarget || params.IncludeCheckpoint {
 		reply.BranchID = target.BranchID
+	}
+	if params.IncludeCheckpoint {
+		reply.Checkpoint = b.historyTokens.seal(mobileHistoryPosition{v4MobileTarget: target, After: *cursor.through})
 	}
 	if params.ReadAccess {
 		reply.Access = &mobileReadAccess{Mode: "read_only", Reason: "access_unconfirmed"}

@@ -1,5 +1,42 @@
 [
   {
+    "case": "mobile-forward-empty-page-must-advance",
+    "wire": "appserver",
+    "schema": "MobileHistoryReply",
+    "request": {
+      "wire": "appserver",
+      "schema": "MobileHistoryRequest",
+      "frame": {
+        "jsonrpc": "2.0", "id": 1, "method": "session.history.mobile",
+        "params": {"sessionId": "s", "branchId": "b", "after": 124, "through": 148, "limit": 32}
+      }
+    },
+    "frame": {
+      "jsonrpc": "2.0", "id": 1,
+      "result": {"items": [], "through": 148, "nextAfter": 124, "done": false, "historySource": "live_owner"}
+    }
+  },
+  {
+    "case": "mobile-forward-page-cannot-emit-past-its-checkpoint",
+    "wire": "appserver",
+    "schema": "MobileHistoryReply",
+    "request": {
+      "wire": "appserver",
+      "schema": "MobileHistoryRequest",
+      "frame": {
+        "jsonrpc": "2.0", "id": 1, "method": "session.history.mobile",
+        "params": {"sessionId": "s", "branchId": "b", "after": 124, "through": 148, "limit": 32}
+      }
+    },
+    "frame": {
+      "jsonrpc": "2.0", "id": 1,
+      "result": {
+        "items": [{"id": "e146", "sequence": 146, "createAt": 146000, "kind": "user", "text": ["outside page"]}],
+        "through": 148, "nextAfter": 145, "done": false, "historySource": "live_owner"
+      }
+    }
+  },
+  {
     "case": "mobile-null-run-id",
     "wire": "mobile",
     "schema": "SubmitReply",

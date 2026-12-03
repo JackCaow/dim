@@ -776,6 +776,7 @@ async fn run_connection(
                                                 features.push("session.history.display.transcript");
                                                 if local && params.protocol_version == 4 {
                                                     features.push("session.history.mobile");
+                                                    features.push("session.history.mobile.forward");
                                                 }
                                             }
                                         }

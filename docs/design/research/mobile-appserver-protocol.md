@@ -168,6 +168,10 @@ Nano 和 Store 的写入需要 App Server 支持按输入限制执行目标，�
 
 App Server 目前没有 `expectedTarget` 支持。提案要求模型所有者在采用配置的同一个原子步骤比较目标，并在匹配时合并所请求的一项偏好，保留另一项。若切换发生在预检后，已经发出的一次更新返回拟议的 `model_target_changed`，该请求产生零次偏好提交。两种目标冲突都由手机重读当前选择。[所有者提案](https://github.com/arcships/dim/issues/2438#issuecomment-7336375260) · [交付范围](https://github.com/arcships/dim/issues/2446)
 
+宿主在配对与业务 ping 协商 `history_resume_v1`，App Server 的前提是本机 v4 `hello` 宣告 `session.history.mobile.forward`。宿主对原 S/B 调 `session.history.mobile`，带 `after` 时按原始事务批次前进，并复用最近窗口和实时通知的投影。`nextAfter` 取已扫描的批次末尾。助手行可能跨批次，宿主在当前页的 `nextAfter` 固定切点读取完整行，无法取齐行时回复 `window_required`。现有投影中的可读事实生成完整行更新。
+
+断点由宿主签名，覆盖 S/B 和原始位置，签名绑定电脑、安装身份、当前授权代次及渠道策略。续页令牌还绑定连接及固定上界。历史同步可独立调用，实时订阅通过 `session.load` 建立。
+
 **空页后的重启。** 旧连接读取上界 148，原始批次已读至 124，手机收到 `changes:[]` 后保存 `C124`。同一连接续页携带 `P148`，v4 固定 `through:148`。手机退出后，期间提交了消息 149。新连接仅携 `C124`，v4 从 124 后取得新上界 149。旧末页与新请求具有相同 RPC ID 和 `baseCheckpoint:C124`；即使它在新末页前到达也须按连接代次丢弃。新页落盘后只有一条 149，最终断点为 `C149`。适配器的双向输出和手机重开后读到的持久状态可分别核对。[断点评审](https://github.com/arcships/dim/issues/2442#issuecomment-7336906680)
 
 ## 8. 验证

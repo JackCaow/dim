@@ -69,12 +69,19 @@ def check_reply(wire, kind, result, params, capabilities):
         return
     if kind == "AttachReply" and result["sessionId"] != params["sessionId"]:
         raise ValueError("attached to a different session")
-    if kind in ("HistoryReply", "DisplayReply"):
+    if kind in ("HistoryReply", "DisplayReply", "MobileHistoryReply"):
         if "through" in params and params["through"] != result["through"]:
             raise ValueError("history cutoff changed")
         if params.get("transcript") and result["nextAfter"] != result["through"]:
             raise ValueError("invalid transcript nextAfter")
-        events = result["items"] if kind == "DisplayReply" else result["events"]
+        if kind == "MobileHistoryReply" and "after" in params:
+            after, next_after, through = params["after"], result["nextAfter"], result["through"]
+            if (not after <= next_after <= through or result["done"] != (next_after == through)
+                    or (not result["done"] and next_after == after) or "nextBefore" in result):
+                raise ValueError("invalid forward mobile history progress")
+            if any(event["sequence"] > next_after for event in result["items"]):
+                raise ValueError("projected fact exceeds the batch end")
+        events = result["events"] if kind == "HistoryReply" else result["items"]
         sequences = [event["sequence"] for event in events]
         if sequences != sorted(set(sequences)) or any(
             sequence > result["through"] or ("before" in params and sequence >= params["before"])

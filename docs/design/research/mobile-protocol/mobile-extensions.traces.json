@@ -1224,7 +1224,7 @@
     "mobileCapabilities": ["history_resume_v1"],
     "steps": [
       {
-        "when": "resume on the original connection with a native page limit of 24",
+        "when": "resume on the original connection with a native page limit of 32",
         "given": [
           {
             "wire": "mobile",
@@ -1240,12 +1240,12 @@
         "expect": [
           {
             "wire": "appserver",
-            "schema": "HistoryRequest",
+            "schema": "MobileHistoryRequest",
             "frame": {
               "jsonrpc": "2.0",
               "id": 30,
-              "method": "session.history",
-              "params": {"sessionId": "s", "branchId": "b", "after": 100, "limit": 24}
+              "method": "session.history.mobile",
+              "params": {"sessionId": "s", "branchId": "b", "after": 100, "limit": 32}
             }
           }
         ]
@@ -1255,11 +1255,11 @@
         "given": [
           {
             "wire": "appserver",
-            "schema": "HistoryReply",
+            "schema": "MobileHistoryReply",
             "frame": {
               "jsonrpc": "2.0",
               "id": 30,
-              "result": {"events": [], "through": 148, "nextAfter": 124, "done": false}
+              "result": {"items": [], "through": 148, "nextAfter": 124, "done": false, "historySource": "live_owner"}
             }
           }
         ],
@@ -1298,12 +1298,12 @@
         "expect": [
           {
             "wire": "appserver",
-            "schema": "HistoryRequest",
+            "schema": "MobileHistoryRequest",
             "frame": {
               "jsonrpc": "2.0",
               "id": 31,
-              "method": "session.history",
-              "params": {"sessionId": "s", "branchId": "b", "after": 124, "limit": 24, "through": 148}
+              "method": "session.history.mobile",
+              "params": {"sessionId": "s", "branchId": "b", "after": 124, "limit": 32, "through": 148}
             }
           }
         ]
@@ -1313,11 +1313,11 @@
         "given": [
           {
             "wire": "appserver",
-            "schema": "HistoryReply",
+            "schema": "MobileHistoryReply",
             "frame": {
               "jsonrpc": "2.0",
               "id": 31,
-              "result": {"events": [], "through": 148, "nextAfter": 148, "done": true}
+              "result": {"items": [], "through": 148, "nextAfter": 148, "done": true, "historySource": "live_owner"}
             }
           }
         ],
@@ -1351,11 +1351,11 @@
         "expect": [
           {
             "wire": "appserver",
-            "schema": "HistoryRequest",
+            "schema": "MobileHistoryRequest",
             "frame": {
               "jsonrpc": "2.0",
               "id": 31,
-              "method": "session.history",
+              "method": "session.history.mobile",
               "params": {"sessionId": "s", "branchId": "b", "after": 124, "limit": 32}
             }
           }
@@ -1366,24 +1366,24 @@
         "given": [
           {
             "wire": "appserver",
-            "schema": "HistoryReply",
+            "schema": "MobileHistoryReply",
             "frame": {
               "jsonrpc": "2.0",
               "id": 31,
               "result": {
-                "events": [
+                "items": [
                   {
                     "id": "e149",
                     "sequence": 149,
-                    "create_at": 149000,
-                    "type": "input",
-                    "name": "message",
-                    "data": {"user": {"content": [{"type": "text", "text": "After reconnect"}]}}
+                    "createAt": 149000,
+                    "kind": "user",
+                    "text": ["After reconnect"]
                   }
                 ],
                 "through": 149,
                 "nextAfter": 149,
-                "done": true
+                "done": true,
+                "historySource": "live_owner"
               }
             }
           }

@@ -358,12 +358,17 @@ impl Connection {
         transcript: bool,
         mobile: bool,
     ) -> Result<Reply, RpcError> {
+        let mobile_forward = mobile && params.after.is_some();
+        let tail = tail && !mobile_forward;
+        let transcript = transcript && !mobile_forward;
         if transcript && !tail {
             return Err(RpcError::invalid("transcript requires tail"));
         }
-        if transcript && params.limit.is_some_and(|limit| limit > HISTORY_PAGE_LIMIT) {
+        if (transcript || mobile_forward)
+            && params.limit.is_some_and(|limit| limit > HISTORY_PAGE_LIMIT)
+        {
             return Err(RpcError::invalid(format!(
-                "transcript limit must be between 1 and {HISTORY_PAGE_LIMIT}"
+                "Projected history limit must be between 1 and {HISTORY_PAGE_LIMIT}"
             )));
         }
         if tail && (params.latest_turn || params.after.is_some()) {
@@ -397,7 +402,7 @@ impl Connection {
             params.limit.unwrap_or(HISTORY_PAGE_LIMIT)
         };
         let window = tail || params.latest_turn || params.before.is_some();
-        if window && !rpc.index.has_session_store() {
+        if (window || mobile_forward) && !rpc.index.has_session_store() {
             return Err(RpcError::invalid(
                 "history windows require the native Session store",
             ));
@@ -562,7 +567,15 @@ impl Connection {
             Some(line) => HistoryRead::Open(line, self.protocol_version()),
             None => HistoryRead::Ended(&tree, self.protocol_version()),
         };
-        let reply = forward_page(&read, branch, after, limit, through, display).await;
+        let projection = if mobile_forward {
+            HistoryProjection::Mobile
+        } else if display {
+            HistoryProjection::Display
+        } else {
+            HistoryProjection::Native
+        };
+        let mut persisted = open.is_none();
+        let reply = forward_page(&read, branch, after, limit, through, projection).await;
         let reply = match reply {
             Err(error)
                 if error
@@ -570,20 +583,32 @@ impl Connection {
                     .as_ref()
                     .is_some_and(|data| data.app_error == "branch_ended") =>
             {
+                persisted = true;
                 forward_page(
                     &HistoryRead::Ended(&tree, self.protocol_version()),
                     branch,
                     after,
                     limit,
                     through,
-                    display,
+                    projection,
                 )
                 .await
             }
             other => other,
         };
         reply.map(|page| {
-            if display {
+            if mobile_forward {
+                use crate::mobile_projection::{HistorySource, MobileHistory};
+                Reply::HistoryMobile(MobileHistory {
+                    page: page.into(),
+                    execution: None,
+                    history_source: if persisted {
+                        HistorySource::Persisted
+                    } else {
+                        HistorySource::LiveOwner
+                    },
+                })
+            } else if display {
                 Reply::HistoryDisplay(page.into())
             } else {
                 Reply::History(page)
@@ -1060,6 +1085,7 @@ const HISTORY_TURN_LIMIT: usize = 4096;
 /// window and in forward paging alike. A Timeline batch is the smallest unit a
 /// page can trim, so a batch above this is returned whole rather than split.
 const HISTORY_TURN_BYTES: usize = 4 * 1024 * 1024;
+const MOBILE_HISTORY_BYTES: usize = 512 * 1024;
 /// The largest reply a built-in read may produce: below the transport's
 /// 16 MiB frame, with room for the envelope. The first batch of any history
 /// page above it fails `history_too_large`; a `session.keys` reply above it
@@ -1610,6 +1636,53 @@ async fn mobile_execution_at(
     }
 }
 
+fn mobile_history_filter() -> QueryFilter {
+    let kinds = |values: &[&str]| QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "kind".into(),
+        },
+        values: values.iter().map(|value| (*value).into()).collect(),
+    };
+    QueryFilter::Or {
+        conditions: vec![
+            kinds(&[
+                "step/text",
+                "step/thinking",
+                "step/model-content",
+                "step/tool-use",
+                "step/tool-call",
+                "step/tool-start",
+                "step/tool-completed",
+                "step/tool-result",
+                "turn/start",
+                "turn/end",
+            ]),
+            QueryFilter::And {
+                conditions: vec![
+                    kinds(&["input/message"]),
+                    QueryFilter::Not {
+                        condition: Box::new(QueryFilter::Present {
+                            value: QueryOperand::Field {
+                                path: "data.ios_execution_policy".into(),
+                            },
+                        }),
+                    },
+                ],
+            },
+            QueryFilter::And {
+                conditions: vec![
+                    kinds(&["input/applied"]),
+                    QueryFilter::Present {
+                        value: QueryOperand::Field {
+                            path: "data.ios_execution".into(),
+                        },
+                    },
+                ],
+            },
+        ],
+    }
+}
+
 async fn display_transcript(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -1668,47 +1741,7 @@ async fn display_transcript(
         ),
         (true, kinds(&["context/compaction"])),
     ];
-    let mobile_only = [(
-        false,
-        QueryFilter::Or {
-            conditions: vec![
-                kinds(&[
-                    "step/text",
-                    "step/thinking",
-                    "step/model-content",
-                    "step/tool-use",
-                    "step/tool-call",
-                    "step/tool-start",
-                    "step/tool-completed",
-                    "step/tool-result",
-                    "turn/start",
-                    "turn/end",
-                ]),
-                QueryFilter::And {
-                    conditions: vec![
-                        kinds(&["input/message"]),
-                        QueryFilter::Not {
-                            condition: Box::new(QueryFilter::Present {
-                                value: QueryOperand::Field {
-                                    path: "data.ios_execution_policy".into(),
-                                },
-                            }),
-                        },
-                    ],
-                },
-                QueryFilter::And {
-                    conditions: vec![
-                        kinds(&["input/applied"]),
-                        QueryFilter::Present {
-                            value: QueryOperand::Field {
-                                path: "data.ios_execution".into(),
-                            },
-                        },
-                    ],
-                },
-            ],
-        },
-    )];
+    let mobile_only = [(false, mobile_history_filter())];
     let filters: &[_] = if mobile { &mobile_only } else { &standard };
     let template = TimelineQuery {
         scope: TimelineQueryScope::Branch,
@@ -1757,7 +1790,7 @@ async fn display_transcript(
         HistoryRead::Open(_, v) | HistoryRead::Ended(_, v) => *v,
     };
     let byte_limit = if mobile {
-        512 * 1024
+        MOBILE_HISTORY_BYTES
     } else {
         HISTORY_TURN_BYTES
     };
@@ -1791,20 +1824,7 @@ async fn display_transcript(
             };
             for row in events {
                 if mobile {
-                    let event =
-                        crate::mobile_projection::MobileEvent::project(&row.event, |query| {
-                            read.read(branch, query)
-                        })
-                        .await
-                        .map_err(history_error)?
-                        .map(|item| serde_json::value::to_raw_value(&item))
-                        .transpose()
-                        .map_err(|error| RpcError::wire(-32603, error.to_string()))?;
-                    items.push(HistoryItem {
-                        sequence: row.event.sequence,
-                        bytes: event.as_ref().map_or(0, |raw| raw.get().len()),
-                        event,
-                    });
+                    items.push(HistoryItem::mobile(read, branch, &row.event).await?);
                 } else {
                     items.extend(history_items(vec![row.event], version)?);
                 }
@@ -1883,7 +1903,8 @@ async fn display_tail(
     let mut kept = Vec::new();
     'page: while next >= low && next > 0 {
         let start = next.saturating_sub(7).max(low);
-        let items = window_items(read, branch, start, next, true, false).await?;
+        let items =
+            window_items(read, branch, start, next, HistoryProjection::Display, false).await?;
         for item in items.into_iter().rev() {
             if item.bytes > REPLY_FRAME_BYTES {
                 return Err(RpcError::app(
@@ -1944,7 +1965,12 @@ async fn window_page(
         .max(1)
         .max(window_start);
     let low = batch_start(read, branch, low, window_start).await?;
-    window_items(read, branch, low, end, display, true).await
+    let projection = if display {
+        HistoryProjection::Display
+    } else {
+        HistoryProjection::Native
+    };
+    window_items(read, branch, low, end, projection, true).await
 }
 
 /// The greatest atomic-batch end at or below `top`, searching no lower than
@@ -1985,18 +2011,25 @@ async fn batch_start(
     Ok(floor)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryProjection {
+    Native,
+    Display,
+    Mobile,
+}
+
 /// `low..=end` through the source query.
 async fn window_items(
     read: &HistoryRead<'_>,
     branch: &str,
     low: u64,
     end: u64,
-    display: bool,
+    projection: HistoryProjection,
     configuration: bool,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let limit = end.saturating_sub(low).saturating_add(1).max(1);
-    let filter = if display {
-        QueryFilter::And {
+    let filter = match projection {
+        HistoryProjection::Display => QueryFilter::And {
             conditions: vec![
                 wire::ProductEvent::query_filter(),
                 QueryFilter::Not {
@@ -2012,9 +2045,9 @@ async fn window_items(
                     }),
                 },
             ],
-        }
-    } else {
-        wire::ProductEvent::query_filter()
+        },
+        HistoryProjection::Mobile => mobile_history_filter(),
+        HistoryProjection::Native => wire::ProductEvent::query_filter(),
     };
     let reply = read
         .read(
@@ -2045,11 +2078,19 @@ async fn window_items(
     let QueryOutput::Events { events } = reply.result else {
         unreachable!("event selection returns events")
     };
-    let version = match read {
-        HistoryRead::Open(_, version) | HistoryRead::Ended(_, version) => *version,
+    let mut visible = if projection == HistoryProjection::Mobile {
+        let mut items = Vec::with_capacity(events.len());
+        for row in events {
+            items.push(HistoryItem::mobile(read, branch, &row.event).await?);
+        }
+        items
+    } else {
+        let version = match read {
+            HistoryRead::Open(_, version) | HistoryRead::Ended(_, version) => *version,
+        };
+        history_items(events.into_iter().map(|row| row.event).collect(), version)?
     };
-    let mut visible = history_items(events.into_iter().map(|row| row.event).collect(), version)?;
-    if display {
+    if projection == HistoryProjection::Display {
         visible.extend(
             compaction_items(
                 read,
@@ -2243,6 +2284,27 @@ struct HistoryItem {
     event: Option<Box<serde_json::value::RawValue>>,
 }
 
+impl HistoryItem {
+    async fn mobile(
+        read: &HistoryRead<'_>,
+        branch: &str,
+        event: &dim_agent_types::AgentEvent,
+    ) -> Result<Self, RpcError> {
+        let projected =
+            crate::mobile_projection::MobileEvent::project(event, |query| read.read(branch, query))
+                .await
+                .map_err(history_error)?
+                .map(|item| serde_json::value::to_raw_value(&item))
+                .transpose()
+                .map_err(|error| RpcError::wire(-32603, error.to_string()))?;
+        Ok(Self {
+            sequence: event.sequence,
+            bytes: projected.as_ref().map_or(0, |raw| raw.get().len()),
+            event: projected,
+        })
+    }
+}
+
 /// The page's events as reply items, each visible form encoded once to size it
 /// and carried in that same form.
 fn history_items(
@@ -2285,8 +2347,14 @@ async fn bounded_batches(
     branch: &str,
     items: &[HistoryItem],
     newest_first: bool,
+    projection: HistoryProjection,
 ) -> Result<std::ops::Range<usize>, RpcError> {
-    if items.iter().map(|item| item.bytes).sum::<usize>() <= HISTORY_TURN_BYTES {
+    let (target, maximum) = if projection == HistoryProjection::Mobile {
+        (MOBILE_HISTORY_BYTES, MOBILE_HISTORY_BYTES)
+    } else {
+        (HISTORY_TURN_BYTES, REPLY_FRAME_BYTES)
+    };
+    if items.iter().map(|item| item.bytes).sum::<usize>() <= target {
         return Ok(0..items.len());
     }
     let (first, first_bytes) = if newest_first {
@@ -2302,13 +2370,11 @@ async fn bounded_batches(
             items[..end].iter().map(|item| item.bytes).sum::<usize>(),
         )
     };
-    if first_bytes > REPLY_FRAME_BYTES {
+    if first_bytes > maximum {
         return Err(RpcError::app(
             -32000,
             "history_too_large",
-            format!(
-                "A history batch is {first_bytes} bytes; a reply frame allows {REPLY_FRAME_BYTES}"
-            ),
+            format!("A history batch is {first_bytes} bytes; a reply frame allows {maximum}"),
         ));
     }
     if newest_first {
@@ -2317,7 +2383,7 @@ async fn bounded_batches(
         let mut start = items.len();
         let mut bytes = 0;
         for index in (0..items.len()).rev() {
-            if bytes + items[index].bytes > HISTORY_TURN_BYTES {
+            if bytes + items[index].bytes > target {
                 break;
             }
             bytes += items[index].bytes;
@@ -2338,7 +2404,7 @@ async fn bounded_batches(
     let mut end = 0;
     let mut bytes = 0;
     for item in items {
-        if bytes + item.bytes > HISTORY_TURN_BYTES {
+        if bytes + item.bytes > target {
             break;
         }
         bytes += item.bytes;
@@ -2385,7 +2451,7 @@ async fn forward_page(
     after: u64,
     limit: usize,
     through: u64,
-    display: bool,
+    projection: HistoryProjection,
 ) -> Result<wire::HistoryResult, RpcError> {
     if after > 0 {
         read.batch_end(branch, after).await.map_err(history_error)?;
@@ -2402,11 +2468,11 @@ async fn forward_page(
         }
     }
     let items = if end > after {
-        window_items(read, branch, after + 1, end, display, true).await?
+        window_items(read, branch, after + 1, end, projection, true).await?
     } else {
         Vec::new()
     };
-    let keep = bounded_batches(read, branch, &items, false).await?;
+    let keep = bounded_batches(read, branch, &items, false, projection).await?;
     let next_after = keep
         .end
         .checked_sub(1)
@@ -2436,7 +2502,7 @@ async fn history_window(
     through: u64,
     turn: crate::storage::TurnWindow,
 ) -> Result<wire::HistoryResult, RpcError> {
-    let keep = bounded_batches(read, branch, &items, true).await?;
+    let keep = bounded_batches(read, branch, &items, true, HistoryProjection::Native).await?;
     let kept = items.split_off(keep.start);
     let next_before = kept.first().map(|item| item.sequence);
     let next_after = kept.last().map_or(through, |item| item.sequence);

@@ -2859,6 +2859,21 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
         history["items"].as_array().unwrap().contains(&live),
         "{history}"
     );
+    let forward = mobile
+        .rpc(
+            "session.history.mobile",
+            json!({"sessionId":id,"branchId":"main","after":0,"limit":100}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !forward.to_string().contains("protected and rejected"),
+        "{forward}"
+    );
+    assert!(
+        forward["items"].as_array().unwrap().contains(&live),
+        "{forward}"
+    );
     let policies = &allowed.metadata.as_ref().unwrap().ios_execution_policies;
     assert_eq!(policies.len(), 1);
     assert_eq!(policies[0].client_policy.name, IosPolicyName::Nano);
