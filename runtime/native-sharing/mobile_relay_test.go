@@ -49,7 +49,7 @@ func TestAccountRelayAddressUsesTicketScheme(t *testing.T) {
 }
 
 func TestMobileRelayTicketHandshake(t *testing.T) {
-	for _, name := range []string{"paired", iosNanoPolicy, iosStorePolicy, "updated unrestricted", "updated Nano", "updated Store on older backend", "ineligible after hello", "incomplete restricted App Server", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server", "re-paired during hello", "cancelled during final authorization"} {
+	for _, name := range []string{"paired", iosNanoPolicy, iosStorePolicy, "updated unrestricted", "updated unrestricted on older backend", "updated Nano", "updated Store on older backend", "ineligible after hello", "incomplete restricted App Server", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server", "re-paired during hello", "cancelled during final authorization"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -79,7 +79,8 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			}
 			ticket := accountTicket{ID: "fixed-mobile-ticket", AccountID: "owner", ComputerID: "computer", AuthorizedClientID: "grant", ClientDeviceID: "installation", Generation: "g2", ClientKey: phone.PublicKey().Bytes(), HostKey: host.PublicKey().Bytes(), Relay: "ws" + strings.TrimPrefix(server.URL, "http") + "/relay", ExpiresAt: time.Now().Add(5 * time.Second)}
 			updated := name == "updated Nano" || name == "updated Store on older backend"
-			unrestrictedControls := name == "updated unrestricted"
+			unrestrictedControls := strings.HasPrefix(name, "updated unrestricted")
+			approvals := name == "updated unrestricted"
 			iosBackend := knownIOSPolicy(name) || name == "updated Nano"
 			iosRead := knownIOSPolicy(name) || updated
 			nativeRead := iosRead || unrestrictedControls
@@ -189,9 +190,9 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 
 			pair := mobileFixturePair
 			if updated {
-				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1","session_steer_v1"`, 1)
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1"`, 1)
 			} else if unrestrictedControls {
-				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","session_cancel_v1","session_steer_v1"`, 1)
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1"`, 1)
 			}
 			if name == "other key" {
 				pair = strings.Replace(pair, "D6po", "A6po", 1)
@@ -204,7 +205,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				if updated {
 					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1"]}}`
 				} else if unrestrictedControls {
-					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","session_cancel_v1","session_steer_v1"]}}`
+					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1"]}}`
 				}
 				if reply := read(); reply != want {
 					t.Fatalf("unexpected pair reply %s", reply)
@@ -263,6 +264,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				wantFeatures := mobileCapabilities{
 					history: name == "updated Nano", groupWorktrees: name == "updated Nano", mergeCatalog: updated,
 					cancel: unrestrictedControls || name == "updated Nano", steer: unrestrictedControls,
+					approvals: approvals,
 				}
 				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(nativeRead, writable, restricted, wantFeatures).Capabilities) {
 					t.Fatalf("unexpected authenticated ping: %+v %v", ping, err)
@@ -396,6 +398,33 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						t.Fatalf("%s response did not confirm a pre-write rejection: %+v %v", method, rejection, err)
 					}
 				}
+				const approve = `{"sessionId":"session-fixture","requestId":"[\"session-fixture\",\"branch-fixture\",\"approval\",\"ask-fixture\"]","decision":"allow"}`
+				if approvals {
+					if response := call(18, "session.load", `{"sessionId":"session-fixture"}`); !bytes.Contains(response, []byte(`"messages":[]`)) {
+						t.Fatalf("session.load did not precede approval replay: %s", response)
+					}
+					if replay := read(); !strings.Contains(replay, `"method":"event/permission:requested"`) || !strings.Contains(replay, `\"branch-fixture\",\"approval\",\"ask-fixture\"`) {
+						t.Fatalf("missing encrypted approval replay: %s", replay)
+					}
+					if response := string(call(19, "permission_response", approve)); response != `{"jsonrpc":"2.0","id":19,"result":{"ok":true}}` {
+						t.Fatalf("native approval was not acknowledged: %s", response)
+					}
+					if resolution := read(); !strings.Contains(resolution, `"method":"event/permission:resolved"`) || !strings.Contains(resolution, `"decision":"allow"`) {
+						t.Fatalf("missing encrypted approval resolution: %s", resolution)
+					}
+					if response := call(20, "session.load", `{"sessionId":"session-fixture"}`); !bytes.Contains(response, []byte(`"messages":[]`)) {
+						t.Fatalf("reattach failed: %s", response)
+					}
+					var final mobileResponse
+					if wire := call(21, "permission_response", approve); json.Unmarshal(wire, &final) != nil || string(final.ID) != "21" || final.Result != nil || final.Error == nil || final.Error.Message != errMobileApprovalMissing.Error() {
+						t.Fatalf("reattach restored a stale card instead of starting from current pending state: %s", wire)
+					}
+				} else {
+					var rejected mobileResponse
+					if wire := call(18, "permission_response", approve); json.Unmarshal(wire, &rejected) != nil || rejected.Result != nil || rejected.Error == nil || rejected.Error.Code != -32601 {
+						t.Fatalf("unnegotiated approval reached the backend: %s", wire)
+					}
+				}
 				if restricted {
 					policyRevoked.Store(true)
 					send(15, "workspace.list", `{}`)
@@ -418,7 +447,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			}
 			wantChecked, wantOpened := int32(0), int32(0)
 			switch name {
-			case "paired", iosNanoPolicy, iosStorePolicy, "updated unrestricted", "updated Nano", "updated Store on older backend",
+			case "paired", iosNanoPolicy, iosStorePolicy, "updated unrestricted", "updated unrestricted on older backend", "updated Nano", "updated Store on older backend",
 				"ineligible after hello", "incomplete restricted App Server", "re-paired during hello", "cancelled during final authorization":
 				wantOpened = 1
 				wantChecked = 2
@@ -484,8 +513,11 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 	if name == "updated Nano" {
 		reply = strings.Replace(reply, `"session.submit.ios"]`, `"session.submit.ios","session.history.mobile.forward","worktree.list","session.catalog.workspaces"]`, 1)
 	}
-	if name == "updated Nano" || name == "updated unrestricted" {
+	if name == "updated Nano" || strings.HasPrefix(name, "updated unrestricted") {
 		reply = strings.Replace(reply, `"session.input_lookup"`, `"session.input_lookup","session.stop"`, 1)
+	}
+	if name == "updated Nano" || name == "updated unrestricted" {
+		reply = strings.Replace(reply, `"session.stop"`, `"session.stop","session.attach.mobile.approvals"`, 1)
 	}
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
@@ -504,6 +536,8 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 	if name == "updated Nano" {
 		directoryOffset = 1
 	}
+	const approvalRequest = `{"jsonrpc":"2.0","method":"approval.request","params":{"sessionId":"session-fixture","branchId":"branch-fixture","requestId":"ask-fixture","call":{"name":"echo","input":{}},"reason":"Approve example"}}`
+	var approvalSettled bool
 	for {
 		var request struct {
 			ID     int
@@ -513,6 +547,12 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 				SelectableOnly bool
 				Limit          int
 				After          *mobileModelTarget
+				SessionIDs     []string
+				SessionID      string
+				BranchID       string
+				RequestID      string
+				Decision       string
+				Mobile         bool
 			}
 		}
 		if err := decoder.Decode(&request); err != nil {
@@ -533,6 +573,32 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 		case paired && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 5+directoryOffset &&
 			request.Params.After != nil && *request.Params.After == (mobileModelTarget{"dimcode-api-oauth", "m1"}):
 			result = `{"models":[{"providerId":"dimcode-api-oauth","providerName":"Fixture","model":{"id":"m2","name":"Model 2"}},{"providerId":"other","providerName":"Other","model":{"id":"m1","name":"Other 1"}}],"next":null}`
+		case name == "updated unrestricted" && request.Method == "session.catalog" && slices.Equal(request.Params.SessionIDs, []string{"session-fixture"}):
+			result = fmt.Sprintf(`{"sessions":[{"sessionId":"session-fixture","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
+		case name == "updated unrestricted" && request.Method == "session.attach" && request.Params.SessionID == "session-fixture" && request.Params.Mobile:
+			if approvalSettled {
+				if _, err := fmt.Fprintln(conn, approvalRequest); err != nil {
+					closed <- err
+					return
+				}
+			}
+			result = fmt.Sprintf(`{"sessionId":"session-fixture","cwd":%q,"defaultBranch":{"branchId":"branch-fixture","sequence":29}}`, workspace)
+		case name == "updated unrestricted" && request.Method == "session.history.mobile" && request.Params.BranchID == "branch-fixture":
+			if !approvalSettled {
+				if _, err := fmt.Fprintln(conn, approvalRequest); err != nil {
+					closed <- err
+					return
+				}
+			}
+			result = `{"items":[],"through":29,"nextAfter":29,"done":true,"historySource":"live_owner","execution":"idle"}`
+		case name == "updated unrestricted" && !approvalSettled && request.Method == "approval.respond" && request.Params.SessionID == "session-fixture" &&
+			request.Params.BranchID == "branch-fixture" && request.Params.RequestID == "ask-fixture" && request.Params.Decision == "allow":
+			approvalSettled = true
+			if _, err := fmt.Fprintln(conn, `{"jsonrpc":"2.0","method":"approval.resolved","params":{"sessionId":"session-fixture","branchId":"branch-fixture","requestId":"ask-fixture","decision":"allow"}}`); err != nil {
+				closed <- err
+				return
+			}
+			result = `{}`
 		default:
 			closed <- errors.New("unexpected method reached the private App Server")
 			return

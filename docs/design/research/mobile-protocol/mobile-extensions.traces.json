@@ -1229,7 +1229,7 @@
         "expect": []
       }
     ],
-    "mobileCapabilities": ["approval_withdraw_v1"]
+    "mobileCapabilities": ["input_accepted_v1", "approval_withdraw_v1"]
   },
   {
     "case": "expired-delta-cursor",

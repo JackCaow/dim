@@ -72,6 +72,8 @@ detail 只读本分支已发布且身份、sequence 同时匹配的完成压缩�
 
 历史和 `session.mobile.event` 复用同一套根会话事实投影。用户行使用 `dim_agent_types::markup::runtime_context` 判断注入内容。内联文件读取保留可显示正文和经过文件工具确认的元信息。原生文件引用和无法端到端表达的可见内容以 `incomplete` 报告；适配器收到该事实时报告读取不完整。手机帧转换、历史与实时的交接及会话切换见 [移动协议 §2–3](../research/mobile-appserver-protocol.md#2-列表首次打开和翻页)。
 
+本机 v4 `hello` 的 `session.attach.mobile.approvals` 表示 `mobile:true` 订阅会继续交付原生 `approval.request`、`approval.resolved` 和 `approval.cancelled`。附加回复先于新订阅的通知。待审批请求复用普通订阅的回放，实时和回放通知均包含原会话、分支和请求 ID，供 `approval.respond` 使用。审批通知不占用聊天历史的断点，也没有回放完成标记。分支审批所有者负责待办和决定的顺序。[通知类型](../../../crates/dim-app-server/src/tree_protocol.rs) · [分支审批](../../../crates/dim-agent-capabilities/src/approval.rs)
+
 ## 3. 窗口与数据读取
 
 1. 固定 through 和原始位置游标。transcript 先按 kind 筛选并限制位置数量；仅协商 tail 时保留原始序号窗口。端点不要求完整批次；旧显式 latestTurn 保持原约定。

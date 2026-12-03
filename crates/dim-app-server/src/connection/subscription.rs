@@ -286,7 +286,14 @@ impl Forward {
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
                     }
-                    let notice = if self.mobile {
+                    let mobile_history = self.mobile
+                        && !matches!(
+                            &event.kind,
+                            EventKind::ApprovalRequest(_)
+                                | EventKind::ApprovalCancelled(_)
+                                | EventKind::ApprovalRespond(_)
+                        );
+                    let notice = if mobile_history {
                         crate::mobile_projection::MobileEvent::project(event, |query| async {
                             let line = connection
                                 .hub

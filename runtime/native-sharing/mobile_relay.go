@@ -154,6 +154,7 @@ func (r *mobileRelay) pair(data []byte) error {
 			mergeCatalog:   slices.Contains(params.Capabilities, mobileCatalogMergeCapability),
 			cancel:         controls && slices.Contains(params.Capabilities, mobileCancelCapability),
 			steer:          controls && r.ticket.ClientPolicy == nil && slices.Contains(params.Capabilities, mobileSteerCapability),
+			approvals:      controls && r.ticket.ClientPolicy == nil && slices.Contains(params.Capabilities, mobileApprovalCapability),
 		}
 	}
 	result := struct {
@@ -264,6 +265,7 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 			mergeCatalog:   r.pairedCapabilities.mergeCatalog && backend.mobileRead,
 			cancel:         r.pairedCapabilities.cancel && input != nil && backend.mobileStop,
 			steer:          r.pairedCapabilities.steer && input != nil,
+			approvals:      r.pairedCapabilities.approvals && input != nil && backend.mobileApprovals,
 		}
 		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil, features)}
 		if err := confirm(func() error {

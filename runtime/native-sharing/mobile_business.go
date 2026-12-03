@@ -299,6 +299,12 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 		} else {
 			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
 		}
+	case "permission_response":
+		if b.features.approvals {
+			reply.Result, err = b.approve(read, request.Params)
+		} else {
+			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
+		}
 	case "submit", "session.create_and_submit", "session.steer":
 		if request.Method == "session.steer" && b.features.steer {
 			reply.Result, err = b.steerSession(read, request.Params)
@@ -310,7 +316,7 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 	}
 	if err != nil {
 		reply.Result = nil
-		if errors.Is(err, errMobileDirectoryParams) || errors.Is(err, errMobileInputParams) || errors.Is(err, errMobileControlTarget) {
+		if errors.Is(err, errMobileDirectoryParams) || errors.Is(err, errMobileInputParams) || errors.Is(err, errMobileControlTarget) || errors.Is(err, errMobileApprovalParams) {
 			reply.Error = &mobileError{Code: -32602, Message: err.Error()}
 		} else {
 			reply.Error = &mobileError{Code: -32000, Message: err.Error()}
@@ -332,6 +338,7 @@ type mobileCapabilities struct {
 	mergeCatalog   bool
 	cancel         bool
 	steer          bool
+	approvals      bool
 }
 
 func (features mobileCapabilities) appendTo(capabilities []string) []string {
@@ -349,6 +356,9 @@ func (features mobileCapabilities) appendTo(capabilities []string) []string {
 	}
 	if features.steer {
 		capabilities = append(capabilities, mobileSteerCapability)
+	}
+	if features.approvals {
+		capabilities = append(capabilities, mobileApprovalCapability)
 	}
 	return capabilities
 }

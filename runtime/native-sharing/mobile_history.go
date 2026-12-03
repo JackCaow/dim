@@ -93,7 +93,8 @@ type v4MobileFact struct {
 
 type v4MobileNotice struct {
 	v4MobileTarget
-	Fact v4MobileFact `json:"event"`
+	Fact     v4MobileFact `json:"event"`
+	approval *v4MobileApprovalNotice
 }
 
 type mobilePart struct {
@@ -156,6 +157,7 @@ type mobileSubscription struct {
 	lastID       string
 	tools        map[mobileToolKey]mobileToolProgress
 	toolBytes    int
+	approvals    map[string]v4MobileApprovalRef
 }
 
 func readMobileLoad(raw json.RawMessage, older bool) (mobileLoadParams, int, error) {
@@ -526,6 +528,10 @@ func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParam
 		b.noticeErr = errMobileHistoryIncomplete
 		return mobileLoadReply{}, b.noticeErr
 	}
+	// The new attachment sends its reply before any approval notices of its own.
+	b.notices = slices.DeleteFunc(b.notices, func(notice v4MobileNotice) bool {
+		return notice.approval != nil && notice.SessionID == params.SessionID
+	})
 	target := v4MobileTarget{SessionID: attached.SessionID, BranchID: attached.DefaultBranch.ID}
 	candidate := &mobileSubscription{v4MobileTarget: target, input: b.input, endpointID: params.EndpointID, projectID: params.ProjectID}
 	reply, cursor, err := b.historyPage(ctx, target, mobileHistoryCursor{}, limit, candidate)
@@ -590,14 +596,28 @@ func (b *mobileBusiness) detach(ctx context.Context, sessionID string) error {
 }
 
 func (b *mobileBusiness) bufferNotice(message mobileBackendMessage) error {
-	if message.Method != "session.mobile.event" {
-		return nil
-	}
 	var notice v4MobileNotice
-	if err := json.Unmarshal(message.Params, &notice); err != nil || notice.SessionID == "" || notice.BranchID == "" || !notice.Fact.valid() {
-		return errMobileHistoryIncomplete
-	}
-	if notice.SessionID != b.attaching && (b.active == nil || notice.v4MobileTarget != b.active.v4MobileTarget) {
+	switch message.Method {
+	case "session.mobile.event":
+		if err := json.Unmarshal(message.Params, &notice); err != nil || notice.SessionID == "" || notice.BranchID == "" || !notice.Fact.valid() {
+			return errMobileHistoryIncomplete
+		}
+		if notice.SessionID != b.attaching && (b.active == nil || notice.v4MobileTarget != b.active.v4MobileTarget) {
+			return nil
+		}
+	case "approval.request", "approval.resolved", "approval.cancelled":
+		if !b.features.approvals {
+			return nil
+		}
+		approval := v4MobileApprovalNotice{method: message.Method}
+		if json.Unmarshal(message.Params, &approval) != nil || approval.SessionID == "" || approval.BranchID == "" || approval.RequestID == "" {
+			return errMobileHistoryIncomplete
+		}
+		if approval.SessionID != b.attaching && (b.active == nil || approval.SessionID != b.active.SessionID) {
+			return nil
+		}
+		notice = v4MobileNotice{v4MobileTarget: approval.v4MobileTarget, approval: &approval}
+	default:
 		return nil
 	}
 	b.noticeBytes += len(message.Params)
@@ -621,6 +641,14 @@ func (b *mobileBusiness) flushNotices(send func(mobileNotification) error) error
 		return nil
 	}
 	for _, notice := range b.notices {
+		if notice.approval != nil {
+			if notice.SessionID == active.SessionID {
+				if err := active.projectApproval(*notice.approval, send); err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		if notice.v4MobileTarget != active.v4MobileTarget {
 			continue
 		}
