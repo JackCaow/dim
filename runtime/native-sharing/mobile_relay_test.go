@@ -419,3 +419,20 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		}
 	}
 }
+
+func TestMobileReadCapabilitiesRequireTheFullNativeReadContract(t *testing.T) {
+	features := []string{"session.history.mobile", "session.catalog", "session.catalog.sessionIds", "session.workspace.summaries", "session.attach.expectedCwd"}
+	for i, missing := range features {
+		t.Run(missing, func(t *testing.T) {
+			partial := append(append([]string{}, features[:i]...), features[i+1:]...)
+			ping := mobileBusinessPing(mobileBackendCanRead(partial))
+			if len(ping.Capabilities) != 1 || ping.Capabilities[0] != "dim.app-server.v4" {
+				t.Fatalf("missing %s, but ping enabled reads: %v", missing, ping.Capabilities)
+			}
+		})
+	}
+	ping := mobileBusinessPing(mobileBackendCanRead(features))
+	if strings.Join(ping.Capabilities, ",") != "dim.app-server.v4,workspace_catalog_v1,workspace_terminal_sessions_v1,session_load_summary_v1" {
+		t.Fatalf("unexpected capabilities for a ready read-only host: %v", ping.Capabilities)
+	}
+}

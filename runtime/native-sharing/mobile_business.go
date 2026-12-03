@@ -55,7 +55,7 @@ var (
 	errMobileBackendRejected      = errors.New("The App Server rejected the read. Refresh and try again.")
 )
 
-func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage) error {
+func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage, backendClosed <-chan struct{}) error {
 	if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
 		return err
 	}
@@ -86,7 +86,12 @@ func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend,
 					return
 				}
 				if frame.request.Method == "rcp.ping" {
-					reply := mobileResponse{Version: "2.0", ID: frame.request.ID, Result: mobileBusinessPing()}
+					select {
+					case <-backendClosed:
+						return
+					default:
+					}
+					reply := mobileResponse{Version: "2.0", ID: frame.request.ID, Result: mobileBusinessPing(backend.mobileRead)}
 					if err := r.write(reply, time.Time{}); err != nil {
 						return
 					}
@@ -198,8 +203,6 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 	defer cancel()
 	var err error
 	switch request.Method {
-	case "rcp.ping":
-		reply.Result = mobileBusinessPing()
 	case "workspace.list":
 		reply.Result, err = b.directory.workspaceList(read, request.Params)
 	case "session.list":
@@ -241,6 +244,10 @@ type mobilePing struct {
 	Capabilities    []string `json:"capabilities"`
 }
 
-func mobileBusinessPing() mobilePing {
-	return mobilePing{true, time.Now().UnixMilli(), mobileRCPVersion, []string{"dim.app-server.v4"}}
+func mobileBusinessPing(read bool) mobilePing {
+	capabilities := []string{"dim.app-server.v4"}
+	if read {
+		capabilities = append(capabilities, "workspace_catalog_v1", "workspace_terminal_sessions_v1", "session_load_summary_v1")
+	}
+	return mobilePing{true, time.Now().UnixMilli(), mobileRCPVersion, capabilities}
 }

@@ -210,7 +210,7 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		if err != nil {
 			return err
 		}
-		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing()}
+		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead)}
 		if err := confirm(func() error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -236,7 +236,7 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		}); err != nil {
 			return err
 		}
-		return r.serveBusiness(ctx, backend, backendFrames)
+		return r.serveBusiness(ctx, backend, backendFrames, backendClosed)
 	}
 }
 

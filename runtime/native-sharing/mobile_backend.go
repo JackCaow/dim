@@ -126,9 +126,21 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 	ready = true
 	return &mobileBackend{
 		conn: conn, frames: reader,
-		mobileRead: slices.Contains(reply.Result.Features, "session.history.mobile"),
+		mobileRead: mobileBackendCanRead(reply.Result.Features),
 		modelQuery: slices.Contains(reply.Result.Features, mobileModelQuery),
 	}, nil
+}
+
+func mobileBackendCanRead(features []string) bool {
+	for _, feature := range []string{
+		"session.history.mobile", "session.catalog", "session.catalog.sessionIds",
+		"session.workspace.summaries", "session.attach.expectedCwd",
+	} {
+		if !slices.Contains(features, feature) {
+			return false
+		}
+	}
+	return true
 }
 
 // readFrames starts before the candidate is published. EOF and invalid local
