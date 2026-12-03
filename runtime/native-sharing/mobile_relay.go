@@ -22,9 +22,11 @@ import (
 )
 
 const (
-	mobileFrameLimit = 1 << 20
-	mobileWriteWait  = 3 * time.Second
-	mobileRCPVersion = 2
+	mobileFrameLimit     = 1 << 20
+	mobileWriteWait      = 3 * time.Second
+	mobileRelayKeepalive = 30 * time.Second
+	mobilePeerIdle       = 60 * time.Second
+	mobileRCPVersion     = 2
 )
 
 type mobileRelay struct {
@@ -136,6 +138,9 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 	defer r.socket.Close()
 	stop := context.AfterFunc(ctx, func() { r.socket.Close() })
 	defer stop()
+	keepalive, endKeepalive := context.WithCancel(ctx)
+	defer endKeepalive()
+	go r.keepRelayAlive(keepalive)
 	if err := r.socket.SetReadDeadline(r.ticket.ExpiresAt); err != nil {
 		return err
 	}
@@ -199,9 +204,9 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 				backend.conn.Close()
 				<-stopped
 			}()
-			if err := r.socket.SetReadDeadline(time.Time{}); err != nil {
-				return err
-			}
+		}
+		if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
+			return err
 		}
 		reply := mobileResponse{Version: "2.0", ID: request.ID}
 		if request.Method == "rcp.ping" {
@@ -221,6 +226,22 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 			r.attached.Store(true)
 			if !promote() {
 				return errors.New("mobile ticket was replaced before becoming active")
+			}
+		}
+	}
+}
+
+func (r *mobileRelay) keepRelayAlive(ctx context.Context) {
+	tick := time.NewTicker(mobileRelayKeepalive)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if err := r.socket.WriteControl(websocket.PingMessage, nil, time.Now().Add(mobileWriteWait)); err != nil {
+				r.socket.Close()
+				return
 			}
 		}
 	}

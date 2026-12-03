@@ -174,7 +174,7 @@ func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, 
 			}
 			return active[id].link == peer.link
 		})
-		if done != nil && !temporary && (v.control == nil || v.Owner != connected.Owner || v.control.ComputerID != connected.ComputerID || v.control.Token.AccessToken != connected.Token.AccessToken || mobileReady != connectedMobile) {
+		if done != nil && (mobileReady != connectedMobile || !temporary && (v.control == nil || v.Owner != connected.Owner || v.control.ComputerID != connected.ComputerID || v.control.Token.AccessToken != connected.Token.AccessToken)) {
 			stop()
 		}
 		if done == nil && v.control != nil && !now.Before(retryAt) {
@@ -201,7 +201,7 @@ func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, 
 			if time.Since(started) >= 30*time.Second {
 				backoff = time.Second
 			}
-			if v.control != nil && connected.Token.AccessToken == v.control.Token.AccessToken {
+			if v.control != nil && connected.Token.AccessToken == v.control.Token.AccessToken && connectedMobile == mobileReady {
 				retryAt = time.Now().Add(backoff)
 				backoff = min(2*backoff, 30*time.Second)
 			} else {
