@@ -141,11 +141,18 @@ func (b *mobileBusiness) sendInput(ctx context.Context, raw json.RawMessage) (mo
 	if err := decodeMobileInput(raw, &params); err != nil {
 		return mobileInputReply{}, err
 	}
-	id, err := mobileClientUUID(params.ID)
-	if err != nil || params.Message == nil || strings.TrimSpace(*params.Message) == "" && len(params.Attachments) == 0 {
+	if params.Message == nil || strings.TrimSpace(*params.Message) == "" && len(params.Attachments) == 0 {
 		return mobileInputReply{}, errMobileInputParams
 	}
 	target, err := parseMobileInputTarget(params.Target)
+	if err != nil {
+		return mobileInputReply{}, err
+	}
+	return b.submitPhoneInput(ctx, params.ID, target, *params.Message, params.Attachments, false)
+}
+
+func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target mobileInputTarget, message string, attachments []mobileInputAttachment, steer bool) (mobileInputReply, error) {
+	nativeID, err := b.input.operationID(id, steer)
 	if err != nil {
 		return mobileInputReply{}, err
 	}
@@ -153,28 +160,29 @@ func (b *mobileBusiness) sendInput(ctx context.Context, raw json.RawMessage) (mo
 		Target      mobileInputTarget
 		Message     string
 		Attachments []mobileInputAttachment `json:",omitempty"`
-	}{target, *params.Message, params.Attachments})
+		Steer       bool                    `json:",omitempty"`
+	}{target, message, attachments, steer})
 	if err != nil {
 		return mobileInputReply{}, err
 	}
 	intent := sha256.Sum256(wire)
 	record := mobileInputRecord{
-		ID: params.ID, NativeID: b.input.nativeID(id), Intent: hex.EncodeToString(intent[:]), Original: target,
+		ID: id, NativeID: nativeID, Steer: steer, Intent: hex.EncodeToString(intent[:]), Original: target,
 		Target: v4MobileTarget{SessionID: target.SessionID, BranchID: target.BranchID}, Phase: inputSubmitting,
 	}
 	prior, err := b.input.find(record.NativeID)
 	if err == nil {
 		if prior.Intent != record.Intent {
-			return mobileInputReply{State: "conflict", ID: params.ID, Reason: "intent_changed"}, nil
+			return mobileInputReply{State: "conflict", ID: id, Reason: "intent_changed"}, nil
 		}
 		if prior.Phase != inputNotWritten {
-			return b.inputReceipt(ctx, prior, params.ID), nil
+			return b.inputReceipt(ctx, prior, id), nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return mobileInputReply{State: "unknown", ID: params.ID}, nil
+		return mobileInputReply{State: "unknown", ID: id}, nil
 	}
-	notWritten := mobileInputReply{State: "notWritten", ID: params.ID}
-	if len(params.Attachments) != 0 {
+	notWritten := mobileInputReply{State: "notWritten", ID: id}
+	if len(attachments) != 0 {
 		notWritten.Reason = "attachments_unavailable"
 		return notWritten, nil
 	}
@@ -200,13 +208,13 @@ func (b *mobileBusiness) sendInput(ctx context.Context, raw json.RawMessage) (mo
 	}
 	record, dispatch, err := b.input.claim(ctx, record)
 	if errors.Is(err, errMobileInputConflict) {
-		return mobileInputReply{State: "conflict", ID: params.ID, Reason: "intent_changed"}, nil
+		return mobileInputReply{State: "conflict", ID: id, Reason: "intent_changed"}, nil
 	}
 	if err != nil {
-		return mobileInputReply{State: "unknown", ID: params.ID}, nil
+		return mobileInputReply{State: "unknown", ID: id}, nil
 	}
 	if !dispatch {
-		return b.inputReceipt(ctx, record, params.ID), nil
+		return b.inputReceipt(ctx, record, id), nil
 	}
 	if err := b.inputAuthorize(ctx); err != nil {
 		return b.inputRejected(record, "authorization_changed"), nil
@@ -242,9 +250,13 @@ func (b *mobileBusiness) sendInput(ctx context.Context, raw json.RawMessage) (mo
 	lookup := v4MobileInputLookup{record.Target, record.NativeID.String()}
 	var receipt v4MobileInputReceipt
 	method := "session.submit"
-	var nativeParams any = v4MobileSubmit{lookup, "queue", *params.Message}
+	mode := "queue"
+	if steer {
+		mode = "steer"
+	}
+	var nativeParams any = v4MobileSubmit{lookup, mode, message}
 	if policy := b.eligibility; policy != nil {
-		input := v4MobileIOSSubmit{v4MobileInputLookup: lookup, Text: *params.Message}
+		input := v4MobileIOSSubmit{v4MobileInputLookup: lookup, Text: message}
 		input.Policy.Owner = policy.Owner
 		input.Policy.ClientPolicy = policy.ClientPolicy
 		method, nativeParams = mobileIOSSubmitMethod, input
@@ -343,8 +355,8 @@ func (b *mobileBusiness) inputReceipt(ctx context.Context, record mobileInputRec
 					return record.reply(id)
 				}
 				record.Event = receipt.Event.ID
-				_ = b.input.save(record)
 			}
+			_ = b.input.save(record)
 		}
 	}
 	return record.reply(id)

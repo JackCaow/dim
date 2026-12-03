@@ -20,6 +20,7 @@ type mobileBackend struct {
 	mobileRead            bool
 	modelQuery            bool
 	mobileInput           bool
+	mobileStop            bool
 	iosInput              bool
 	mobileHistoryForward  bool
 	mobileWorktreeCatalog bool
@@ -135,6 +136,7 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 		modelQuery: slices.Contains(reply.Result.Features, mobileModelQuery),
 		mobileInput: canRead && slices.Contains(reply.Result.Features, "session.create") &&
 			slices.Contains(reply.Result.Features, "session.submit") && slices.Contains(reply.Result.Features, "session.input_lookup"),
+		mobileStop:           canRead && slices.Contains(reply.Result.Features, mobileNativeStop),
 		iosInput:             slices.Contains(reply.Result.Features, mobileIOSSubmitMethod),
 		mobileHistoryForward: canRead && slices.Contains(reply.Result.Features, mobileHistoryForwardFeature),
 		mobileWorktreeCatalog: canRead && slices.Contains(reply.Result.Features, mobileWorktreeListMethod) &&

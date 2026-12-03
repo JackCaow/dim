@@ -1,5 +1,35 @@
 [
   {
+    "shape": "ExistingTarget",
+    "valid": true,
+    "value": {"sessionId": "s1", "branchId": "b1"}
+  },
+  {
+    "shape": "ExistingTarget",
+    "valid": false,
+    "value": {"sessionId": "s1"}
+  },
+  {
+    "shape": "BoundStopResult",
+    "valid": true,
+    "value": {"ok": true}
+  },
+  {
+    "shape": "BoundSteerParams",
+    "valid": true,
+    "value": {"sessionId": "s1", "branchId": "b1", "clientMessageId": "phone-1", "message": "steer"}
+  },
+  {
+    "shape": "BoundSteerParams",
+    "valid": false,
+    "value": {"sessionId": "s1", "clientMessageId": "phone-1", "message": "steer"}
+  },
+  {
+    "shape": "BoundSteerParams",
+    "valid": false,
+    "value": {"sessionId": "s1", "branchId": "b1", "clientMessageId": "phone-1", "message": "steer", "attachments": [{"uploadId": "up"}]}
+  },
+  {
     "shape": "SendParams",
     "valid": true,
     "value": {

@@ -28,6 +28,7 @@ const (
 type mobileInputRecord struct {
 	Intent   string            `json:"intent"`
 	ID       string            `json:"clientMessageId"`
+	Steer    bool              `json:"steer,omitempty"`
 	NativeID uuid.UUID         `json:"submissionId"`
 	Original mobileInputTarget `json:"originalTarget"`
 	Phase    mobileInputPhase  `json:"phase"`
@@ -63,6 +64,20 @@ func (s mobileInputStore) nativeID(id uuid.UUID) uuid.UUID {
 	return uuid.NewHash(sha256.New(), uuid.NameSpaceOID, []byte(s.scope+id.String()), 8)
 }
 
+func (s mobileInputStore) operationID(text string, steer bool) (uuid.UUID, error) {
+	if steer && !validMobileSteerID(text) {
+		return uuid.Nil, errMobileInputParams
+	}
+	id, err := mobileClientUUID(text)
+	if err == nil {
+		return s.nativeID(id), nil
+	}
+	if !steer {
+		return uuid.Nil, err
+	}
+	return uuid.NewHash(sha256.New(), uuid.NameSpaceOID, []byte(s.scope+"\x00steer\x00"+text), 8), nil
+}
+
 func (s mobileInputStore) path(id uuid.UUID) string {
 	return filepath.Join(s.dir, "rcp-input-v1-"+s.scope+"-"+id.String()+".json")
 }
@@ -72,8 +87,8 @@ func (s mobileInputStore) find(id uuid.UUID) (mobileInputRecord, error) {
 	if err := load(s.path(id), &record); err != nil {
 		return record, err
 	}
-	mobileID, err := uuid.Parse(record.ID)
-	if err != nil || record.NativeID != id || s.nativeID(mobileID) != id || record.Intent == "" {
+	operationID, err := s.operationID(record.ID, record.Steer)
+	if err != nil || record.NativeID != id || operationID != id || record.Intent == "" {
 		return mobileInputRecord{}, errors.New("invalid saved mobile input")
 	}
 	return record, nil

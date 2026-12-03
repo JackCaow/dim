@@ -42,6 +42,7 @@ type mobileBusiness struct {
 	directory      mobileDirectory
 	mobileRead     bool
 	modelQuery     bool
+	features       mobileCapabilities
 	input          *mobileInputStore
 	inputAuthorize func(context.Context) error
 	historyTokens  *mobileHistoryTokens
@@ -76,7 +77,7 @@ func (e *mobileBackendError) Unwrap() error {
 	return errMobileBackendRejected
 }
 
-func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage, backendClosed <-chan struct{}, checkPolicy mobilePolicyCheck, eligibility accountIOSEligibility, input *mobileInputStore, reads mobileReadCapabilities) error {
+func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage, backendClosed <-chan struct{}, checkPolicy mobilePolicyCheck, eligibility accountIOSEligibility, input *mobileInputStore, features mobileCapabilities) error {
 	if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
 		return err
 	}
@@ -112,7 +113,7 @@ func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend,
 						return
 					default:
 					}
-					reply := mobileResponse{Version: "2.0", ID: frame.request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil, reads)}
+					reply := mobileResponse{Version: "2.0", ID: frame.request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil, features)}
 					if err := r.write(reply, time.Time{}); err != nil {
 						return
 					}
@@ -132,14 +133,14 @@ func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend,
 	business := mobileBusiness{
 		reader: serverFrames, writer: json.NewEncoder(backend.conn), closer: backend.conn, requestID: 1,
 		mobileRead: backend.mobileRead, modelQuery: backend.modelQuery, endpointID: "native-" + r.ticket.ComputerID,
-		input: input, inputAuthorize: r.inputAuthorize,
+		input: input, inputAuthorize: r.inputAuthorize, features: features,
 	}
-	if reads.history {
+	if features.history {
 		business.historyTokens = &r.historyTokens
 	}
 	business.directory.call = business.call
-	business.directory.groupWorktrees = reads.groupWorktrees
-	business.directory.mergeCatalog = reads.mergeCatalog
+	business.directory.groupWorktrees = features.groupWorktrees
+	business.directory.mergeCatalog = features.mergeCatalog
 	var refresh <-chan time.Time
 	var policyTimer *time.Timer
 	if checkPolicy != nil {
@@ -292,14 +293,24 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 		} else {
 			reply.Result, err = b.historySync(read, request.Params)
 		}
+	case "session.cancel":
+		if b.features.cancel {
+			reply.Result, err = b.cancelSession(read, request.Params)
+		} else {
+			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
+		}
 	case "submit", "session.create_and_submit", "session.steer":
+		if request.Method == "session.steer" && b.features.steer {
+			reply.Result, err = b.steerSession(read, request.Params)
+			break
+		}
 		reply.Error = &mobileError{Code: -32602, Message: "This host is available for read-only mobile access. The message was not sent."}
 	default:
 		reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
 	}
 	if err != nil {
 		reply.Result = nil
-		if errors.Is(err, errMobileDirectoryParams) || errors.Is(err, errMobileInputParams) {
+		if errors.Is(err, errMobileDirectoryParams) || errors.Is(err, errMobileInputParams) || errors.Is(err, errMobileControlTarget) {
 			reply.Error = &mobileError{Code: -32602, Message: err.Error()}
 		} else {
 			reply.Error = &mobileError{Code: -32000, Message: err.Error()}
@@ -315,26 +326,34 @@ type mobilePing struct {
 	Capabilities    []string `json:"capabilities"`
 }
 
-type mobileReadCapabilities struct {
+type mobileCapabilities struct {
 	history        bool
 	groupWorktrees bool
 	mergeCatalog   bool
+	cancel         bool
+	steer          bool
 }
 
-func (reads mobileReadCapabilities) appendTo(capabilities []string) []string {
-	if reads.history {
+func (features mobileCapabilities) appendTo(capabilities []string) []string {
+	if features.history {
 		capabilities = append(capabilities, mobileHistoryResumeCapability)
 	}
-	if reads.groupWorktrees {
+	if features.groupWorktrees {
 		capabilities = append(capabilities, mobileWorktreeGroupCapability)
 	}
-	if reads.mergeCatalog {
+	if features.mergeCatalog {
 		capabilities = append(capabilities, mobileCatalogMergeCapability)
+	}
+	if features.cancel {
+		capabilities = append(capabilities, mobileCancelCapability)
+	}
+	if features.steer {
+		capabilities = append(capabilities, mobileSteerCapability)
 	}
 	return capabilities
 }
 
-func mobileBusinessPing(read, input, restricted bool, reads mobileReadCapabilities) mobilePing {
+func mobileBusinessPing(read, input, restricted bool, features mobileCapabilities) mobilePing {
 	capabilities := []string{"dim.app-server.v4"}
 	if read {
 		capabilities = append(capabilities,
@@ -349,5 +368,5 @@ func mobileBusinessPing(read, input, restricted bool, reads mobileReadCapabiliti
 			capabilities = append(capabilities, mobileIOSExecutionCapability)
 		}
 	}
-	return mobilePing{true, time.Now().UnixMilli(), mobileRCPVersion, reads.appendTo(capabilities)}
+	return mobilePing{true, time.Now().UnixMilli(), mobileRCPVersion, features.appendTo(capabilities)}
 }

@@ -13,6 +13,27 @@
       "required": ["sessionId", "branchId"],
       "additionalProperties": false
     },
+    "BoundStopResult": {
+      "type": "object",
+      "properties": {"ok": {"const": true}},
+      "required": ["ok"],
+      "additionalProperties": false
+    },
+    "BoundSteerParams": {
+      "type": "object",
+      "properties": {
+        "sessionId": {"type": "string", "minLength": 1},
+        "branchId": {"type": "string", "minLength": 1},
+        "clientMessageId": {
+          "type": "string", "pattern": "^(?:\\S|\\S[\\s\\S]*\\S)$", "maxLength": 128,
+          "description": "The host checks the 128 UTF-16 code unit limit."
+        },
+        "message": {"type": "string", "pattern": "\\S"},
+        "attachments": {"type": "array", "maxItems": 0}
+      },
+      "required": ["sessionId", "branchId", "clientMessageId", "message"],
+      "additionalProperties": false
+    },
     "ModelTarget": {
       "type": "object",
       "properties": {
