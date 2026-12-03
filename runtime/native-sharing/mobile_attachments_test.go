@@ -218,6 +218,8 @@ func testMobileAttachmentCreatedInput(t *testing.T, lostReceipt bool) {
 	var created, submitted, imported atomic.Int32
 	handle := func(request mobileInputTestRequest) string {
 		switch request.Method {
+		case "session.workspace.summaries":
+			return fmt.Sprintf(`{"workspaces":[{"cwd":%q,"nonAcpSessionCount":1}]}`, workspace)
 		case "session.create":
 			created.Add(1)
 			return `{"sessionId":"new"}`
@@ -248,7 +250,6 @@ func testMobileAttachmentCreatedInput(t *testing.T, lostReceipt bool) {
 	}
 	configure := func() *mobileBusiness {
 		b := inputTestBusiness(t, store, handle)
-		b.directory.workspace = map[string]string{hash: workspace}
 		b.attachments = &mobileAttachmentStore{dir}
 		b.fileImport = func(_ context.Context, header mobileNativeUploadHeader, _ io.Reader, _ func(context.Context) error) (mobileNativeFile, bool, error) {
 			imported.Add(1)
@@ -263,6 +264,7 @@ func testMobileAttachmentCreatedInput(t *testing.T, lostReceipt bool) {
 		return b
 	}
 	first := configure()
+	first.directory.workspace = map[string]string{hash: workspace}
 	data := []byte("file body")
 	upload := attachmentFrame(fixtureInputID, fmt.Sprintf(`"createSession":{"clientMessageId":%q,"workspaceRootHash":%q}`, fixtureInputID, hash),
 		"file.txt", "text/plain", 0, data, data, 0, true)
@@ -273,6 +275,10 @@ func testMobileAttachmentCreatedInput(t *testing.T, lostReceipt bool) {
 	if repeated, failure := mobileAttachmentTestCall(t, configure(), upload); failure != nil || repeated != staged {
 		t.Fatalf("lost first-and-final chunk receipt: %+v %+v", repeated, failure)
 	}
+	unrelated := strings.Replace(upload, hash, strings.Repeat("0", 64), 1)
+	if _, failure := mobileAttachmentTestCall(t, configure(), unrelated); failure == nil || failure.Code != -32602 || created.Load() != 0 {
+		t.Fatalf("an unknown workspace was admitted: %+v", failure)
+	}
 	ref, _ := json.Marshal(mobileInputAttachment{staged.ID, "file.txt", "text/plain", uint64(len(data))})
 	params := fmt.Sprintf(`{"target":{"workspaceId":%q},"clientMessageId":%q,"message":"keep this draft","attachments":[%s]}`, hash, fixtureInputID, ref)
 	want := mobileInputReply{State: "created", ID: fixtureInputID, Session: "new", Branch: "main", Input: "notSubmitted"}
@@ -281,7 +287,7 @@ func testMobileAttachmentCreatedInput(t *testing.T, lostReceipt bool) {
 		want.State, want.Input, want.Event = "accepted", "", "accepted"
 		wantSubmits = 1
 	}
-	for _, business := range []*mobileBusiness{first, configure()} {
+	for _, business := range []*mobileBusiness{configure(), first} {
 		if got := inputTestCall(t, business, "session.send_input", params); got != want {
 			t.Fatalf("lost the original session or claimed the input was sent: %+v", got)
 		}

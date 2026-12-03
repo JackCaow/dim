@@ -213,6 +213,16 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 	model := target.Model
 	if target.WorkspaceID != "" && !resumeFiles {
 		cwd = b.directory.workspace[target.WorkspaceID]
+		if cwd == "" && hasFiles {
+			if b.inputAuthorize(ctx) != nil {
+				notWritten.Reason = "authorization_changed"
+				return notWritten, nil
+			}
+			cwd, err = b.directory.restoreAttachmentWorkspace(ctx, target.WorkspaceID)
+			if err != nil {
+				cwd = ""
+			}
+		}
 		if cwd == "" {
 			notWritten.Reason = "workspace_unavailable"
 			return notWritten, nil

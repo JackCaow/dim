@@ -74,7 +74,7 @@ func (b *mobileBusiness) attachmentUpload(ctx context.Context, raw json.RawMessa
 		if (operation != "" && operation != create.Operation) ||
 			(create.EndpointID != "" && create.EndpointID != b.endpointID) ||
 			(project != "" && project != workspace) ||
-			b.directory.workspace[workspace] == "" {
+			!validMobileWorkspaceHash(workspace) {
 			return empty, errMobileAttachmentParams
 		}
 		operation, target.WorkspaceID = create.Operation, workspace
@@ -99,6 +99,11 @@ func (b *mobileBusiness) attachmentUpload(ctx context.Context, raw json.RawMessa
 	defer unlock()
 	if err := b.inputAuthorize(ctx); err != nil {
 		return empty, errMobileControlDenied
+	}
+	if target.WorkspaceID != "" {
+		if _, err := b.directory.restoreAttachmentWorkspace(ctx, target.WorkspaceID); err != nil {
+			return empty, err
+		}
 	}
 	slot := mobileAttachmentSlot{nativeID, *params.Index, target, mobileInputAttachment{
 		ID: id, Name: params.Name, MediaType: params.MediaType, Size: uint64(params.Size),

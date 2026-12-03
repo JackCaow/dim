@@ -137,6 +137,35 @@ func (d *mobileDirectory) groupedWorkspaceList(ctx context.Context, params mobil
 	return output, nil
 }
 
+func (d *mobileDirectory) restoreAttachmentWorkspace(ctx context.Context, hash string) (string, error) {
+	if cwd := d.workspace[hash]; cwd != "" {
+		return cwd, nil
+	}
+	if !validMobileWorkspaceHash(hash) {
+		return "", errMobileAttachmentParams
+	}
+	index, err := d.worktreeView(ctx)
+	if err != nil {
+		return "", err
+	}
+	if index == nil {
+		index = &mobileWorktreeIndex{}
+	}
+	_, routes, err := d.groupedWorkspaceSnapshot(ctx, mobileWorkspaceListParams{}, index)
+	if err != nil {
+		return "", err
+	}
+	cwd := routes[hash]
+	if cwd == "" {
+		return "", errMobileAttachmentParams
+	}
+	if d.workspace == nil {
+		d.workspace = make(map[string]string)
+	}
+	d.workspace[hash] = cwd
+	return cwd, nil
+}
+
 func (d *mobileDirectory) groupedWorkspaceSnapshot(ctx context.Context, params mobileWorkspaceListParams, index *mobileWorktreeIndex) ([]mobileWorkspaceItem, map[string]string, error) {
 	rows := []mobileWorkspaceItem{}
 	routes := make(map[string]string)
