@@ -311,6 +311,22 @@
     }
   },
   {
+    "shape": "ResumableAttachmentUploadParams",
+    "valid": true,
+    "value": {"sessionId": "s1", "clientMessageId": "12345678-8c60-4d54-9000-123456789abc", "attachmentIndex": 0, "contentDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "photo.png", "mediaType": "image/png", "size": 5, "offset": 0, "base64": "aGVsbG8=", "eof": true}
+  },
+  {
+    "shape": "ResumableAttachmentUploadParams",
+    "valid": true,
+    "value": {"createSession": {"clientMessageId": "12345678-8c60-4d54-9000-123456789abc", "workspaceRootHash": "w1"}, "attachmentIndex": 1, "contentDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "file.txt", "mediaType": "text/plain", "size": 20, "offset": 0, "base64": "aGVsbG8=", "eof": false}
+  },
+  {
+    "shape": "ResumableAttachmentUploadParams",
+    "valid": false,
+    "value": {"sessionId": "s1", "clientMessageId": "12345678-8c60-4d54-9000-123456789abc", "attachmentIndex": 0, "contentDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "large.bin", "mediaType": "application/octet-stream", "size": 16777217, "offset": 0, "base64": "aGVsbG8=", "eof": false}
+  },
+  {"shape": "AttachmentImportUnknown", "valid": true, "value": {"kind": "attachment_import_unknown"}},
+  {
     "shape": "ModelGuardFields",
     "valid": true,
     "value": {"expectedTarget": {"providerId": "p", "modelId": "m"}}

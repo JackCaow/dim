@@ -17,6 +17,8 @@ const mobileBackendVersion = 4
 type mobileBackend struct {
 	conn                  io.ReadWriteCloser
 	frames                *bufio.Scanner
+	instanceID            string
+	mobileUpload          bool
 	mobileRead            bool
 	modelQuery            bool
 	mobileInput           bool
@@ -138,9 +140,10 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 	canReadModel := canRead && slices.Contains(reply.Result.Features, mobileNativeModelGet)
 	canQueryModels := slices.Contains(reply.Result.Features, mobileModelQuery)
 	return &mobileBackend{
-		conn: conn, frames: reader,
-		mobileRead: canRead,
-		modelQuery: canQueryModels,
+		conn: conn, frames: reader, instanceID: reply.Result.InstanceID,
+		mobileUpload: slices.Contains(reply.Result.Features, mobileNativeUploadMethod),
+		mobileRead:   canRead,
+		modelQuery:   canQueryModels,
 		mobileInput: canRead && slices.Contains(reply.Result.Features, "session.create") &&
 			slices.Contains(reply.Result.Features, "session.submit") && slices.Contains(reply.Result.Features, "session.input_lookup"),
 		mobileStop:           canRead && slices.Contains(reply.Result.Features, mobileNativeStop),

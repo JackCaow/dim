@@ -44,6 +44,8 @@ type mobileBusiness struct {
 	modelQuery     bool
 	features       mobileCapabilities
 	input          *mobileInputStore
+	attachments    *mobileAttachmentStore
+	fileImport     mobileFileImport
 	inputAuthorize func(context.Context) error
 	historyTokens  *mobileHistoryTokens
 	eligibility    *accountIOSEligibility
@@ -77,7 +79,7 @@ func (e *mobileBackendError) Unwrap() error {
 	return errMobileBackendRejected
 }
 
-func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage, backendClosed <-chan struct{}, checkPolicy mobilePolicyCheck, eligibility accountIOSEligibility, input *mobileInputStore, features mobileCapabilities) error {
+func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage, backendClosed <-chan struct{}, checkPolicy mobilePolicyCheck, eligibility accountIOSEligibility, input *mobileInputStore, features mobileCapabilities, fileImport mobileFileImport) error {
 	if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
 		return err
 	}
@@ -134,6 +136,10 @@ func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend,
 		reader: serverFrames, writer: json.NewEncoder(backend.conn), closer: backend.conn, requestID: 1,
 		mobileRead: backend.mobileRead, modelQuery: backend.modelQuery, endpointID: "native-" + r.ticket.ComputerID,
 		input: input, inputAuthorize: r.inputAuthorize, features: features,
+	}
+	if features.attachments {
+		business.attachments = &mobileAttachmentStore{dir: input.dir}
+		business.fileImport = fileImport
 	}
 	if features.history {
 		business.historyTokens = &r.historyTokens
@@ -287,6 +293,12 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 		} else {
 			reply.Result, err = b.sendStatus(read, request.Params)
 		}
+	case "attachment.upload":
+		if b.attachments == nil {
+			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
+		} else {
+			reply.Result, err = b.attachmentUpload(read, request.Params)
+		}
 	case "session.history.sync":
 		if b.historyTokens == nil {
 			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
@@ -341,10 +353,14 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 	if err != nil {
 		reply.Result = nil
 		if errors.Is(err, errMobileDirectoryParams) || errors.Is(err, errMobileInputParams) || errors.Is(err, errMobileControlTarget) ||
-			errors.Is(err, errMobileApprovalParams) || errors.Is(err, errMobileQuestionParams) {
+			errors.Is(err, errMobileApprovalParams) || errors.Is(err, errMobileQuestionParams) ||
+			errors.Is(err, errMobileAttachmentParams) || errors.Is(err, errMobileAttachmentConflict) {
 			reply.Error = &mobileError{Code: -32602, Message: err.Error()}
 		} else {
 			reply.Error = &mobileError{Code: -32000, Message: err.Error()}
+			if errors.Is(err, errMobileAttachmentPending) {
+				reply.Error.Data = &mobileOperationErrorData{Kind: "attachment_import_unknown"}
+			}
 		}
 	}
 	return reply
@@ -369,6 +385,7 @@ type mobileCapabilities struct {
 	forkAnchor     bool
 	modelSelect    bool
 	contextUsage   bool
+	attachments    bool
 }
 
 func (features mobileCapabilities) appendTo(capabilities []string) []string {
@@ -404,6 +421,9 @@ func (features mobileCapabilities) appendTo(capabilities []string) []string {
 	}
 	if features.contextUsage {
 		capabilities = append(capabilities, mobileContextUsageCapability)
+	}
+	if features.attachments {
+		capabilities = append(capabilities, mobileAttachmentCapability)
 	}
 	return capabilities
 }

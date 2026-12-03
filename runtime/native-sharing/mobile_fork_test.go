@@ -136,7 +136,7 @@ func TestMobileForkKeepsReadRejectionAndCopyUncertaintyDistinct(t *testing.T) {
 				if reply.Error.Data != nil {
 					t.Fatalf("a pre-write refusal was described as an uncertain copy: %+v", reply.Error)
 				}
-			} else if reply.Error.Data == nil || *reply.Error.Data != (mobileForkErrorData{Kind: test.wantKind, SessionID: test.wantID}) {
+			} else if reply.Error.Data == nil || *reply.Error.Data != (mobileOperationErrorData{Kind: test.wantKind, SessionID: test.wantID}) {
 				t.Fatalf("lost the distinction between an uncertain copy and a known ID: %+v", reply.Error)
 			}
 		})

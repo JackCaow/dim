@@ -67,8 +67,9 @@ type v4MobileInputLookup struct {
 
 type v4MobileSubmit struct {
 	v4MobileInputLookup
-	Mode string `json:"mode"`
-	Text string `json:"text"`
+	Mode string             `json:"mode"`
+	Text string             `json:"text,omitempty"`
+	User *v4MobileUserInput `json:"user,omitempty"`
 }
 
 type v4MobileIOSSubmit struct {
@@ -170,25 +171,47 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 		ID: id, NativeID: nativeID, Steer: steer, Intent: hex.EncodeToString(intent[:]), Original: target,
 		Target: v4MobileTarget{SessionID: target.SessionID, BranchID: target.BranchID}, Phase: inputSubmitting,
 	}
+	hasFiles := len(attachments) != 0
+	if hasFiles && b.attachments != nil {
+		unlock, err := b.attachments.lock(ctx, nativeID.String())
+		if err != nil {
+			return mobileInputReply{State: "unknown", ID: id}, nil
+		}
+		defer unlock()
+	}
+	resumeFiles := false
 	prior, err := b.input.find(record.NativeID)
 	if err == nil {
 		if prior.Intent != record.Intent {
 			return mobileInputReply{State: "conflict", ID: id, Reason: "intent_changed"}, nil
 		}
-		if prior.Phase != inputNotWritten {
+		resumeFiles = hasFiles && b.attachments != nil && prior.Phase == inputCreated
+		if prior.Phase != inputNotWritten && !resumeFiles {
 			return b.inputReceipt(ctx, prior, id), nil
+		}
+		if resumeFiles {
+			record = prior
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return mobileInputReply{State: "unknown", ID: id}, nil
 	}
 	notWritten := mobileInputReply{State: "notWritten", ID: id}
-	if len(attachments) != 0 {
-		notWritten.Reason = "attachments_unavailable"
-		return notWritten, nil
+	if hasFiles {
+		if b.attachments == nil || steer || b.eligibility != nil {
+			notWritten.Reason = "attachments_unavailable"
+			return notWritten, nil
+		}
+		if err := b.validateInputAttachments(record, attachments); err != nil {
+			if resumeFiles && record.Original.WorkspaceID != "" {
+				return b.inputReceipt(ctx, record, id), nil
+			}
+			notWritten.Reason = mobileAttachmentReason(err)
+			return notWritten, nil
+		}
 	}
 	var cwd string
 	model := target.Model
-	if target.WorkspaceID != "" {
+	if target.WorkspaceID != "" && !resumeFiles {
 		cwd = b.directory.workspace[target.WorkspaceID]
 		if cwd == "" {
 			notWritten.Reason = "workspace_unavailable"
@@ -202,19 +225,22 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 			}
 		}
 		record.Phase = inputCreating
-	} else if b.active == nil || b.active.v4MobileTarget != record.Target {
+	} else if target.WorkspaceID == "" && (b.active == nil || b.active.v4MobileTarget != record.Target) {
 		notWritten.Reason = "target_changed"
 		return notWritten, nil
 	}
-	record, dispatch, err := b.input.claim(ctx, record)
-	if errors.Is(err, errMobileInputConflict) {
-		return mobileInputReply{State: "conflict", ID: id, Reason: "intent_changed"}, nil
-	}
-	if err != nil {
-		return mobileInputReply{State: "unknown", ID: id}, nil
-	}
-	if !dispatch {
-		return b.inputReceipt(ctx, record, id), nil
+	if !resumeFiles {
+		var dispatch bool
+		record, dispatch, err = b.input.claim(ctx, record)
+		if errors.Is(err, errMobileInputConflict) {
+			return mobileInputReply{State: "conflict", ID: id, Reason: "intent_changed"}, nil
+		}
+		if err != nil {
+			return mobileInputReply{State: "unknown", ID: id}, nil
+		}
+		if !dispatch {
+			return b.inputReceipt(ctx, record, id), nil
+		}
 	}
 	if err := b.inputAuthorize(ctx); err != nil {
 		return b.inputRejected(record, "authorization_changed"), nil
@@ -235,14 +261,18 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 		if err := b.input.save(record); err != nil {
 			return mobileInputReply{State: "unknown", ID: record.ID}, nil
 		}
+	}
+	if record.Phase == inputCreated && record.Target.BranchID == "" {
 		reply, err := b.loadSession(ctx, mobileLoadParams{
-			SessionID: created.SessionID, ProjectID: target.WorkspaceID, IncludeTarget: true,
+			SessionID: record.Target.SessionID, ProjectID: target.WorkspaceID, IncludeTarget: true,
 		}, 50, false)
 		if err != nil || reply.BranchID == "" || b.inputAuthorize(ctx) != nil {
 			return record.reply(record.ID), nil
 		}
 		record.Target.BranchID = reply.BranchID
-		record.Phase = inputSubmitting
+		if !hasFiles {
+			record.Phase = inputSubmitting
+		}
 		if err := b.input.save(record); err != nil {
 			return mobileInputReply{State: "unknown", ID: record.ID}, nil
 		}
@@ -254,7 +284,22 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 	if steer {
 		mode = "steer"
 	}
-	var nativeParams any = v4MobileSubmit{lookup, mode, message}
+	submission := v4MobileSubmit{v4MobileInputLookup: lookup, Mode: mode, Text: message}
+	if hasFiles {
+		submission.User, err = b.attachmentContent(ctx, record.Target, message, attachments)
+		if err != nil {
+			return b.inputRejected(record, mobileAttachmentReason(err)), nil
+		}
+		if b.inputAuthorize(ctx) != nil {
+			return b.inputRejected(record, "authorization_changed"), nil
+		}
+		submission.Text = ""
+		record.Phase = inputSubmitting
+		if err := b.input.save(record); err != nil {
+			return mobileInputReply{State: "unknown", ID: record.ID}, nil
+		}
+	}
+	var nativeParams any = submission
 	if policy := b.eligibility; policy != nil {
 		input := v4MobileIOSSubmit{v4MobileInputLookup: lookup, Text: message}
 		input.Policy.Owner = policy.Owner

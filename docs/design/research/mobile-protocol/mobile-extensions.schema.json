@@ -241,6 +241,46 @@
       "required": ["attachmentIndex", "contentDigest"],
       "additionalProperties": false
     },
+    "ResumableAttachmentUploadParams": {
+      "type": "object",
+      "properties": {
+        "sessionId": {"type": "string", "minLength": 1},
+        "createSession": {
+          "type": "object",
+          "properties": {
+            "clientMessageId": {"type": "string", "format": "uuid"},
+            "workspaceRootHash": {"type": "string", "minLength": 1},
+            "projectId": {"type": "string", "minLength": 1},
+            "endpointId": {"type": "string", "minLength": 1}
+          },
+          "required": ["clientMessageId"],
+          "anyOf": [{"required": ["workspaceRootHash"]}, {"required": ["projectId"]}],
+          "additionalProperties": false
+        },
+        "clientMessageId": {"type": "string", "format": "uuid"},
+        "attachmentIndex": {"$ref": "#/$defs/AttachmentSlotFields/properties/attachmentIndex"},
+        "contentDigest": {"$ref": "#/$defs/AttachmentSlotFields/properties/contentDigest"},
+        "uploadId": {"type": "string", "format": "uuid"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "mediaType": {"type": "string", "minLength": 1, "maxLength": 255},
+        "size": {"type": "integer", "minimum": 1, "maximum": 16777216},
+        "offset": {"type": "integer", "minimum": 0, "maximum": 16777216},
+        "base64": {"type": "string", "contentEncoding": "base64"},
+        "eof": {"type": "boolean"}
+      },
+      "required": ["attachmentIndex", "contentDigest", "name", "mediaType", "size", "offset", "base64", "eof"],
+      "oneOf": [
+        {"required": ["sessionId", "clientMessageId"], "not": {"required": ["createSession"]}},
+        {"required": ["createSession"], "not": {"required": ["sessionId"]}}
+      ],
+      "additionalProperties": false
+    },
+    "AttachmentImportUnknown": {
+      "type": "object",
+      "properties": {"kind": {"const": "attachment_import_unknown"}},
+      "required": ["kind"],
+      "additionalProperties": false
+    },
     "ModelGuardFields": {
       "type": "object",
       "properties": {"expectedTarget": {"$ref": "#/$defs/ModelTarget"}},

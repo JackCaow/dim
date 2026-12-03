@@ -11,11 +11,6 @@ const (
 	mobileForkResolve          = "session.fork.resolve"
 )
 
-type mobileForkErrorData struct {
-	Kind      string `json:"kind"`
-	SessionID string `json:"sessionId,omitempty"`
-}
-
 type v4MobileForkAnchor struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
@@ -74,12 +69,12 @@ func (b *mobileBusiness) forkSession(ctx context.Context, raw json.RawMessage) (
 	if err := b.call(ctx, "session.fork", request, &forked); err != nil || forked.SessionID == "" || forked.SessionID == source.SessionID || forked.Sequence == nil || *forked.Sequence < *point.At {
 		return nil, &mobileError{
 			Code: -32000, Message: "The copy could not be confirmed. Check the conversation list before trying again.",
-			Data: &mobileForkErrorData{Kind: "fork_unknown"},
+			Data: &mobileOperationErrorData{Kind: "fork_unknown"},
 		}
 	}
 	created := &mobileError{
 		Code: -32000, Message: "The copy was created. Refresh the conversation list to find it.",
-		Data: &mobileForkErrorData{Kind: "fork_created", SessionID: forked.SessionID},
+		Data: &mobileOperationErrorData{Kind: "fork_created", SessionID: forked.SessionID},
 	}
 	page, err := b.directory.sessions(ctx, v4CatalogParams{
 		mobileCatalogWindow: mobileCatalogWindow{Limit: 1}, SessionIDs: []string{forked.SessionID},

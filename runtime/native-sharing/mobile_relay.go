@@ -107,9 +107,14 @@ type mobileResponse struct {
 }
 
 type mobileError struct {
-	Code    int                  `json:"code"`
-	Message string               `json:"message"`
-	Data    *mobileForkErrorData `json:"data,omitempty"`
+	Code    int                       `json:"code"`
+	Message string                    `json:"message"`
+	Data    *mobileOperationErrorData `json:"data,omitempty"`
+}
+
+type mobileOperationErrorData struct {
+	Kind      string `json:"kind"`
+	SessionID string `json:"sessionId,omitempty"`
 }
 
 func parseMobileRequest(data []byte) (mobileRequest, error) {
@@ -162,6 +167,7 @@ func (r *mobileRelay) pair(data []byte) error {
 			forkAnchor:     fork && slices.Contains(params.Capabilities, mobileForkAnchorCapability),
 			modelSelect:    controls && r.ticket.ClientPolicy == nil && slices.Contains(params.Capabilities, mobileModelSelectCapability),
 			contextUsage:   r.inputAuthorize != nil && slices.Contains(params.Capabilities, mobileContextUsageCapability),
+			attachments:    controls && r.ticket.ClientPolicy == nil && slices.Contains(params.Capabilities, mobileAttachmentCapability),
 		}
 	}
 	result := struct {
@@ -279,6 +285,7 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 			forkAnchor:     fork && r.pairedCapabilities.forkAnchor,
 			modelSelect:    r.pairedCapabilities.modelSelect && input != nil && backend.mobileModelSelect,
 			contextUsage:   r.pairedCapabilities.contextUsage && backend.mobileContextUsage,
+			attachments:    r.pairedCapabilities.attachments && input != nil && backend.mobileUpload,
 		}
 		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil, features)}
 		if err := confirm(func() error {
@@ -306,7 +313,7 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		}); err != nil {
 			return err
 		}
-		return r.serveBusiness(ctx, backend, backendFrames, backendClosed, checkPolicy, eligibility, input, features)
+		return r.serveBusiness(ctx, backend, backendFrames, backendClosed, checkPolicy, eligibility, input, features, backend.importFile(dialBackend))
 	}
 }
 

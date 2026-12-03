@@ -136,6 +136,10 @@ Nano 和 Store 的写入需要 App Server 支持按输入限制执行目标，�
 | `workspace.directory.list.root/entries[]/hasMore/nextCursor` | `workspace.files.directories.params.path` 取选定路径，`result.path/directories[].{name,path}` 映射到 root/entries。小目录一次读完可答 hasMore=false。v4 没有该手机接口的游标；大目录需对同一份结果分页，不能把手机 cursor 传到 v4。Windows 盘符列表的 path 可为 null，手机 root 必须为字符串，未定义根选择时留空。 |
 | 首页聚合、侧栏、文件版本、代码审阅、PTY | 工作区基本列表可读 `session.workspace.summaries`，目录可读 `workspace.files.directories`。完整首页、置顶、文件 rewind/reapply、PR/MR 评论/合并、PTY 屏幕/控制权/恢复不在本转换范围。新端缺少对应能力时手机留空。 |
 
+**手机附件。** 无策略连接在配对及业务 ping 确认 `input_accepted_v1` 与 `attachment_slot_resume_v1` 后使用 `attachment.upload`。已有会话传 `sessionId` 和发送的 `clientMessageId`，当前订阅固定分支。新建首发通过 `createSession` 提供同一 `clientMessageId` 和已知工作区标识 `workspaceRootHash`，也可用对应的 `projectId`。宿主限制单文件 16 MiB，按授权代次、原操作和 `attachmentIndex` 识别槽位。分块核对偏移及已写字节，末块验证完整 SHA-256。
+
+已有会话的 `complete:true` 包含原生导入确认。新建首发的 `complete:true` 确认暂存，宿主创建并确认原生会话后才导入。 `session.send_input` 的附件数组顺序与槽位一一对应，正文与原生附件按顺序组成 `user.content`。图片使用所有者返回的文件引用，普通文件使用原生路径的附件链接。原生导入结果未知时，上传重放报 `error.data.kind:"attachment_import_unknown"`。已创建的会话可继续按原意图查询，首发保持 `notSubmitted`。受限 iOS 的 `session.submit.ios` 继续按该入口的文本契约协商。
+
 静态统计按两平台生产请求名及通知解码分支去重，不含账号管理、配对或底层分片。下表数字是范围盘点，不是本规格宣告支持的方法数。
 
 | 手机功能族 | 请求 | 通知 |

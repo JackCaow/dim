@@ -194,6 +194,9 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			} else if unrestrictedControls {
 				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1","session_fork_v1","session_fork_anchor_v1","session_set_model_v1","context_usage_v1"`, 1)
 			}
+			if updated || unrestrictedControls {
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","attachment_slot_resume_v1"`, 1)
+			}
 			if name == "other key" {
 				pair = strings.Replace(pair, "D6po", "A6po", 1)
 			}
@@ -205,7 +208,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				if updated {
 					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1","context_usage_v1"]}}`
 				} else if unrestrictedControls {
-					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1","session_fork_v1","session_fork_anchor_v1","session_set_model_v1","context_usage_v1"]}}`
+					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1","session_fork_v1","session_fork_anchor_v1","session_set_model_v1","context_usage_v1","attachment_slot_resume_v1"]}}`
 				}
 				if reply := read(); reply != want {
 					t.Fatalf("unexpected pair reply %s", reply)
@@ -266,6 +269,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					cancel: unrestrictedControls || name == "updated Nano", steer: unrestrictedControls,
 					approvals: approvals, questions: approvals, fork: approvals, forkAnchor: approvals,
 					modelSelect: approvals, contextUsage: approvals || name == "updated Nano",
+					attachments: approvals,
 				}
 				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(nativeRead, writable, restricted, wantFeatures).Capabilities) {
 					t.Fatalf("unexpected authenticated ping: %+v %v", ping, err)
@@ -304,9 +308,13 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				}{
 					{16, "session.cancel", -32601, "Method not found"},
 					{17, "session.steer", -32602, "read-only"},
+					{34, "attachment.upload", -32601, "Method not found"},
 				} {
 					if control.method == "session.cancel" && wantFeatures.cancel || control.method == "session.steer" && wantFeatures.steer {
 						control.code, control.text = -32602, errMobileControlTarget.Error()
+					}
+					if control.method == "attachment.upload" && wantFeatures.attachments {
+						control.code, control.text = -32602, errMobileAttachmentParams.Error()
 					}
 					var rejection mobileResponse
 					params := `{"sessionId":"session-fixture"}`
@@ -564,6 +572,9 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 	}
 	if nativeRead {
 		reply = strings.Replace(reply, `"session.attach.expectedCwd"]`, `"session.attach.expectedCwd","session.create","session.submit","session.input_lookup"]`, 1)
+	}
+	if name == "updated unrestricted" || name == "updated Nano" {
+		reply = strings.Replace(reply, `"session.create"`, `"session.create","native.uploadSessionFile"`, 1)
 	}
 	if iosInput {
 		reply = strings.Replace(reply, `"session.input_lookup"]`, `"session.input_lookup","session.submit.ios"]`, 1)
