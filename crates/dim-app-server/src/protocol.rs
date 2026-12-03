@@ -1808,6 +1808,7 @@ notifications! {
     TreeEvent(crate::tree_protocol::EventNotice) = "session.event",
     Display(crate::tree_protocol::DisplayNotice) = "session.display",
     MobileEvent(crate::mobile_projection::MobileNotice) = "session.mobile.event",
+    MobileQuestion(crate::mobile_projection::MobileQuestionNotice) = "session.mobile.question",
     BranchState(crate::tree_protocol::StateNotice) = "session.state",
     TreeApprovalRequest(crate::tree_protocol::ApprovalRequest) = "approval.request",
     TreeApprovalCancelled(crate::tree_protocol::ApprovalCancelled) = "approval.cancelled",

@@ -121,6 +121,8 @@ Nano 和 Store 的写入需要 App Server 支持按输入限制执行目标，�
 
 审批已取消后迟到的 resolved 不得改写原决定。问题请求 ID 与模型调用 ID 都需保留，后续请求可重用同名调用。审批、提问和工具是否已经执行是三个状态。[提问清单与终态](../plugins/Questions.md#32-clients-attach-and-several-clients) · [现有问答参数构造](../../../crates/dim-client/src/question.rs)
 
+子工具提问沿用相同的复合标识和待答上界。附加期间已收到的子批次终态先结算待答页中的匹配项。子级实时通知只更新提问卡片，聊天仍显示根级 CodeMode 调用和结果。[移动订阅契约](../appserver/session-display-read.md)
+
 ## 6. 附件、设置和能力范围
 
 | 手机字段或动作 | 可用来源和边界 |

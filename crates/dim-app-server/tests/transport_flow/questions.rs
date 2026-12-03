@@ -557,6 +557,102 @@ async fn a_client_answers_a_waiting_question_through_rpc() {
     server.join().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mobile_child_questions_replay_and_settle_on_the_original_batch() {
+    let store = Store::new();
+    let (server, _) = launch_with(Arc::new(MockTools), store.config(), |builder| {
+        dim_agent_questions::install(builder);
+        dim_codemode::install(builder);
+    })
+    .await;
+    let mut desktop = Client::new_version(&server, false, 4).await;
+    let mut params = create(json!(["codemode", "ask_user"]));
+    params["toolMode"] = json!("codemode");
+    params["interactive"] = json!(true);
+    let created = desktop.rpc("session.create", params).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    let mut mobile = Client::new_version(&server, false, 4).await;
+    let attach = json!({"sessionId":sid,"mobile":true});
+    assert_ok(&mobile.rpc("session.attach", attach.clone()).await);
+    let code = r#"const answer = await tools.call("ask_user", {questions:[{question:"Pick a label",options:[{label:"A"},{label:"B"}]}]}); return answer.structuredContent.answers[0].selected[0];"#;
+    submit(
+        &mut desktop,
+        sid,
+        &format!("tool:codemode {}", json!({"code":code})),
+    )
+    .await;
+
+    let requested = mobile.notice("session.mobile.question").await;
+    let asked = &requested["params"];
+    assert_eq!(asked["kind"], "requested");
+    assert_eq!(asked["sessionId"], sid);
+    assert_eq!(asked["branchId"], "main");
+    assert_eq!(asked["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(asked["calls"][0]["name"], "ask_user");
+
+    let pending_params = json!({"sessionId":sid,"branchId":"main"});
+    let mut reconnected = Client::new_version(&server, false, 4).await;
+    assert_ok(&reconnected.rpc("session.attach", attach).await);
+    let pending = reconnected
+        .rpc("session.question.pending", pending_params.clone())
+        .await;
+    assert_ok(&pending);
+    assert_eq!(
+        pending["result"]["batches"],
+        json!([{
+            "eventId":asked["eventId"], "sequence":asked["sequence"],
+            "requestId":asked["requestId"], "calls":asked["calls"]
+        }])
+    );
+
+    let answered = reconnected
+        .rpc(
+            "session.question.respond",
+            respond(
+                sid,
+                asked["requestId"].as_str().unwrap(),
+                asked["calls"][0]["id"].as_str().unwrap(),
+                json!([{"questionId":"1","selected":["B"]}]),
+            ),
+        )
+        .await;
+    assert_ok(&answered);
+    for client in [&mut mobile, &mut reconnected] {
+        let ended = client.notice("session.mobile.question").await;
+        let terminal = &ended["params"];
+        assert_eq!(terminal["kind"], "settled");
+        assert_eq!(terminal["sessionId"], sid);
+        assert_eq!(terminal["branchId"], "main");
+        assert_eq!(terminal["requestId"], asked["requestId"]);
+        assert_eq!(terminal["callEventId"], asked["eventId"]);
+        assert!(terminal.get("calls").is_none());
+        assert!(terminal.get("results").is_none());
+    }
+    let pending = reconnected
+        .rpc("session.question.pending", pending_params.clone())
+        .await;
+    assert_eq!(pending["result"]["batches"], json!([]));
+    assert_ok(&desktop.rpc("session.idle", pending_params.clone()).await);
+    let history = reconnected
+        .rpc("session.history.mobile", pending_params)
+        .await;
+    assert_ok(&history);
+    let items = history["result"]["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|event| event["calls"][0]["name"] == "codemode")
+    );
+    assert!(
+        items
+            .iter()
+            .all(|event| event["kind"] != "incomplete" && event["calls"][0]["name"] != "ask_user")
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 /// Echoes like the mock model, but names every tool call it proposes `c1`,
 /// as a provider whose call ids restart in each response; keeps every
 /// request.

@@ -1,5 +1,14 @@
 [
   {
+    "case": "child-question-terminal-does-not-carry-a-tool-result",
+    "wire": "appserver",
+    "schema": "MobileQuestionNotice",
+    "frame": {
+      "jsonrpc": "2.0", "method": "session.mobile.question",
+      "params": {"sessionId": "s", "branchId": "b", "eventId": "e2", "sequence": 19, "kind": "settled", "requestId": "r", "callEventId": "e1", "results": []}
+    }
+  },
+  {
     "case": "mobile-forward-empty-page-must-advance",
     "wire": "appserver",
     "schema": "MobileHistoryReply",

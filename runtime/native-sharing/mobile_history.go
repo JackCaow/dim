@@ -93,8 +93,9 @@ type v4MobileFact struct {
 
 type v4MobileNotice struct {
 	v4MobileTarget
-	Fact     v4MobileFact `json:"event"`
-	approval *v4MobileApprovalNotice
+	Fact         v4MobileFact `json:"event"`
+	approval     *v4MobileApprovalNotice
+	questionOnly bool
 }
 
 type mobilePart struct {
@@ -609,9 +610,36 @@ func (b *mobileBusiness) bufferNotice(message mobileBackendMessage) error {
 		if err := json.Unmarshal(message.Params, &notice); err != nil || notice.SessionID == "" || notice.BranchID == "" || !notice.Fact.valid() {
 			return errMobileHistoryIncomplete
 		}
-		if notice.SessionID != b.attaching && (b.active == nil || notice.v4MobileTarget != b.active.v4MobileTarget) {
+	case "session.mobile.question":
+		if !b.features.questions {
 			return nil
 		}
+		var update struct {
+			v4MobileTarget
+			v4MobileQuestionBatch
+			Kind        string `json:"kind"`
+			CallEventID string `json:"callEventId"`
+		}
+		if json.Unmarshal(message.Params, &update) != nil || update.SessionID == "" || update.BranchID == "" ||
+			update.EventID == "" || update.RequestID == "" || update.Sequence == 0 || update.Sequence > 9007199254740991 {
+			return errMobileQuestionInventory
+		}
+		fact := v4MobileFact{ID: update.EventID, Sequence: update.Sequence, RequestID: update.RequestID}
+		switch update.Kind {
+		case "requested":
+			if len(update.Calls) == 0 || update.CallEventID != "" {
+				return errMobileQuestionInventory
+			}
+			fact.Kind, fact.Dispatched, fact.Calls = "tool_calls", true, update.Calls
+		case "settled":
+			if update.CallEventID == "" || len(update.Calls) != 0 {
+				return errMobileQuestionInventory
+			}
+			fact.Kind, fact.CallEventID = "tool_results", update.CallEventID
+		default:
+			return errMobileQuestionInventory
+		}
+		notice = v4MobileNotice{v4MobileTarget: update.v4MobileTarget, Fact: fact, questionOnly: true}
 	case "approval.request", "approval.resolved", "approval.cancelled":
 		if !b.features.approvals {
 			return nil
@@ -625,6 +653,9 @@ func (b *mobileBusiness) bufferNotice(message mobileBackendMessage) error {
 		}
 		notice = v4MobileNotice{v4MobileTarget: approval.v4MobileTarget, approval: &approval}
 	default:
+		return nil
+	}
+	if notice.approval == nil && notice.SessionID != b.attaching && (b.active == nil || notice.v4MobileTarget != b.active.v4MobileTarget) {
 		return nil
 	}
 	b.noticeBytes += len(message.Params)
@@ -679,6 +710,9 @@ func (b *mobileBusiness) flushNotices(send func(mobileNotification) error) error
 			if err := active.questionFacts(event, send); err != nil {
 				return err
 			}
+		}
+		if notice.questionOnly {
+			continue
 		}
 		if event.Sequence <= *active.history.through || (event.Sequence == active.lastSequence && event.ID == active.lastID) {
 			continue

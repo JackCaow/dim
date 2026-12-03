@@ -1,5 +1,50 @@
 [
   {
+    "case": "child-question-terminal-stays-out-of-chat",
+    "mobileCapabilities": ["input_accepted_v1", "question_replay_v1"],
+    "steps": [
+      {
+        "when": "a CodeMode child asks on the attached branch",
+        "given": [{
+          "wire": "appserver", "schema": "MobileQuestionNotice",
+          "frame": {
+            "jsonrpc": "2.0", "method": "session.mobile.question",
+            "params": {
+              "sessionId": "s", "branchId": "b", "eventId": "e1", "sequence": 18,
+              "kind": "requested", "requestId": "r", "calls": [{
+                "id": "c", "name": "ask_user", "input": {"questions": [{"question": "Pick a label", "options": [{"label": "A"}, {"label": "B"}]}]}
+              }]
+            }
+          }
+        }],
+        "expect": [{
+          "wire": "mobile", "schema": "Question",
+          "frame": {
+            "jsonrpc": "2.0", "method": "event/ask:requested",
+            "params": {
+              "sessionId": "s", "askId": "[\"s\",\"b\",\"ask\",\"r\",\"c\"]",
+              "questions": [{"id": "1", "header": "", "question": "Pick a label", "multiSelect": false, "allowCustomAnswer": true, "options": [{"label": "A"}, {"label": "B"}]}]
+            }
+          }
+        }]
+      },
+      {
+        "when": "the original child batch reaches its terminal after either client answered",
+        "given": [{
+          "wire": "appserver", "schema": "MobileQuestionNotice",
+          "frame": {
+            "jsonrpc": "2.0", "method": "session.mobile.question",
+            "params": {"sessionId": "s", "branchId": "b", "eventId": "e2", "sequence": 19, "kind": "settled", "requestId": "r", "callEventId": "e1"}
+          }
+        }],
+        "expect": [{
+          "wire": "mobile", "schema": "DismissQuestion",
+          "frame": {"jsonrpc": "2.0", "method": "event/ask:cancelled", "params": {"sessionId": "s", "askId": "[\"s\",\"b\",\"ask\",\"r\",\"c\"]"}}
+        }]
+      }
+    ]
+  },
+  {
     "case": "restricted-input-rejection-on-original-branch",
     "mobileCapabilities": ["input_accepted_v1", "ios_execution_policy_v1"],
     "steps": [

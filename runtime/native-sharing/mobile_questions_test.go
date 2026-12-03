@@ -159,3 +159,59 @@ func TestMobileQuestionInventoryRejectsAMovingCutoff(t *testing.T) {
 		t.Fatalf("a partial, moving inventory was published: %+v, %v", got, err)
 	}
 }
+
+func TestMobileChildQuestionNoticesShareTheInventoryWithoutEnteringChat(t *testing.T) {
+	target := v4MobileTarget{"session", "branch"}
+	chatHead := uint64(20)
+	active := &mobileSubscription{
+		v4MobileTarget: target,
+		history:        mobileHistoryCursor{through: &chatHead},
+		lastSequence:   chatHead,
+		questions:      &mobileQuestionState{through: 30, replay: true},
+	}
+	b := &mobileBusiness{active: active}
+	const input = `{"questions":[{"question":"Pick a label","options":[{"label":"A"},{"label":"B"}]}]}`
+	const old = `["session","branch","ask","old-request","same-call"]`
+	const next = `["session","branch","ask","new-request","same-call"]`
+	const tool = `{"id":"same-call","name":"ask_user","input":` + input + `}`
+	push := func(params string) {
+		t.Helper()
+		if err := b.bufferNotice(mobileBackendMessage{Method: "session.mobile.question", Params: json.RawMessage(params)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const settled = `{"sessionId":"session","branchId":"branch","sequence":31,"kind":"settled","eventId":"child-end","requestId":"old-request","callEventId":"child-old"}`
+	push(settled)
+	if len(b.notices) != 0 {
+		t.Fatal("a legacy connection buffered a private question notice")
+	}
+	b.features.questions = true
+	if err := active.questions.add(target, "child-old", "old-request", v4MobileCall{"same-call", "ask_user", json.RawMessage(input)}); err != nil {
+		t.Fatal(err)
+	}
+	push(settled)
+	push(`{"sessionId":"session","branchId":"branch","sequence":32,"kind":"requested","eventId":"child-new","requestId":"new-request","calls":[` + tool + `]}`)
+	var phone []mobileNotification
+	flush := func() {
+		t.Helper()
+		if err := b.flushNotices(func(notice mobileNotification) error { phone = append(phone, notice); return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flush()
+	if len(phone) != 1 || phone[0].Method != "event/ask:requested" || len(active.questions.cards) != 1 || active.questions.cards[0].id != next {
+		t.Fatalf("child batch handoff re-opened %s or suppressed %s: %+v", old, next, phone)
+	}
+	push(`{"sessionId":"session","branchId":"other","sequence":40,"kind":"settled","eventId":"other-end","requestId":"new-request","callEventId":"child-new"}`)
+	push(`{"sessionId":"session","branchId":"branch","sequence":33,"kind":"settled","eventId":"child-end-2","requestId":"old-request","callEventId":"child-old"}`)
+	flush()
+	if len(phone) != 1 || len(active.questions.cards) != 1 {
+		t.Fatalf("a mismatched terminal settled the new question: %+v", phone)
+	}
+	push(`{"sessionId":"session","branchId":"branch","sequence":34,"kind":"settled","eventId":"child-end-3","requestId":"new-request","callEventId":"child-new"}`)
+	flush()
+	if len(phone) != 2 || phone[1].Method != "event/ask:cancelled" || phone[1].Params != (mobileAskRef{"session", next}) || len(active.questions.cards) != 0 ||
+		active.lastSequence != chatHead || len(active.tools) != 0 || active.questions.through != 34 {
+		t.Fatalf("child settlement did not stay in the question stream: %+v", phone)
+	}
+}

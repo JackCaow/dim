@@ -286,6 +286,20 @@ impl Forward {
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
                     }
+                    if self.mobile
+                        && let Some(notice) = crate::mobile_projection::MobileQuestionNotice::new(
+                            &self.session_id,
+                            branch_id,
+                            event,
+                        )
+                    {
+                        connection.notify(
+                            &self.session_id,
+                            self.generation,
+                            Notification::MobileQuestion(notice),
+                        );
+                        return Ok(None);
+                    }
                     let mobile_history = self.mobile
                         && !matches!(
                             &event.kind,

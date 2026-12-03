@@ -24,6 +24,69 @@ pub struct MobileEvent {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileQuestionNotice {
+    session_id: String,
+    branch_id: String,
+    event_id: String,
+    sequence: u64,
+    #[serde(flatten)]
+    fact: MobileQuestionFact,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum MobileQuestionFact {
+    Requested {
+        request_id: String,
+        calls: Vec<ToolCall>,
+    },
+    Settled {
+        request_id: String,
+        call_event_id: String,
+    },
+}
+
+impl MobileQuestionNotice {
+    pub fn new(session_id: &str, branch_id: &str, event: &AgentEvent) -> Option<Self> {
+        event.parent_call_id.as_ref()?;
+        let fact = match &event.kind {
+            EventKind::ToolCall(data) => {
+                let calls: Vec<_> = data
+                    .calls
+                    .iter()
+                    .filter(|call| portable_question(call))
+                    .cloned()
+                    .collect();
+                if calls.is_empty() {
+                    return None;
+                }
+                MobileQuestionFact::Requested {
+                    request_id: data.request_id.clone(),
+                    calls,
+                }
+            }
+            EventKind::ToolResult(data) => MobileQuestionFact::Settled {
+                request_id: data.request_id.clone(),
+                call_event_id: data.call_event_id.clone()?,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            session_id: session_id.to_owned(),
+            branch_id: branch_id.to_owned(),
+            event_id: event.id.clone(),
+            sequence: event.sequence,
+            fact,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -188,11 +251,14 @@ fn portable_tool_value(value: &Value) -> bool {
     }
 }
 
+fn portable_question(call: &ToolCall) -> bool {
+    call.name == "ask_user"
+        && QuestionToolInput::deserialize(Value::Object(call.input.clone())).is_ok()
+}
+
 fn portable_tool_calls(request_id: &str, calls: &[ToolCall], dispatched: bool) -> MobileFact {
     if calls.iter().all(|call| {
-        if call.name == "ask_user"
-            && QuestionToolInput::deserialize(Value::Object(call.input.clone())).is_ok()
-        {
+        if portable_question(call) {
             return true;
         }
         let fields: &[_] = match call.name.as_str() {
@@ -200,6 +266,7 @@ fn portable_tool_calls(request_id: &str, calls: &[ToolCall], dispatched: bool) -
             "exec" => &["command", "title", "cwd"],
             "write" => &["path", "content"],
             "glob" | "grep" => &["pattern", "path", "glob"],
+            "codemode" => &["code"],
             _ => &[],
         };
         portable_tool_text(&call.name) && portable_tool_fields(&call.input, fields)

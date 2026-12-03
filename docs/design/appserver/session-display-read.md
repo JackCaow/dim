@@ -74,7 +74,7 @@ detail 只读本分支已发布且身份、sequence 同时匹配的完成压缩�
 
 本机 v4 `hello` 的 `session.attach.mobile.approvals` 表示 `mobile:true` 订阅会继续交付原生 `approval.request`、`approval.resolved` 和 `approval.cancelled`。附加回复先于新订阅的通知。待审批请求复用普通订阅的回放，实时和回放通知均包含原会话、分支和请求 ID，供 `approval.respond` 使用。审批通知不占用聊天历史的断点，也没有回放完成标记。分支审批所有者负责待办和决定的顺序。[通知类型](../../../crates/dim-app-server/src/tree_protocol.rs) · [分支审批](../../../crates/dim-agent-capabilities/src/approval.rs)
 
-本机 v4 `hello` 的 `session.attach.mobile.questions` 表示移动投影支持根级 `ask_user` 的声明参数和可携带的答复文本。附加后通过 `session.methods` 查询目标会话是否提供提问操作。`session.question.pending` 的固定上界独立于聊天历史，之后用已分派工具批次及原批次的结果接续。[提问所有者契约](../plugins/Questions.md#32-clients-attach-and-several-clients)
+本机 v4 `hello` 的 `session.attach.mobile.questions` 表示移动投影支持 `ask_user`。附加后通过 `session.methods` 查询目标会话是否提供提问操作。`session.question.pending` 的固定上界独立于聊天历史，之后用已分派工具批次及原批次的结果接续。带 `parent_call_id` 的子级批次通过同一连接的 `session.mobile.question` 交付。请求通知携带 `sessionId`、`branchId`、`eventId`、`sequence`、`requestId` 和本批的提问 `calls`。终态携带相同的路由和当前事件位置，并以 `callEventId` 指向原批次。子通知不进入历史窗口。[提问所有者契约](../plugins/Questions.md#32-clients-attach-and-several-clients)
 
 ## 3. 窗口与数据读取
 
