@@ -110,6 +110,13 @@ func TestMobileSteerRecoversTheAcceptedInputOnTheOriginalBranch(t *testing.T) {
 			if reply := steer(reopened, params); reply.Result != nil || reply.Error == nil || reply.Error.Code != -32602 || lookups.Load() != 0 {
 				t.Fatalf("reattached on a different branch: %+v", reply)
 			}
+			if id == fixtureInputID {
+				status := inputTestCall(t, reopened, "session.send_status", fmt.Sprintf(`{"clientMessageId":%q}`, id))
+				if status.State != "accepted" || status.ID != id || status.Session != "s" ||
+					status.Branch != "real-branch" || status.Event != "input-event" || lookups.Load() != 1 {
+					t.Fatalf("status did not recover the original steer while subscribed elsewhere: %+v", status)
+				}
+			}
 			reopened.active.BranchID = "real-branch"
 			for range 2 {
 				reply := steer(reopened, params)
