@@ -1167,7 +1167,18 @@ test('account device lifecycle isolates two active computers', {
       const ping = (await phone.call('rcp.ping')).result;
       assert.equal(ping.ok, true);
       assert.equal(ping.protocolVersion, 2);
-      assert.deepEqual(ping.capabilities, ['dim.app-server.v4']);
+      assert.deepEqual(ping.capabilities, [
+        'dim.app-server.v4',
+        'workspace_catalog_v1',
+        'workspace_catalog_page_v1',
+        'workspace_terminal_sessions_v1',
+        'session_catalog_page_v1',
+        'session_load_summary_v1',
+      ]);
+      assert.ok((await phone.call('session.list', {limit: 50})).result.sessions.some(row => row.id === sessionId));
+      for (const method of ['submit', 'session.create_and_submit']) {
+        assert.equal((await phone.call(method, {sessionId, message: 'Keep this draft'})).error.code, -32602);
+      }
       assert.equal((await phone.call('session.send_input')).error.code, -32601);
     }
     for (const [installation, policy] of [['installation-no-platform'], ['installation-unsupported'], ['installation-ios', 'ios_store_v1']]) {
