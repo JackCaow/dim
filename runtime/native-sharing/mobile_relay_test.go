@@ -46,7 +46,7 @@ func TestAccountRelayAddressUsesTicketScheme(t *testing.T) {
 }
 
 func TestMobileRelayTicketHandshake(t *testing.T) {
-	for _, name := range []string{"paired", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server"} {
+	for _, name := range []string{"paired", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server", "re-paired during hello", "cancelled during final authorization"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -108,20 +108,34 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				return string(plaintext)
 			}
 			var checked, opened, promoted atomic.Int32
+			var rePaired atomic.Bool
 			closed := make(chan error, 1)
 			backendClosed := make(chan error, 1)
+			helloStarted, finishHello, finalAuthorization := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			go func() {
-				closed <- receiver.serve(ctx, func(context.Context) error {
-					checked.Add(1)
-					if name == "revoked" {
+				closed <- receiver.serve(ctx, func(check context.Context) error {
+					attempt := checked.Add(1)
+					if name == "revoked" || rePaired.Load() {
 						return errors.New("grant no longer current")
+					}
+					if name == "cancelled during final authorization" && attempt == 2 {
+						close(finalAuthorization)
+						<-check.Done()
 					}
 					return nil
 				}, func(context.Context) (io.ReadWriteCloser, error) {
 					opened.Add(1)
 					// Each mount starts its own local App Server connection.
 					local, app := net.Pipe()
-					go mobileFixtureBackend(t, app, name, backendClosed)
+					go mobileFixtureBackend(t, app, name, backendClosed, func() {
+						if name == "re-paired during hello" {
+							close(helloStarted)
+							select {
+							case <-finishHello:
+							case <-ctx.Done():
+							}
+						}
+					})
 					return local, nil
 				}, func() bool {
 					promoted.Add(1)
@@ -163,6 +177,23 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			switch name {
+			case "re-paired during hello":
+				select {
+				case <-helloStarted:
+				case <-ctx.Done():
+					t.Fatal("App Server hello did not start")
+				}
+				rePaired.Store(true)
+				close(finishHello)
+			case "cancelled during final authorization":
+				select {
+				case <-finalAuthorization:
+				case <-ctx.Done():
+					t.Fatal("the host did not recheck authorization after hello")
+				}
+				cancel()
+			}
 			if name == "paired" {
 				var ping struct {
 					ID     int
@@ -200,7 +231,10 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			}
 			wantChecked, wantOpened := int32(0), int32(0)
 			switch name {
-			case "paired", "incompatible App Server":
+			case "paired", "re-paired during hello", "cancelled during final authorization":
+				wantOpened = 1
+				wantChecked = 2
+			case "incompatible App Server":
 				wantOpened = 1
 				wantChecked = 1
 			case "revoked":
@@ -232,7 +266,7 @@ func mobileHex(t *testing.T, value string) []byte {
 	return data
 }
 
-func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<- error) {
+func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<- error, duringHello func()) {
 	t.Helper()
 	defer conn.Close()
 	decoder := json.NewDecoder(conn)
@@ -248,6 +282,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		closed <- errors.New("expected a separate App Server v4 hello")
 		return
 	}
+	duringHello()
 	reply := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"local"}}`
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)

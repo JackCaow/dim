@@ -127,9 +127,12 @@ func (r *mobileRelay) pair(data []byte) error {
 	if err != nil || subtle.ConstantTimeCompare(public, r.ticket.ClientKey) != 1 {
 		return errors.New("mobile pairing key does not match the ticket")
 	}
+	if r.attached.Load() {
+		return nil
+	}
 	return r.write(mobileResponse{Version: "2.0", ID: request.ID, Result: struct {
 		OK bool `json:"ok"`
-	}{true}})
+	}{true}}, r.ticket.ExpiresAt)
 }
 
 // The backend connection stays live until the relay closes. It opens only after the ticket's
@@ -175,21 +178,34 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 			return err
 		}
 		firstPing := backend == nil
+		var admissionDeadline time.Time
 		if firstPing {
 			if request.Method != "rcp.ping" {
 				return errors.New("expected an authenticated mobile ping before business requests")
 			}
-			deadline := time.Now().Add(accountCheckTimeout)
-			if deadline.After(r.ticket.ExpiresAt) {
-				deadline = r.ticket.ExpiresAt
+			admissionDeadline = time.Now().Add(accountCheckTimeout)
+			if admissionDeadline.After(r.ticket.ExpiresAt) {
+				admissionDeadline = r.ticket.ExpiresAt
 			}
-			attach, cancel := context.WithDeadline(ctx, deadline)
-			err = authorize(attach)
+			attach, cancel := context.WithDeadline(ctx, admissionDeadline)
+			err = attach.Err()
+			if err == nil {
+				err = authorize(attach)
+			}
 			if err == nil {
 				backend, err = openMobileBackend(attach, dialBackend)
 			}
+			if err == nil {
+				err = authorize(attach)
+			}
+			if err == nil {
+				err = attach.Err()
+			}
 			cancel()
 			if err != nil {
+				if backend != nil {
+					backend.conn.Close()
+				}
 				return err
 			}
 			stopped := make(chan struct{})
@@ -219,10 +235,19 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		} else {
 			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
 		}
-		if err := r.write(reply); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := r.write(reply, admissionDeadline); err != nil {
 			return err
 		}
 		if firstPing {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !time.Now().Before(admissionDeadline) {
+				return context.DeadlineExceeded
+			}
 			r.attached.Store(true)
 			if !promote() {
 				return errors.New("mobile ticket was replaced before becoming active")
@@ -255,7 +280,7 @@ func (r *mobileRelay) decrypt(data []byte) ([]byte, error) {
 	return r.key.Open(nil, data[4:nonceEnd], data[nonceEnd:], nil)
 }
 
-func (r *mobileRelay) write(response mobileResponse) error {
+func (r *mobileRelay) write(response mobileResponse, limit time.Time) error {
 	plaintext, err := json.Marshal(response)
 	if err != nil {
 		return err
@@ -268,8 +293,8 @@ func (r *mobileRelay) write(response mobileResponse) error {
 	}
 	frame = r.key.Seal(frame, nonce, plaintext, nil)
 	deadline := time.Now().Add(mobileWriteWait)
-	if !r.attached.Load() && r.ticket.ExpiresAt.Before(deadline) {
-		deadline = r.ticket.ExpiresAt
+	if !limit.IsZero() && limit.Before(deadline) {
+		deadline = limit
 	}
 	if err := r.socket.SetWriteDeadline(deadline); err != nil {
 		return err
