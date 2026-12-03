@@ -6,6 +6,7 @@ use crate::{
     host::{
         CompactionStrategyHost, ContextModelHost, HostError, PrepareModelHost, ToolExecutionContext,
     },
+    input_queue::read_configuration,
     steer::REPLACED_BY_STEER,
     tool_binding::ToolBinding,
 };
@@ -74,6 +75,7 @@ struct Turn {
     /// the step deferred still spends one retry budget with the request that
     /// failed.
     deferred: Option<FailureChain>,
+    ios_execution: Option<IosInputExecution>,
 }
 /// An applied input waiting for this Loop to consume it.
 struct Applied {
@@ -81,6 +83,7 @@ struct Applied {
     /// Sequence of its `input/applied`.
     sequence: u64,
     mode: InputMode,
+    ios_execution: Option<IosInputExecution>,
 }
 impl Applied {
     fn new(event: &AgentEvent, data: &InputAppliedData) -> Self {
@@ -88,6 +91,14 @@ impl Applied {
             id: data.input_id.clone(),
             sequence: event.sequence,
             mode: data.mode.unwrap_or_default(),
+            ios_execution: data.ios_execution.clone(),
+        }
+    }
+
+    fn fits_turn(&self, authorization: Option<&IosInputExecution>) -> bool {
+        match (authorization, &self.ios_execution) {
+            (Some(current), Some(input)) => current == input,
+            _ => true,
         }
     }
 }
@@ -179,13 +190,14 @@ impl AgentLoop {
     /// Whether an unclaimed applied input asks to run: a steer or queue
     /// input applied after the last interrupt. Append inputs never drive;
     /// they join whatever request is built next.
-    fn driven(&self) -> bool {
+    fn driven(&self, authorization: Option<&IosInputExecution>) -> bool {
         let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
         let claimed = self.claimed.lock().unwrap();
         self.pending.lock().unwrap().iter().any(|input| {
             input.mode != InputMode::Append
                 && input.sequence > interrupted_at
                 && !claimed.contains(&input.id)
+                && input.fits_turn(authorization)
         })
     }
     /// The only writer of `context/compact`. With a command outstanding
@@ -236,7 +248,7 @@ impl AgentLoop {
         if slot.is_some() || self.compaction.lock().unwrap().running() {
             return Ok(());
         }
-        if !self.driven() {
+        if !self.driven(None) {
             return Ok(());
         }
         let id = uuid::Uuid::new_v4().to_string();
@@ -249,6 +261,7 @@ impl AgentLoop {
             failed: None,
             continued: false,
             deferred: None,
+            ios_execution: None,
         });
         self.timeline
             .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())?;
@@ -340,7 +353,7 @@ impl AgentLoop {
                 },
             );
         }
-        if source.is_none() {
+        if source.is_none() && turn.ios_execution.is_none() {
             let mut compaction = self.compaction.lock().unwrap();
             if compaction.running() {
                 turn.request = None;
@@ -492,19 +505,21 @@ impl AgentLoop {
         source: Option<ContextPrepareData>,
         chain: Option<FailureChain>,
     ) -> Result<()> {
-        let chosen: Vec<String> = match source {
-            Some(_) => Vec::new(),
-            None => {
-                let claimed = self.claimed.lock().unwrap();
-                self.pending
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|input| input.id.clone())
-                    .filter(|id| !claimed.contains(id))
-                    .collect()
+        let mut chosen = Vec::new();
+        if source.is_none() {
+            let claimed = self.claimed.lock().unwrap();
+            let pending = self.pending.lock().unwrap();
+            for input in pending.iter().filter(|input| !claimed.contains(&input.id)) {
+                if !input.fits_turn(turn.ios_execution.as_ref()) {
+                    continue;
+                }
+                if let Some(authorization) = &input.ios_execution {
+                    turn.ios_execution
+                        .get_or_insert_with(|| authorization.clone());
+                }
+                chosen.push(input.id.clone());
             }
-        };
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let mut events: Vec<EventDraft> = chosen
             .iter()
@@ -550,7 +565,7 @@ impl AgentLoop {
             || turn.ending
             || turn.interrupted.is_some()
             || turn.failed.is_some()
-            || !self.driven()
+            || !self.driven(turn.ios_execution.as_ref())
         {
             return;
         }
@@ -668,6 +683,7 @@ impl AgentLoop {
                     "data.input_id".into(),
                     "data.mode".into(),
                     "position.sequence".into(),
+                    "data.ios_execution".into(),
                 ],
             };
             applied.page.as_mut().unwrap().after = None;
@@ -689,8 +705,9 @@ impl AgentLoop {
                         QueryValue::Value {
                             value: serde_json::Value::Number(sequence),
                         },
+                        ios_execution,
                     ],
-                ) = <[_; 3]>::try_from(row.values)
+                ) = <[_; 4]>::try_from(row.values)
                 else {
                     return Err(AgentError::fault(
                         "Loop",
@@ -703,9 +720,20 @@ impl AgentLoop {
                         .map_err(|error| AgentError::fault("Loop", error.to_string()))?,
                     QueryValue::Elements { .. } => unreachable!("an applied input mode is scalar"),
                 };
+                let ios_execution = match ios_execution {
+                    QueryValue::Missing => None,
+                    QueryValue::Value { value } => Some(
+                        serde_json::from_value(value)
+                            .map_err(|error| AgentError::fault("Loop", error.to_string()))?,
+                    ),
+                    QueryValue::Elements { .. } => {
+                        unreachable!("an input's authorization is an object")
+                    }
+                };
                 pending.push(Applied {
                     id,
                     mode,
+                    ios_execution,
                     sequence: sequence
                         .as_u64()
                         .expect("applied sequences are unsigned integers"),
@@ -956,6 +984,7 @@ impl AgentLoop {
                     failed: Some(CAPABILITY_RELOADING.into()),
                     continued: false,
                     deferred: None,
+                    ios_execution: None,
                 });
                 query.from = Some(TimelinePosition {
                     branch_id: self.branch.clone(),
@@ -1213,10 +1242,12 @@ impl AgentLoop {
         through: u64,
         turn_start: u64,
         turn_id: String,
-        request_id: String,
-        recovery: Option<ContextPrepareData>,
-        chain: Option<FailureChain>,
+        request: &Request,
+        ios_execution: Option<IosInputExecution>,
     ) -> CancellationToken {
+        let request_id = request.id.clone();
+        let recovery = request.source.clone();
+        let chain = request.chain.clone();
         let cancel = self.lifecycle.child_token();
         let result_cancel = cancel.clone();
         let owner = self.clone();
@@ -1238,12 +1269,18 @@ impl AgentLoop {
                     .history
                     .rendered_stream(&owner.timeline, through, 256)
                     .await?;
-                let (prefix, entries, configuration, prompt) = (
+                let (prefix, entries, prompt) = (
                     crate::context_policy::PolicyContext::from_stream(&streamed),
                     &streamed.history,
-                    &streamed.configuration,
                     streamed.prompt.clone(),
                 );
+                let pinned = match &ios_execution {
+                    Some(authorization) => Some(read_configuration(&owner.timeline, through, Some(&authorization.configuration))
+                        .await?.ok_or_else(|| AgentError::fault("Loop", "missing authorized iOS configuration"))?),
+                    None => None,
+                };
+                let configuration = pinned.as_ref().or(streamed.configuration.as_ref());
+                let prompt = pinned.as_ref().map_or(prompt, |data| data.prompt.clone());
                 let history = prefix.messages(entries);
                 let mut settings = match &configuration {
                     Some(data) => crate::host::ModelSettings {
@@ -1292,6 +1329,9 @@ impl AgentLoop {
                 };
                 let metadata = settings.metadata.get_or_insert_default();
                 metadata.session_id = Some(owner.session_id.clone());
+                if let Some(authorization) = ios_execution.as_ref() {
+                    metadata.ios_execution_policies = vec![authorization.policy.clone()];
+                }
                 let current = entries.iter().rposition(|entry| {
                     entry.operator && entry.position.branch_id == owner.branch
                         && entry.position.sequence >= turn_start
@@ -1306,7 +1346,7 @@ impl AgentLoop {
                     request_id: request_id.clone(),
                     through,
                     request: Arc::new(settings.request(history)),
-                    configuration: configuration.as_ref().map(|data| PromptReference {
+                    configuration: configuration.map(|data| PromptReference {
                         timeline: data.timeline.clone(),
                         revision: data.revision.clone(),
                     }),
@@ -1636,9 +1676,8 @@ impl AgentLoop {
                     event.sequence,
                     turn.opened_at.expect("only open turns prepare requests"),
                     turn.id.clone(),
-                    request.id.clone(),
-                    request.source.clone(),
-                    request.chain.clone(),
+                    request,
+                    turn.ios_execution.clone(),
                 ));
             }
             EventKind::ToolUseStart(data) if request.stage == Stage::Model => {
@@ -1691,7 +1730,7 @@ impl AgentLoop {
                             && !request.started.is_empty()
                             && !turn.continued
                             && turn.interrupted.is_none()
-                            && !self.driven()
+                            && !self.driven(turn.ios_execution.as_ref())
                         {
                             turn.continued = true;
                             self.binding.release(&request.id);
@@ -1715,7 +1754,7 @@ impl AgentLoop {
                     ModelOutputOutcome::Cancelled { reason } => {
                         if reason != CAPABILITY_RELOADING
                             && turn.interrupted.is_none()
-                            && self.driven()
+                            && self.driven(turn.ios_execution.as_ref())
                         {
                             self.binding.release(&request.id);
                             self.next_model(turn, None, None, event.sequence)?;
@@ -1757,7 +1796,7 @@ impl AgentLoop {
                                 },
                             )?;
                             request.call_event_id = Some(event.id.clone());
-                        } else if self.driven() {
+                        } else if self.driven(turn.ios_execution.as_ref()) {
                             self.binding.release(&request.id);
                             self.next_model(turn, None, None, event.sequence)?;
                         } else {

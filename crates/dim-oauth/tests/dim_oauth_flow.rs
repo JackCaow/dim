@@ -2595,6 +2595,340 @@ impl ModelDriver for FixtureChat {
     }
 }
 
+struct QueuedModel {
+    request: tokio::sync::mpsc::UnboundedSender<Arc<ModelRequest>>,
+    hold_first: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
+    inner: FixtureChat,
+}
+
+impl ModelDriver for QueuedModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async move {
+            self.request.send(request.clone()).unwrap();
+            if self.hold_first.swap(false, Ordering::SeqCst) {
+                self.release.notified().await;
+            }
+            self.inner.invoke(request, connection, cancel).await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuration() {
+    use dim_agent_runtime::{StoredEvent, TimelineKey, TimelineStore};
+    use dim_agent_types::{
+        AgentEvent, EventKind, InputAppliedData, InputMessageData, InputMode, InterruptScope,
+        StopInterruptData,
+    };
+    use dim_app_server::storage::{SqliteStorage, SqliteTimelineStore};
+
+    let fixture = oauth::start().await;
+    let home = home();
+    let (request, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let model = Arc::new(QueuedModel {
+        request,
+        hold_first: true.into(),
+        release: tokio::sync::Notify::new(),
+        inner: FixtureChat(reqwest::Client::new()),
+    });
+    let launch = || async {
+        let capture = Arc::new(OnceLock::new());
+        let owner = capture.clone();
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::install_with_process_model(&mut builder);
+        defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
+        builder.plugin(move |_| Ok(Box::new(Capture(owner.clone())) as Box<dyn DynPlugin>));
+        let server = serve(
+            builder,
+            ServerConfig {
+                product_home: Some(home.clone()),
+                database_path: Some(home.join("native.sqlite")),
+                unix_path: Some(home.join("ios-queue.sock")),
+                managed_provider: Some(dim_oauth::row(ClientIds {
+                    global: "global-client".into(),
+                    cn: "cn-client".into(),
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        (server, capture.get().unwrap().clone())
+    };
+    let (server, providers) = launch().await;
+    let account = login(&providers, &fixture.base).await;
+    let mut native = client_for(&server).await;
+    let mut observer = client_for(&server).await;
+    native
+        .rpc("provider.refresh", json!({"providerId":PROVIDER}))
+        .await
+        .unwrap();
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"tools":[],"interactive":true,
+        "model":{"provider":PROVIDER,"modelId":"fixture-model"}}),
+        )
+        .await
+        .unwrap();
+    let id = created["sessionId"].as_str().unwrap();
+    let line = server
+        .agent()
+        .unwrap()
+        .routed_session(id)
+        .unwrap()
+        .line("main")
+        .unwrap();
+    let select = |model: &str| json!({"sessionId":id,"branchId":"main","providerId":PROVIDER,"modelId":model});
+    let protected_input = |channel, text| InputMessageData {
+        submission_id: Some(uuid::Uuid::new_v4().to_string()),
+        ios_execution_policy: Some(IosExecutionPolicy {
+            owner: format!("{}/{}", account.credential_epoch, account.generation),
+            client_policy: IosClientPolicy {
+                name: channel,
+                issuer: fixture.base.clone(),
+                subject: "fixture-subject".into(),
+            },
+        }),
+        ..InputMessageData::text(text, None)
+    };
+    native
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"native first turn"}),
+        )
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(HANG, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.model_id, "fixture-model");
+    let rejected = protected_input(IosPolicyName::Store, "protected and rejected");
+    let submission = rejected.submission_id.clone().unwrap();
+    let saved = line.context().input(rejected).await.unwrap();
+    native
+        .rpc("session.model.update", select("fixture-claude"))
+        .await
+        .unwrap();
+    model.release.notify_one();
+    tokio::time::timeout(HANG, async {
+        loop {
+            let found = observer
+                .rpc(
+                    "session.input_lookup",
+                    json!({
+                        "sessionId":id,"branchId":"main","submissionId":submission,
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(found["event"]["id"], saved.event.id);
+            if let Some(reason) = found.get("executionRejection") {
+                assert_eq!(reason, "execution_authorization_denied");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(requests.try_recv().is_err());
+
+    native
+        .rpc("session.model.update", select("fixture-model"))
+        .await
+        .unwrap();
+    fixture.service.ios_wait.store(true, Ordering::SeqCst);
+    line.context()
+        .input(protected_input(
+            IosPolicyName::Nano,
+            "protected and authorized",
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(HANG, fixture.service.ios_started.notified())
+        .await
+        .unwrap();
+    native
+        .rpc("session.model.update", select("fixture-claude"))
+        .await
+        .unwrap();
+    fixture.service.ios_release.notify_one();
+    let allowed = tokio::time::timeout(HANG, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(allowed.model_id, "fixture-model");
+    let policies = &allowed.metadata.as_ref().unwrap().ios_execution_policies;
+    assert_eq!(policies.len(), 1);
+    assert_eq!(policies[0].client_policy.name, IosPolicyName::Nano);
+    let messages = serde_json::to_string(&allowed.messages).unwrap();
+    assert!(messages.contains("protected and authorized"));
+    assert!(!messages.contains("protected and rejected"), "{messages}");
+    native
+        .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .service
+            .ios_eligibility_requests
+            .lock()
+            .unwrap()
+            .len(),
+        3
+    );
+    let latest = observer
+        .rpc(
+            "session.model.get",
+            json!({"sessionId":id,"branchId":"main"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        latest["configuration"]["model"]["modelId"],
+        "fixture-claude"
+    );
+    drop(observer);
+    drop(native);
+    drop(line);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let storage = SqliteStorage::open(home.join("native.sqlite")).unwrap();
+    let timeline = SqliteTimelineStore::new(storage.clone());
+    let key = TimelineKey {
+        session_id: id.into(),
+        branch_id: "main".into(),
+    };
+    let head = timeline.head(&key).await.unwrap();
+    let records = timeline.read(&key, 1..=head).await.unwrap();
+    let authorization = records
+        .iter()
+        .rev()
+        .find_map(|record| match &record.event.kind {
+            EventKind::InputApplied(applied) => applied.ios_execution.clone(),
+            _ => None,
+        })
+        .expect("the authorized handoff is durable");
+    let record = |id, sequence, kind| StoredEvent {
+        event: Arc::new(AgentEvent {
+            id,
+            sequence,
+            kind,
+            create_at: records.last().unwrap().event.create_at + 1,
+            tags: None,
+            parent_call_id: None,
+        }),
+        trace: None,
+        batch_end: sequence,
+    };
+    let mut interrupted_queue = Vec::new();
+    let mut sequence = head + 1;
+    for (channel, text) in [
+        (IosPolicyName::Nano, "restored Nano"),
+        (IosPolicyName::Store, "restored Store"),
+    ] {
+        let restored = protected_input(channel, text);
+        let input_id = uuid::Uuid::new_v4().to_string();
+        let mut verified = authorization.clone();
+        verified.policy = restored.ios_execution_policy.clone().unwrap();
+        interrupted_queue.extend([
+            record(
+                input_id.clone(),
+                sequence,
+                EventKind::InputMessage(restored),
+            ),
+            record(
+                uuid::Uuid::new_v4().to_string(),
+                sequence + 1,
+                EventKind::InputApplied(InputAppliedData {
+                    input_id,
+                    mode: Some(InputMode::Queue),
+                    ios_execution: Some(verified),
+                }),
+            ),
+        ]);
+        sequence += 2;
+        if channel == IosPolicyName::Nano {
+            interrupted_queue.push(record(
+                uuid::Uuid::new_v4().to_string(),
+                sequence,
+                EventKind::StopInterrupt(StopInterruptData {
+                    reason: "operator stop before consumption".into(),
+                    scope: InterruptScope::Branch,
+                }),
+            ));
+            sequence += 1;
+        }
+    }
+    let (committed, published) = tokio::sync::oneshot::channel();
+    timeline
+        .append(
+            key,
+            interrupted_queue,
+            Box::new(move |result| {
+                let _ = committed.send(result);
+            }),
+        )
+        .unwrap();
+    tokio::time::timeout(HANG, published)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    timeline.close().await.unwrap();
+    storage.close().await.unwrap();
+    let (server, _) = launch().await;
+    let mut observer = client_for(&server).await;
+    observer
+        .rpc("session.attach", json!({"sessionId":id}))
+        .await
+        .unwrap();
+    for (channel, text) in [
+        (IosPolicyName::Nano, "restored Nano"),
+        (IosPolicyName::Store, "restored Store"),
+    ] {
+        let restored = tokio::time::timeout(HANG, requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.model_id, "fixture-model");
+        let scopes = &restored.metadata.as_ref().unwrap().ios_execution_policies;
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes[0].client_policy.name, channel);
+        let messages = serde_json::to_string(&restored.messages).unwrap();
+        assert!(messages.contains(text), "{messages}");
+        if channel == IosPolicyName::Nano {
+            assert!(!messages.contains("restored Store"), "{messages}");
+        }
+    }
+    observer
+        .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .service
+            .ios_eligibility_requests
+            .lock()
+            .unwrap()
+            .len(),
+        5
+    );
+    drop(observer);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ios_model_execution_authorizes_the_selected_lease_and_recovered_credential() {
     let fixture = oauth::start().await;

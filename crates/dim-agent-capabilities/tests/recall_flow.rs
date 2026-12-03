@@ -2828,6 +2828,7 @@ fn an_input_that_never_counted_and_thinking_are_not_told() {
     }));
     let pending = recorded.push(input_message("still waiting"));
     recorded.push(EventKind::InputApplied(InputAppliedData {
+        ios_execution: None,
         input_id: pending.clone(),
         mode: Some(InputMode::Queue),
     }));

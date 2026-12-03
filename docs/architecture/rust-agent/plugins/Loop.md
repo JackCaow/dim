@@ -43,6 +43,14 @@ are settled without repeating external effects. Reload-settled tool results
 fail the turn. An idle append alone starts no turn. Domain-specific history must
 not become a second input-adoption path.
 
+When the Loop consumes an authorized iOS input, it uses the configuration
+reference from `input/applied` for that turn and copies the ticket policy into
+the model requests. The configuration adopted for the Session stays available
+for the next turn. Inputs with a different recorded authorization remain
+pending for a later turn. A manual compaction requested during a protected turn waits
+until that turn settles. [InputQueue](InputQueue.md#events-and-lifetime) owns
+authorization before application.
+
 `AgentLoop::stop_turn` is the branch-local way to stop one turn: under the lock
 that opens and closes turns it checks that the named turn is the open one and
 not already ending, commits the `stop/interrupt` only then, and writes nothing

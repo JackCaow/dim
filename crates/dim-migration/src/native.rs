@@ -694,6 +694,7 @@ pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
                 push(
                     &mut events,
                     EventKind::InputApplied(InputAppliedData {
+                        ios_execution: None,
                         input_id: id.clone(),
                         mode: Some(InputMode::Append),
                     }),

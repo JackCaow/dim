@@ -1463,6 +1463,7 @@ async fn restoring_each_preparation_handoff_settles_without_replaying_work() {
         timeline
             .append(
                 EventKind::InputApplied(InputAppliedData {
+                    ios_execution: None,
                     input_id: input.id.clone(),
                     mode: Some(InputMode::Queue),
                 })
@@ -1839,6 +1840,7 @@ async fn restoring_pending_inputs_runs_each_queued_input_in_its_own_turn() {
     timeline
         .append(
             EventKind::InputApplied(InputAppliedData {
+                ios_execution: None,
                 input_id: first.id.clone(),
                 mode: Some(InputMode::Queue),
             })

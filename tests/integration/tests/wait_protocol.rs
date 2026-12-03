@@ -402,6 +402,7 @@ async fn wait_timeline_traces_match_the_notification_contract() {
                         timeline
                             .append(
                                 EventKind::InputApplied(InputAppliedData {
+                                    ios_execution: None,
                                     input_id: input_id(position),
                                     mode: None,
                                 })
@@ -473,6 +474,7 @@ async fn wait_timeline_traces_match_the_notification_contract() {
         timeline
             .append(
                 EventKind::InputApplied(InputAppliedData {
+                    ios_execution: None,
                     input_id: input_id(0),
                     mode: None,
                 })

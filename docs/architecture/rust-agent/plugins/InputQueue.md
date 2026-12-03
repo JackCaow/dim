@@ -74,7 +74,9 @@ observable input queue.
 | --- | --- |
 | `B:Dispatcher` | Hand off restored queue state to live input/turn/interrupt transitions. |
 | `B:Timeline` | Commit withdrawal commands and atomic application or withdrawal results. |
+| `B:BranchLifecycle` | Start authorization after branch publication and cancel it on close. |
 | `S:SessionScope` | Run the Session's submit checks by name (`submitChecksFace.check`) before a Steer candidate is adopted. |
+| `P:ProviderConnectionResolver` (optional) | Resolve the model and credential for a protected input. [ModelProvider](ModelProvider.md) owns execution. |
 
 ### Data face
 
@@ -130,15 +132,17 @@ facts needed by recovery. Its withdrawal service writes `input/withdraw`;
 its decisions produce `input/applied`, `input/deleted` and, only for an accepted
 queued-input Steer, the replacement `input/message`. It does not run a model itself.
 It writes no queue recovery or node events and holds no historical event list.
-No background tasks or external resources.
 An idle append is pending until a driving input; an interrupt is not permission
 to start a new turn from previously unapplied input.
 
-An input carrying an iOS execution policy requires execution authorization
-before application. If the owner cannot authorize the input, InputQueue writes
-`input/deleted` with an execution rejection reason and completes the entry
-without `input/applied`. Recovery decides from the committed input and keeps
-the same rejection rule for a pending record. [Mobile execution requirements](../../../design/research/mobile-appserver-protocol.md#受限-ios-写入前件)
+When a protected queue entry becomes eligible for release, a tracked task asks
+the credential owner to authorize the latest published model configuration.
+It passes the configuration and ticket identity without the input body. An
+authorized `input/applied` carries that configuration reference and the ticket
+policy. An authorization failure writes `input/deleted` with the recorded
+reason before advancing the queue. A withdrawal, interrupt, or intervening turn
+cancels an outstanding check. Recovery reruns authorization for an entry with
+no committed application. [Mobile execution requirements](../../../design/research/mobile-appserver-protocol.md#受限-ios-写入前件)
 
 For an accepted queued-input Steer, the replacement `input/message` precedes
 the original input's `input/deleted` in one atomic result batch. A `notHeld`

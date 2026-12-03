@@ -52,7 +52,7 @@ fn decode<T: DeserializeOwned>(value: QueryValue) -> Result<T> {
 
 impl InputQueue {
     pub(super) fn write(
-        &self,
+        self: &Arc<Self>,
         decisions: Vec<Decision>,
         through: u64,
     ) -> Result<(u64, WithdrawalAnswer)> {
@@ -61,17 +61,12 @@ impl InputQueue {
         }
         let mut deleted = None;
         let mut replacement = None;
+        let mut authorization = None;
         let mut drafts = Vec::new();
         for decision in decisions {
             match decision {
-                Decision::Apply(input_id, mode) => {
-                    drafts.push(
-                        EventKind::InputApplied(InputAppliedData {
-                            input_id,
-                            mode: Some(mode),
-                        })
-                        .into(),
-                    );
+                Decision::Apply(data) => {
+                    drafts.push(EventKind::InputApplied(data).into());
                 }
                 Decision::Delete(input_id, steer) => {
                     if let Some(input) = steer {
@@ -87,20 +82,30 @@ impl InputQueue {
                         .into(),
                     );
                 }
-                Decision::RejectExecution(input_id) => {
+                Decision::Authorize(id, policy, cancel) => {
+                    authorization = Some((id, policy, cancel));
+                }
+                Decision::RejectExecution(input_id, reason) => {
                     drafts.push(
                         EventKind::InputDeleted(InputDeletedData {
                             input_id,
-                            reason: Some(InputDeletionReason::ExecutionAuthorizationUnavailable),
+                            reason: Some(reason),
                         })
                         .into(),
                     );
                 }
             }
         }
-        let events = self.timeline.append_batch_registered(drafts, |_| Ok(()))?;
+        let events = if drafts.is_empty() {
+            Vec::new()
+        } else {
+            self.timeline.append_batch_registered(drafts, |_| Ok(()))?
+        };
+        if let Some((id, policy, cancel)) = authorization {
+            self.authorize(id, policy, cancel);
+        }
         Ok((
-            events.last().expect("nonempty decisions").sequence,
+            events.last().map_or(through, |event| event.sequence),
             (
                 deleted.map_or(Withdrawal::NotHeld, |index| Withdrawal::Deleted {
                     sequence: events[index].sequence,
@@ -134,7 +139,7 @@ impl InputQueue {
         Ok(())
     }
 
-    pub(super) async fn rebuild(&self, context: &rutis::Ctx) -> Result<u64> {
+    pub(super) async fn rebuild(self: &Arc<Self>, context: &rutis::Ctx) -> Result<u64> {
         let through = self.timeline.committed();
         self.await_publication(through).await?;
         let mut state = QueueState::default();
@@ -324,10 +329,10 @@ impl InputQueue {
                         <[_; 5]>::try_from(row.values).expect("input control fields");
                     let id: String = decode(id)?;
                     let sequence: u64 = decode(sequence)?;
-                    if ios_policy != QueryValue::Missing {
-                        decisions.push((sequence, Decision::RejectExecution(id)));
-                        continue;
-                    }
+                    let ios_policy = match ios_policy {
+                        QueryValue::Missing => None,
+                        value => Some(decode(value)?),
+                    };
                     let withdraw = withdrawn.remove(&id);
                     let mut steer = None;
                     if !applied.contains_key(&id)
@@ -408,7 +413,11 @@ impl InputQueue {
                         sequence,
                         Entry {
                             id,
-                            kind: EntryKind::Input { mode, released },
+                            kind: EntryKind::Input {
+                                mode,
+                                released,
+                                ios_policy,
+                            },
                         },
                     ));
                 }
@@ -439,6 +448,7 @@ impl InputQueue {
                 let EntryKind::Input {
                     mode,
                     released: false,
+                    ..
                 } = entry.kind
                 else {
                     return None;
@@ -461,10 +471,14 @@ impl InputQueue {
             .into_iter()
             .flat_map(|id| state.release(&id))
             .collect();
-        let (published, _) = self.write(releases, published)?;
+        let published = {
+            let mut current = self.state.lock().unwrap();
+            *current = state;
+            let (published, _) = self.write(releases, published)?;
+            self.publish(published, current.queued);
+            published
+        };
         self.await_publication(published).await?;
-        self.publish(published, state.queued);
-        *self.state.lock().unwrap() = state;
         Ok(through)
     }
 }

@@ -114,13 +114,22 @@ async fn a_protected_input_without_execution_authorization_stays_out_of_context(
     let lookup =
         |submission| json!({"sessionId":session_id,"branchId":"main","submissionId":submission});
     for (data, event) in [(&pending, &persisted), (&live, &accepted)] {
-        let found = reader
-            .rpc(
-                "session.input_lookup",
-                lookup(data.submission_id.as_ref().unwrap()),
-            )
-            .await;
-        assert_ok(&found);
+        let found = settled("the original input has an execution rejection", async {
+            loop {
+                let found = reader
+                    .rpc(
+                        "session.input_lookup",
+                        lookup(data.submission_id.as_ref().unwrap()),
+                    )
+                    .await;
+                assert_ok(&found);
+                if found["result"].get("executionRejection").is_some() {
+                    break found;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         assert_eq!(found["result"]["status"], "accepted");
         assert_eq!(
             found["result"]["event"],

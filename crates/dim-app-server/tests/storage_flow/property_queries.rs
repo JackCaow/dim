@@ -130,6 +130,7 @@ async fn indexed_input_controls_do_not_compare_every_selected_identity_against_e
                 2 * i + 2,
                 &format!("applied-{i}"),
                 EventKind::InputApplied(InputAppliedData {
+                    ios_execution: None,
                     input_id: id.clone(),
                     mode: Some(InputMode::Append),
                 }),

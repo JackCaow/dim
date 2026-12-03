@@ -57,6 +57,9 @@ pub struct Service {
     pub title_release: tokio::sync::Notify,
     pub ios_eligibility_requests: Mutex<Vec<(Option<String>, String)>>,
     pub ios_disallowed_bearer: Mutex<Option<String>>,
+    pub ios_wait: AtomicBool,
+    pub ios_started: tokio::sync::Notify,
+    pub ios_release: tokio::sync::Notify,
 }
 impl Service {
     pub fn calls(&self, prefix: &str) -> usize {
@@ -333,6 +336,10 @@ pub async fn start() -> Fixture {
                         "fixture-model"
                     };
                     s.ios_eligibility_requests.lock().unwrap().push((policy.map(str::to_owned), token));
+                    if s.ios_wait.swap(false, Ordering::SeqCst) {
+                        s.ios_started.notify_one();
+                        s.ios_release.notified().await;
+                    }
                     Json(json!({"success":true,"data":{
                         "issuer":issuer,"subject":"fixture-subject","eligible":true,"reason":null,
                         "client_policy":policy,"allowed_models":[allowed_model]

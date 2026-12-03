@@ -83,6 +83,7 @@ fn native_events() -> Vec<AgentEvent> {
     let kinds = vec![
         EventKind::InputMessage(InputMessageData::text("hello", None)),
         EventKind::InputApplied(InputAppliedData {
+            ios_execution: None,
             input_id: "rust-1".into(),
             mode: Some(InputMode::Queue),
         }),
