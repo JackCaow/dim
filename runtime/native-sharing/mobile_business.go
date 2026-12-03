@@ -247,7 +247,11 @@ type mobilePing struct {
 func mobileBusinessPing(read bool) mobilePing {
 	capabilities := []string{"dim.app-server.v4"}
 	if read {
-		capabilities = append(capabilities, "workspace_catalog_v1", "workspace_terminal_sessions_v1", "session_load_summary_v1")
+		capabilities = append(capabilities,
+			"workspace_catalog_v1", "workspace_catalog_page_v1",
+			"workspace_terminal_sessions_v1", "session_catalog_page_v1",
+			"session_load_summary_v1",
+		)
 	}
 	return mobilePing{true, time.Now().UnixMilli(), mobileRCPVersion, capabilities}
 }

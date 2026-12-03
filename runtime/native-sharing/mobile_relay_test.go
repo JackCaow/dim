@@ -432,7 +432,7 @@ func TestMobileReadCapabilitiesRequireTheFullNativeReadContract(t *testing.T) {
 		})
 	}
 	ping := mobileBusinessPing(mobileBackendCanRead(features))
-	if strings.Join(ping.Capabilities, ",") != "dim.app-server.v4,workspace_catalog_v1,workspace_terminal_sessions_v1,session_load_summary_v1" {
+	if strings.Join(ping.Capabilities, ",") != "dim.app-server.v4,workspace_catalog_v1,workspace_catalog_page_v1,workspace_terminal_sessions_v1,session_catalog_page_v1,session_load_summary_v1" {
 		t.Fatalf("unexpected capabilities for a ready read-only host: %v", ping.Capabilities)
 	}
 }
