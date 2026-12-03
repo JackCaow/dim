@@ -140,7 +140,8 @@ func (r *mobileRelay) pair(data []byte) error {
 	}
 	if !r.paired {
 		r.paired = true
-		r.pairedInput = r.input != nil && slices.Contains(params.Capabilities, mobileInputCapability)
+		r.pairedInput = r.input != nil && slices.Contains(params.Capabilities, mobileInputCapability) &&
+			(r.ticket.ClientPolicy == nil || slices.Contains(params.Capabilities, mobileIOSExecutionCapability))
 	}
 	result := struct {
 		OK           bool     `json:"ok"`
@@ -148,6 +149,9 @@ func (r *mobileRelay) pair(data []byte) error {
 	}{OK: true}
 	if r.pairedInput {
 		result.Capabilities = []string{mobileInputCapability}
+		if r.ticket.ClientPolicy != nil {
+			result.Capabilities = append(result.Capabilities, mobileIOSExecutionCapability)
+		}
 	}
 	return r.write(mobileResponse{Version: "2.0", ID: request.ID, Result: result}, r.ticket.ExpiresAt)
 }
@@ -237,10 +241,10 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 			return err
 		}
 		var input *mobileInputStore
-		if r.pairedInput && backend.mobileInput && checkPolicy == nil {
+		if r.pairedInput && backend.mobileInput && (checkPolicy == nil || backend.iosInput) {
 			input = r.input
 		}
-		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil)}
+		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil)}
 		if err := confirm(func() error {
 			if err := ctx.Err(); err != nil {
 				return err

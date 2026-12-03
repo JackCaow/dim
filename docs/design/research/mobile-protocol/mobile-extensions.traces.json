@@ -1,5 +1,80 @@
 [
   {
+    "case": "restricted-input-rejection-on-original-branch",
+    "mobileCapabilities": ["input_accepted_v1", "ios_execution_policy_v1"],
+    "steps": [
+      {
+        "when": "the phone reconnects with the original pending draft",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "StatusRequest",
+            "frame": {
+              "jsonrpc": "2.0", "id": 1, "method": "session.send_status",
+              "params": {"clientMessageId": "00000000-0000-4000-8000-000000000001"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "LookupRequest",
+            "frame": {
+              "jsonrpc": "2.0", "id": 2, "method": "session.input_lookup",
+              "params": {"sessionId": "s", "branchId": "b", "submissionId": "00000000-0000-8000-8000-000000000002"}
+            }
+          }
+        ]
+      },
+      {
+        "when": "the original input was saved and execution was denied",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "LookupReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 2,
+              "result": {
+                "status": "accepted",
+                "executionRejection": "execution_authorization_denied",
+                "event": {
+                  "id": "input", "sequence": 10, "create_at": 10000,
+                  "type": "input", "name": "message",
+                  "data": {
+                    "submission_id": "00000000-0000-8000-8000-000000000002",
+                    "mode": "queue",
+                    "user": {"content": [{"type": "text", "text": "Keep this draft"}]},
+                    "ios_execution_policy": {
+                      "owner": "credential-epoch/1",
+                      "clientPolicy": {"name": "ios_store_v1", "issuer": "https://account.example.test", "subject": "fixture"}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "StatusReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "result": {
+                "state": "executionRejected",
+                "clientMessageId": "00000000-0000-4000-8000-000000000001",
+                "sessionId": "s", "branchId": "b", "inputEventId": "input",
+                "reason": "execution_authorization_denied"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
     "case": "activity-no-equivalent",
     "steps": [
       {

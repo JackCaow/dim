@@ -17,11 +17,12 @@ import (
 type mobileInputPhase string
 
 const (
-	inputCreating   mobileInputPhase = "creating"
-	inputCreated    mobileInputPhase = "created"
-	inputSubmitting mobileInputPhase = "submitting"
-	inputAccepted   mobileInputPhase = "accepted"
-	inputNotWritten mobileInputPhase = "notWritten"
+	inputCreating          mobileInputPhase = "creating"
+	inputCreated           mobileInputPhase = "created"
+	inputSubmitting        mobileInputPhase = "submitting"
+	inputAccepted          mobileInputPhase = "accepted"
+	inputExecutionRejected mobileInputPhase = "executionRejected"
+	inputNotWritten        mobileInputPhase = "notWritten"
 )
 
 type mobileInputRecord struct {

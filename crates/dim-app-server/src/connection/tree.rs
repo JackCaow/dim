@@ -1670,19 +1670,44 @@ async fn display_transcript(
     ];
     let mobile_only = [(
         false,
-        kinds(&[
-            "input/message",
-            "step/text",
-            "step/thinking",
-            "step/model-content",
-            "step/tool-use",
-            "step/tool-call",
-            "step/tool-start",
-            "step/tool-completed",
-            "step/tool-result",
-            "turn/start",
-            "turn/end",
-        ]),
+        QueryFilter::Or {
+            conditions: vec![
+                kinds(&[
+                    "step/text",
+                    "step/thinking",
+                    "step/model-content",
+                    "step/tool-use",
+                    "step/tool-call",
+                    "step/tool-start",
+                    "step/tool-completed",
+                    "step/tool-result",
+                    "turn/start",
+                    "turn/end",
+                ]),
+                QueryFilter::And {
+                    conditions: vec![
+                        kinds(&["input/message"]),
+                        QueryFilter::Not {
+                            condition: Box::new(QueryFilter::Present {
+                                value: QueryOperand::Field {
+                                    path: "data.ios_execution_policy".into(),
+                                },
+                            }),
+                        },
+                    ],
+                },
+                QueryFilter::And {
+                    conditions: vec![
+                        kinds(&["input/applied"]),
+                        QueryFilter::Present {
+                            value: QueryOperand::Field {
+                                path: "data.ios_execution".into(),
+                            },
+                        },
+                    ],
+                },
+            ],
+        },
     )];
     let filters: &[_] = if mobile { &mobile_only } else { &standard };
     let template = TimelineQuery {
@@ -1766,7 +1791,12 @@ async fn display_transcript(
             };
             for row in events {
                 if mobile {
-                    let event = crate::mobile_projection::MobileEvent::new(&row.event)
+                    let event =
+                        crate::mobile_projection::MobileEvent::project(&row.event, |query| {
+                            read.read(branch, query)
+                        })
+                        .await
+                        .map_err(history_error)?
                         .map(|item| serde_json::value::to_raw_value(&item))
                         .transpose()
                         .map_err(|error| RpcError::wire(-32603, error.to_string()))?;

@@ -104,6 +104,7 @@ Nano 和 Store 的写入需要 App Server 支持按输入限制执行目标，�
 - 宿主使用本机产品连接的 v4 `session.submit.ios` 提交受限纯文本。参数含明确的 `sessionId`、`branchId`、`submissionId`、`text` 和宿主验证的 `policy`，按普通排队入口受理。会话及消息内容校验沿用 [Session 访问契约](../contracts/session-access.md)。只有支持该入口的本机连接在 `hello` 声明 `session.submit.ios`。
 - 应用输入前，队列所有者针对释放时已发布的模型配置核对资格。授权通过后，该输入所属运行使用同一配置。其他端选模仍影响接下来的普通运行。拒绝的输入保留可回查的结果与原提交身份，且不会进入模型上下文。已经返回的受理结果仍表示输入曾经保存。
 - 宿主在原分支用 `session.input_lookup` 查询原提交。受限输入保存后仍可能等待执行授权。查询在队列授权后附带 `executionAuthorized: true`，拒绝时附带 `executionRejection`。手机以该决定结算待确认草稿，以分支运行事件更新运行状态。
+- 手机的实时消息和历史都在获准的应用记录处投影受限输入，沿用原输入事件和提交 UUID。待授权和被拒的正文留在原生输入记录中。
 - [上下文准备](../../architecture/rust-agent/plugins/ContextPreparation.md) 与 [模型执行](../../architecture/rust-agent/plugins/ModelProvider.md) 按实际 Provider、模型和凭据身份校验。每次可能发送正文的辅助调用、重试和恢复都须遵守这次输入的授权。宿主仅在 App Server 能兑现这条约束时向对应票据协商增强发送。
 
 ## 5. 审批与提问
@@ -155,6 +156,7 @@ Nano 和 Store 的写入需要 App Server 支持按输入限制执行目标，�
 | 能力或条件 | 字段与行为 |
 | --- | --- |
 | `input_accepted_v1` | `session.send_input` 携带持久化的 `clientMessageId`（UUID）和原目标。已有会话用 S/B，新建用 workspaceId 及可选模型。`accepted` 回显 UUID、实际 S/B 和已提交的 `inputEventId`。只有真实 `turn/start` 才发布运行通知。`notWritten` 表示确认写前拒绝；`created` 区分首发 `notSubmitted` 与 `unknown`，后者须给出原 B；`unknown` 保留草稿；`conflict` 要求显式解决意图冲突。换连接用原 UUID 调 `session.send_status`，只查原目标。旧版普通提交及新建首发若无法给出有因果依据的 runId，须在任何写入之前拒绝。 |
+| `ios_execution_policy_v1` | Nano／Store 在配对和业务 ping 同时协商本能力及 `input_accepted_v1`。宿主使用本机 v4 的受限入口，并在新建前将模型限定为票据允许且当前可选的官方模型。缺少显式选择时采用目录中首个符合条件的模型。受限 `accepted` 还要求队列已有授权记录。`executionRejected` 回显原 UUID、S/B、输入事件 ID 和原因。原尝试已持久结算，手机保留正文与目标，任何新的发送意图使用新 UUID。 |
 | `input_accepted_v1` / `history_resume_v1` | `session.load` 可分别请求 `includeTarget:true` / `includeCheckpoint:true`。任一项被请求都回实际 `branchId`。只有请求了断点且能证明最近窗口完整覆盖其位置时才回 `checkpoint`。旧端继续取最近窗口和向前翻页。 |
 | `history_resume_v1` | `session.history.sync(S,B,checkpoint,page?)` 的 `delta` 回显原 `baseCheckpoint`，按序给出完整行的 `upsert` 或按 `messageId` 的 `remove`。客户端同事务保存变更与新断点。非末页的 `nextPage` 绑定本轮上界 H，即使 `changes` 为空，断点也须前进。`reset` 仅携原因，需重读最近窗口；失权直接报授权错误。 |
 | `approval_withdraw_v1` | `approval.cancelled` 携带原会话 S、分支 B 和原生 `requestId`。转换方发送 `event/permission:withdrawn {sessionId,requestId}`，其中 `requestId` 使用第 5 节中发卡时的同一复合标识 `K(S,B,"approval",requestId)`。手机按 `sessionId` 和这个复合标识匹配卡片，原生请求 ID 即使在同一会话的不同分支重用，也会指向不同的卡片。手机保持首个终态；迟到的 allow 不会生成第二个决定。 |

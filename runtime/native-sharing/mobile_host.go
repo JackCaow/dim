@@ -46,12 +46,10 @@ func mountMobileHostTicket(lifetime, startup context.Context, dir, endpoint, own
 		}
 		return nil
 	}
-	if t.ClientPolicy == nil {
-		store := newMobileInputStore(dir, t)
-		mobile.input = &store
-		mobile.inputAuthorize = func(ctx context.Context) error {
-			return authorize(ctx, true)
-		}
+	store := newMobileInputStore(dir, t)
+	mobile.input = &store
+	mobile.inputAuthorize = func(ctx context.Context) error {
+		return authorize(ctx, true)
 	}
 	ctx, stop := context.WithCancel(lifetime)
 	link := &linkHost{stop: stop, done: make(chan struct{})}

@@ -108,6 +108,29 @@
   {
     "shape": "SendResult",
     "valid": true,
+    "value": {
+      "state": "executionRejected",
+      "reason": "execution_authorization_denied",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001",
+      "sessionId": "s1",
+      "branchId": "b1",
+      "inputEventId": "e1"
+    }
+  },
+  {
+    "shape": "SendResult",
+    "valid": false,
+    "value": {
+      "state": "executionRejected",
+      "reason": "execution_authorization_denied",
+      "clientMessageId": "00000000-0000-4000-8000-000000000001",
+      "sessionId": "s1",
+      "inputEventId": "e1"
+    }
+  },
+  {
+    "shape": "SendResult",
+    "valid": true,
     "value": {"state": "unknown", "clientMessageId": "00000000-0000-4000-8000-000000000001"}
   },
   {

@@ -44,13 +44,15 @@ def check_reply(wire, kind, result, params, capabilities):
         if kind in ("SendReply", "StatusReply"):
             if "input_accepted_v1" not in capabilities:
                 raise ValueError("input receipts require input_accepted_v1")
+            if result["state"] == "executionRejected" and "ios_execution_policy_v1" not in capabilities:
+                raise ValueError("execution rejection requires ios_execution_policy_v1")
             if result["clientMessageId"] != params["clientMessageId"]:
                 raise ValueError("receipt for another client message")
             target = params.get("target", {})
             if "sessionId" in target:
                 if result["state"] == "created":
                     raise ValueError("created receipt for an existing target")
-                if result["state"] == "accepted" and (result["sessionId"], result["branchId"]) != (
+                if result["state"] in ("accepted", "executionRejected") and (result["sessionId"], result["branchId"]) != (
                     target["sessionId"], target["branchId"]
                 ):
                     raise ValueError("receipt for another target")

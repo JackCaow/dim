@@ -237,7 +237,7 @@ fn subscription_changed() -> RpcError {
     )
 }
 
-/// Projects broadcast records to this connection's notifications; never waits.
+/// Projects published broadcast records to this connection's notifications.
 struct Forward {
     connection: Weak<Connection>,
     session_id: String,
@@ -287,7 +287,18 @@ impl Forward {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
                     }
                     let notice = if self.mobile {
-                        crate::mobile_projection::MobileEvent::new(event).map(|event| {
+                        crate::mobile_projection::MobileEvent::project(event, |query| async {
+                            let line = connection
+                                .hub
+                                .with_rpc(|rpc| rpc.index.line(&self.session_id, branch_id))?
+                                .map_err(RpcError::from)?;
+                            line.query(query).await.map_err(RpcError::from)
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            Some(crate::mobile_projection::MobileEvent::incomplete(event))
+                        })
+                        .map(|event| {
                             Notification::MobileEvent(crate::mobile_projection::MobileNotice {
                                 session_id: self.session_id.clone(),
                                 branch_id: branch_id.clone(),

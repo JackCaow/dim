@@ -99,6 +99,24 @@
       "additionalProperties": true,
       "required": ["content"]
     },
+    "IosExecutionPolicy": {
+      "type": "object",
+      "properties": {
+        "owner": {"type": "string", "minLength": 1},
+        "clientPolicy": {
+          "type": "object",
+          "properties": {
+            "name": {"enum": ["ios_nano_v1", "ios_store_v1"]},
+            "issuer": {"type": "string", "minLength": 1},
+            "subject": {"type": "string", "minLength": 1}
+          },
+          "required": ["name", "issuer", "subject"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["owner", "clientPolicy"],
+      "additionalProperties": false
+    },
     "Input": {
       "type": "object",
       "properties": {
@@ -118,6 +136,7 @@
             },
             "blocks": {"type": "array", "items": {"type": "object"}},
             "submission_id": {"type": "string"},
+            "ios_execution_policy": {"$ref": "#/$defs/IosExecutionPolicy"},
             "mode": {"enum": ["queue", "steer", "append"]},
             "handover": {
               "type": "object",
@@ -909,9 +928,15 @@
             },
             {
               "type": "object",
-              "properties": {"status": {"const": "accepted"}, "event": {"$ref": "#/$defs/Input"}},
+              "properties": {
+                "status": {"const": "accepted"},
+                "event": {"$ref": "#/$defs/Input"},
+                "executionAuthorized": {"const": true},
+                "executionRejection": {"enum": ["execution_authorization_unavailable", "execution_authorization_denied"]}
+              },
               "additionalProperties": false,
-              "required": ["status", "event"]
+              "required": ["status", "event"],
+              "not": {"required": ["executionAuthorized", "executionRejection"]}
             }
           ]
         }

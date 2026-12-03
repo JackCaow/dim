@@ -72,6 +72,19 @@
         {
           "type": "object",
           "properties": {
+            "state": {"const": "executionRejected"},
+            "clientMessageId": {"type": "string", "format": "uuid"},
+            "sessionId": {"type": "string", "minLength": 1},
+            "branchId": {"type": "string", "minLength": 1},
+            "inputEventId": {"type": "string", "minLength": 1},
+            "reason": {"enum": ["execution_authorization_unavailable", "execution_authorization_denied"]}
+          },
+          "required": ["state", "clientMessageId", "sessionId", "branchId", "inputEventId", "reason"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
             "state": {"const": "notWritten"},
             "clientMessageId": {"type": "string", "format": "uuid"},
             "reason": {"type": "string", "minLength": 1}

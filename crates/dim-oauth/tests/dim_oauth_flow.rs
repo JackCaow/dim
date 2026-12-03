@@ -2665,6 +2665,7 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
     let account = login(&providers, &fixture.base).await;
     let mut native = client_for(&server).await;
     let mut observer = client_for(&server).await;
+    let mut mobile = client_for(&server).await;
     assert!(
         observer
             .features()
@@ -2684,6 +2685,11 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
         .await
         .unwrap();
     let id = created["sessionId"].as_str().unwrap();
+    mobile
+        .rpc("session.attach", json!({"sessionId":id,"mobile":true}))
+        .await
+        .unwrap();
+    let history_target = json!({"sessionId":id,"branchId":"main","limit":100});
     let select = |model: &str| json!({"sessionId":id,"branchId":"main","providerId":PROVIDER,"modelId":model});
     let policy = |channel| IosExecutionPolicy {
         owner: format!("{}/{}", account.credential_epoch, account.generation),
@@ -2748,6 +2754,14 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
     assert_eq!(pending["event"]["id"], saved["event"]["id"]);
     assert!(pending.get("executionAuthorized").is_none(), "{pending}");
     assert!(pending.get("executionRejection").is_none(), "{pending}");
+    let held = mobile
+        .rpc("session.history.mobile", history_target.clone())
+        .await
+        .unwrap();
+    assert!(
+        !held.to_string().contains("protected and rejected"),
+        "{held}"
+    );
     native
         .rpc("session.model.update", select("fixture-claude"))
         .await
@@ -2807,6 +2821,44 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
     assert_eq!(found["event"]["id"], allowed_receipt["event"]["id"]);
     assert_eq!(found["executionAuthorized"], true);
     assert!(found.get("executionRejection").is_none(), "{found}");
+    let live = tokio::time::timeout(HANG, async {
+        loop {
+            if let dim_client::Message::Notice { method, params } = mobile.next().await.unwrap()
+                && method == "session.mobile.event"
+            {
+                let event = &params["event"];
+                assert!(
+                    event["kind"] != "turn_start"
+                        || event["sequence"].as_u64().unwrap()
+                            < allowed_receipt["event"]["sequence"].as_u64().unwrap(),
+                    "the authorized user row must precede its run start: {event}"
+                );
+                if event["kind"] == "user" && event["id"] == allowed_receipt["event"]["id"] {
+                    break event.clone();
+                }
+                assert_ne!(event["id"], saved["event"]["id"]);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(live["submissionId"], submission);
+    assert_eq!(live["text"], json!(["protected and authorized"]));
+    assert!(
+        live["sequence"].as_u64().unwrap() > allowed_receipt["event"]["sequence"].as_u64().unwrap()
+    );
+    let history = mobile
+        .rpc("session.history.mobile", history_target)
+        .await
+        .unwrap();
+    assert!(
+        !history.to_string().contains("protected and rejected"),
+        "{history}"
+    );
+    assert!(
+        history["items"].as_array().unwrap().contains(&live),
+        "{history}"
+    );
     let policies = &allowed.metadata.as_ref().unwrap().ios_execution_policies;
     assert_eq!(policies.len(), 1);
     assert_eq!(policies[0].client_policy.name, IosPolicyName::Nano);
@@ -2839,6 +2891,7 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
     );
     drop(observer);
     drop(native);
+    drop(mobile);
     server.shutdown();
     server.join().await.unwrap();
 
