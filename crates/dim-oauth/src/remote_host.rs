@@ -1,5 +1,6 @@
 use crate::store::Store;
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
+use dim_app_server::managed_provider::AccountSnapshot;
 use reqwest::{Client, StatusCode};
 use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,11 @@ use std::{
     time::Duration,
 };
 
+mod ios;
+#[cfg(test)]
+#[path = "remote_host/ios_tests.rs"]
+mod ios_tests;
+
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Deserialize)]
@@ -20,6 +26,7 @@ struct Request {
     challenge: Option<String>,
     device_name: Option<String>,
     owner: Option<String>,
+    ios_eligibility: Option<ios::Request>,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +56,13 @@ struct Status {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum Reply {
+    Host(Status),
+    Eligibility(ios::Eligible),
+}
+
+#[derive(Serialize)]
 struct Delegation<'a> {
     client_id: &'a str,
     scope: String,
@@ -63,7 +77,7 @@ struct Code {
     delegation_code: String,
 }
 
-/// Serves the local sharing process a login snapshot or a single-use host delegation.
+/// Serves the private sharing pipes for account status, host delegation and iOS eligibility.
 pub fn run(
     home: Option<OsString>,
     account_build: bool,
@@ -74,6 +88,9 @@ pub fn run(
     }
     let input: Request = serde_json::from_reader(std::io::stdin().take(8192))?;
     let Some(config) = profiles.filter(|v| account_build && !v.is_empty()) else {
+        if input.ios_eligibility.is_some() {
+            return Err(ios::Error::OfficialProviderRequired.into());
+        }
         serde_json::to_writer(std::io::stdout(), &Status::default())?;
         return Ok(());
     };
@@ -94,11 +111,35 @@ pub fn run(
             .timeout(Duration::from_secs(10))
             .build()?;
         let store = Store::new(files, 0, client.clone());
-        let result = operation(&store, &client, profiles, input).await;
+        let result = dispatch(&store, &client, profiles, input).await;
         root.shutdown().await?;
         serde_json::to_writer(std::io::stdout(), &result?)?;
         Ok(())
     })
+}
+
+async fn dispatch(
+    store: &Store,
+    client: &Client,
+    profiles: BTreeMap<String, Registration>,
+    input: Request,
+) -> Result<Reply, Error> {
+    match &input.ios_eligibility {
+        Some(_) if input.challenge.is_some() || input.device_name.is_some() => {
+            Err(ios::Error::InvalidRequest.into())
+        }
+        Some(request) => ios::check(store, client, &profiles, input.owner.as_deref(), request)
+            .await
+            .map(Reply::Eligibility)
+            .map_err(Error::from),
+        None => operation(store, client, profiles, input)
+            .await
+            .map(Reply::Host),
+    }
+}
+
+fn account_owner(snapshot: &AccountSnapshot) -> String {
+    format!("{}/{}", snapshot.credential_epoch, snapshot.generation)
 }
 
 async fn operation(
@@ -118,7 +159,7 @@ async fn operation(
     let Some(identity) = snapshot.account.as_ref() else {
         return Ok(status);
     };
-    let owner = format!("{}/{}", snapshot.credential_epoch, snapshot.generation);
+    let owner = account_owner(&snapshot);
     status.display = Some(
         identity
             .email

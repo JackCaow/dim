@@ -564,7 +564,7 @@ impl Store {
     /// The account snapshot when the record needs no rewrite, read without
     /// the lease. An unknown account, a legacy grant or a dropped client
     /// secret still takes the leased path that normalizes it.
-    async fn current_status(&self) -> Option<Result<AccountSnapshot>> {
+    pub(super) async fn current_status(&self) -> Option<Result<AccountSnapshot>> {
         let doc = self.read_current().await?;
         let Ok(Parsed { tokens, state }) = parse(&doc, true) else {
             return None;
@@ -740,17 +740,33 @@ impl Store {
     /// needs normalization is rewritten first. A rotated grant is persisted
     /// before the account lock is released.
     pub async fn resolve(&self, rejected: Option<&Grant>) -> Result<Grant> {
-        self.resolve_in(rejected, true).await
+        self.resolve_in(rejected, true, |_, _| Ok(())).await
     }
 
     /// Renewal for the background task: it persists a rotated grant and signs
     /// out a rejected one, but never normalizes the record it reads.
     pub(super) async fn renew(&self) -> Result<Grant> {
-        self.resolve_in(None, false).await
+        self.resolve_in(None, false, |_, _| Ok(())).await
     }
 
-    async fn resolve_in(&self, rejected: Option<&Grant>, normalize: bool) -> Result<Grant> {
+    /// Resolve a verified grant without normalizing the account. The caller's
+    /// check also runs under the account lease before any refresh is sent.
+    pub(super) async fn resolve_checked(
+        &self,
+        rejected: Option<&Grant>,
+        check: impl Fn(&AccountSnapshot, &Tokens) -> Result<()>,
+    ) -> Result<Grant> {
+        self.resolve_in(rejected, false, check).await
+    }
+
+    async fn resolve_in(
+        &self,
+        rejected: Option<&Grant>,
+        normalize: bool,
+        check: impl Fn(&AccountSnapshot, &Tokens) -> Result<()>,
+    ) -> Result<Grant> {
         if let Some(grant) = self.current(rejected).await? {
+            check(&grant.account, &grant.tokens)?;
             return Ok(grant);
         }
         let mut file = self.open(None).await?;
@@ -767,6 +783,7 @@ impl Store {
         let (Some(tokens), Some(state)) = (tokens, state) else {
             return Err(ManagedError::TokenMissing);
         };
+        check(&current, &tokens)?;
         let fresh = safe_integer(tokens.0.get("expires")).unwrap_or(0) > now() + FRESH_MS;
         let reuse = match rejected {
             Some(rejected) => !same_grant(&state, rejected),
