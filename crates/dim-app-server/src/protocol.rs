@@ -113,7 +113,7 @@ pub enum Call {
     Submit(Submit),
     InputLookup(InputLookup),
     History(History),
-    HistoryDisplay(History, bool, bool),
+    HistoryDisplay(History, bool, bool, bool),
     HistoryDetail(HistoryDetail),
     Keys(Keys),
     Stop(Stop),
@@ -826,6 +826,8 @@ pub struct Fork {
 pub struct Attach {
     pub session_id: String,
     #[serde(default)]
+    pub mobile: bool,
+    #[serde(default)]
     pub display: bool,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub expected_cwd: Option<String>,
@@ -970,7 +972,7 @@ pub struct BranchCreate {
 /// Methods still decoded by the built-in protocol cannot be shadowed by
 /// runtime contributions. Session-looking names not listed here remain valid
 /// contributed names (for example `session.shell`).
-const BUILTIN_METHODS: [&str; 47] = [
+const BUILTIN_METHODS: [&str; 48] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1001,6 +1003,7 @@ const BUILTIN_METHODS: [&str; 47] = [
     "session.input_lookup",
     "session.history",
     "session.history.display",
+    "session.history.mobile",
     "session.history.detail",
     "session.keys",
     "session.stop",
@@ -1106,8 +1109,9 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                     .map(params::<bool>)
                     .transpose()?
                     .unwrap_or(false);
-                Call::HistoryDisplay(params(value)?, tail, transcript)
+                Call::HistoryDisplay(params(value)?, tail, transcript, false)
             }
+            "session.history.mobile" => Call::HistoryDisplay(params(raw_params)?, true, true, true),
             "session.history.detail" => Call::HistoryDetail(params(raw_params)?),
             "session.keys" => Call::Keys(params(raw_params)?),
             "session.stop" => Call::Stop(params(raw_params)?),
@@ -1647,6 +1651,7 @@ pub enum Reply {
     InputLookup(InputLookupResult),
     History(crate::tree_protocol::HistoryResult),
     HistoryDisplay(crate::tree_protocol::DisplayResult),
+    HistoryMobile(crate::mobile_projection::MobileHistory),
     HistoryDetail(Box<serde_json::value::RawValue>),
     Branches(crate::tree_protocol::BranchesResult),
     BranchGet(crate::tree_protocol::BranchDirectoryView),
@@ -1765,6 +1770,7 @@ notifications! {
     Closed(ClosedNotice) = "session.closed",
     TreeEvent(crate::tree_protocol::EventNotice) = "session.event",
     Display(crate::tree_protocol::DisplayNotice) = "session.display",
+    MobileEvent(crate::mobile_projection::MobileNotice) = "session.mobile.event",
     BranchState(crate::tree_protocol::StateNotice) = "session.state",
     TreeApprovalRequest(crate::tree_protocol::ApprovalRequest) = "approval.request",
     TreeApprovalCancelled(crate::tree_protocol::ApprovalCancelled) = "approval.cancelled",

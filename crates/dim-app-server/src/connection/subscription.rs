@@ -243,6 +243,7 @@ struct Forward {
     session_id: String,
     generation: u64,
     display: bool,
+    mobile: bool,
     /// `Closed` was seen: the subscription forwards no later notice, so
     /// `session.closed` stays its last Session notification.
     ended: AtomicBool,
@@ -285,13 +286,24 @@ impl Forward {
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
                     }
-                    if let Some(notice) = project(
-                        version,
-                        self.display,
-                        &self.session_id,
-                        branch_id,
-                        event.clone(),
-                    ) {
+                    let notice = if self.mobile {
+                        crate::mobile_projection::MobileEvent::new(event).map(|event| {
+                            Notification::MobileEvent(crate::mobile_projection::MobileNotice {
+                                session_id: self.session_id.clone(),
+                                branch_id: branch_id.clone(),
+                                event,
+                            })
+                        })
+                    } else {
+                        project(
+                            version,
+                            self.display,
+                            &self.session_id,
+                            branch_id,
+                            event.clone(),
+                        )
+                    };
+                    if let Some(notice) = notice {
                         connection.notify(&self.session_id, self.generation, notice);
                     }
                 }
@@ -602,6 +614,7 @@ impl Connection {
             session_id: session_id.clone(),
             generation,
             display: params.display,
+            mobile: params.mobile,
             ended: AtomicBool::new(false),
             watched: watched.clone(),
             signals,

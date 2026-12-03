@@ -1,0 +1,549 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+const (
+	mobileHistoryLimit     = 80
+	mobileHistoryReadLimit = 128
+	mobileHistoryReads     = 16
+	mobileHistoryBytes     = 3 << 20
+	mobileNoticeLimit      = 512
+	mobileReplyBytes       = 512 << 10
+)
+
+var (
+	errMobileHistoryIncomplete = errors.New("The conversation could not be read completely. Refresh and try again.")
+	errMobileHistoryCursor     = errors.New("Reopen the session before loading older messages.")
+)
+
+type mobileLoadParams struct {
+	SessionID       string `json:"sessionId"`
+	EndpointID      string `json:"endpointId"`
+	ProjectID       string `json:"projectId"`
+	BeforeMessageID string `json:"beforeMessageId"`
+	Limit           *int   `json:"limit"`
+	DiagnosticID    string `json:"diagnosticId"`
+	ReadAccess      bool   `json:"readAccess"`
+	IncludeTarget   bool   `json:"includeTarget"`
+}
+
+type v4MobileAttach struct {
+	SessionID string `json:"sessionId"`
+	Cwd       string `json:"expectedCwd"`
+	Mobile    bool   `json:"mobile"`
+}
+
+type v4MobileAttached struct {
+	SessionID     string `json:"sessionId"`
+	Cwd           string `json:"cwd"`
+	DefaultBranch struct {
+		ID       string  `json:"branchId"`
+		Sequence *uint64 `json:"sequence"`
+	} `json:"defaultBranch"`
+}
+
+type v4MobileTarget struct {
+	SessionID string `json:"sessionId"`
+	BranchID  string `json:"branchId"`
+}
+
+type v4MobileHistoryParams struct {
+	v4MobileTarget
+	Limit   int     `json:"limit"`
+	Before  *uint64 `json:"before,omitempty"`
+	Through *uint64 `json:"through,omitempty"`
+}
+
+type v4MobilePage struct {
+	Items      []v4MobileFact `json:"items"`
+	Through    *uint64        `json:"through"`
+	NextAfter  *uint64        `json:"nextAfter"`
+	NextBefore *uint64        `json:"nextBefore"`
+	Done       *bool          `json:"done"`
+	Source     string         `json:"historySource"`
+}
+
+type v4MobileFact struct {
+	ID           string   `json:"id"`
+	Sequence     uint64   `json:"sequence"`
+	Created      *uint64  `json:"createAt"`
+	Kind         string   `json:"kind"`
+	Text         []string `json:"text"`
+	SubmissionID string   `json:"submissionId"`
+	RequestID    string   `json:"requestId"`
+	Delta        string   `json:"delta"`
+	TurnID       string   `json:"turnId"`
+}
+
+type v4MobileNotice struct {
+	v4MobileTarget
+	Fact v4MobileFact `json:"event"`
+}
+
+type mobilePart struct {
+	Type     string  `json:"type"`
+	Text     *string `json:"text,omitempty"`
+	Thinking *string `json:"thinking,omitempty"`
+}
+
+type mobileMessage struct {
+	ID              string       `json:"messageId"`
+	ClientMessageID string       `json:"clientMessageId,omitempty"`
+	Role            string       `json:"role"`
+	OrderKey        string       `json:"orderKey"`
+	Created         string       `json:"createdAt"`
+	Updated         string       `json:"updatedAt,omitempty"`
+	Parts           []mobilePart `json:"parts"`
+}
+
+type mobileReadAccess struct {
+	Mode   string `json:"mode"`
+	Reason string `json:"reason"`
+}
+
+type mobileLoadReply struct {
+	Messages        []mobileMessage    `json:"messages"`
+	Session         *mobileSessionItem `json:"session,omitempty"`
+	HasMore         bool               `json:"hasMore"`
+	BeforeMessageID string             `json:"beforeMessageId,omitempty"`
+	BranchID        string             `json:"branchId,omitempty"`
+	Access          *mobileReadAccess  `json:"access,omitempty"`
+	Source          string             `json:"historySource,omitempty"`
+}
+
+// A window cursor belongs to this attachment and is fixed at the first read's head.
+// Messages folded from a complete turn can remain in front of the returned window.
+type mobileHistoryCursor struct {
+	through *uint64
+	before  *uint64
+	done    bool
+	older   []mobileMessage
+	name    string
+}
+
+type mobileSubscription struct {
+	v4MobileTarget
+	endpointID   string
+	projectID    string
+	history      mobileHistoryCursor
+	lastSequence uint64
+	lastID       string
+}
+
+func readMobileLoad(raw json.RawMessage, older bool) (mobileLoadParams, int, error) {
+	var params mobileLoadParams
+	if err := readMobileParams(raw, &params); err != nil {
+		return params, 0, err
+	}
+	if params.SessionID == "" || strings.TrimSpace(params.SessionID) != params.SessionID ||
+		older != (params.BeforeMessageID != "") || older && (params.IncludeTarget || params.DiagnosticID != "") {
+		return params, 0, errMobileDirectoryParams
+	}
+	limit := mobileHistoryLimit
+	if params.Limit != nil {
+		if *params.Limit < 0 {
+			return params, 0, errMobileDirectoryParams
+		}
+		if *params.Limit > 0 {
+			limit = min(*params.Limit, mobileHistoryLimit)
+		}
+	}
+	return params, limit, nil
+}
+
+func mobileMessageID(target v4MobileTarget, kind string, identity string) string {
+	// Neither JSON separators nor HTML escaping have meaning in a wire identity.
+	var buffer strings.Builder
+	encode := json.NewEncoder(&buffer)
+	encode.SetEscapeHTML(false)
+	_ = encode.Encode([]string{target.SessionID, target.BranchID, kind, identity})
+	return strings.TrimSuffix(buffer.String(), "\n")
+}
+
+func (event v4MobileFact) valid() bool {
+	return event.ID != "" && event.Sequence > 0 && event.Sequence <= 9007199254740991 &&
+		event.Created != nil && *event.Created <= 253402300799999
+}
+
+func (event v4MobileFact) row(target v4MobileTarget, role, identity string, parts []mobilePart) mobileMessage {
+	return mobileMessage{
+		ID: mobileMessageID(target, role, identity), Role: role, OrderKey: fmt.Sprintf("%016d", event.Sequence),
+		Created: mobileDate(*event.Created), Updated: mobileDate(*event.Created), Parts: parts,
+	}
+}
+
+func (event v4MobileFact) user(target v4MobileTarget) (mobileMessage, error) {
+	if len(event.Text) == 0 {
+		return mobileMessage{}, errMobileHistoryIncomplete
+	}
+	parts := make([]mobilePart, 0, len(event.Text))
+	for _, text := range event.Text {
+		parts = append(parts, mobilePart{Type: "text", Text: &text})
+	}
+	row := event.row(target, "user", event.ID, parts)
+	row.ClientMessageID = event.SubmissionID
+	return row, nil
+}
+
+func mobileHistoryRows(target v4MobileTarget, events []v4MobileFact) ([]mobileMessage, error) {
+	rows := make([]mobileMessage, 0)
+	assistants := make(map[string]int)
+	for _, event := range events {
+		switch event.Kind {
+		case "user":
+			row, err := event.user(target)
+			if err != nil {
+				return nil, err
+			}
+			rows = append(rows, row)
+		case "text", "thinking":
+			if event.RequestID == "" {
+				return nil, errMobileHistoryIncomplete
+			}
+			index, exists := assistants[event.RequestID]
+			if !exists {
+				index = len(rows)
+				assistants[event.RequestID] = index
+				rows = append(rows, event.row(target, "assistant", event.RequestID, nil))
+			}
+			row := &rows[index]
+			row.Updated = mobileDate(*event.Created)
+			parts := row.Parts
+			if len(parts) == 0 || parts[len(parts)-1].Type != event.Kind {
+				value := event.Delta
+				part := mobilePart{Type: event.Kind}
+				if event.Kind == "text" {
+					part.Text = &value
+				} else {
+					part.Thinking = &value
+				}
+				row.Parts = append(parts, part)
+			} else if event.Kind == "text" {
+				*parts[len(parts)-1].Text += event.Delta
+			} else {
+				*parts[len(parts)-1].Thinking += event.Delta
+			}
+		case "turn_start", "turn_end":
+		default:
+			return nil, errMobileHistoryIncomplete
+		}
+	}
+	return rows, nil
+}
+
+func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget, cursor mobileHistoryCursor, limit int) (mobileLoadReply, mobileHistoryCursor, error) {
+	var events []v4MobileFact
+	var rows []mobileMessage
+	var source string
+	before := cursor.before
+	done := cursor.done
+	var size int
+	for reads := 0; !done && len(rows)+len(cursor.older) <= limit; reads++ {
+		if reads == mobileHistoryReads {
+			return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
+		}
+		var page v4MobilePage
+		params := v4MobileHistoryParams{v4MobileTarget: target, Limit: mobileHistoryReadLimit, Before: before, Through: cursor.through}
+		if err := b.call(ctx, "session.history.mobile", params, &page); err != nil {
+			return mobileLoadReply{}, cursor, err
+		}
+		if page.Items == nil || page.Through == nil || page.NextAfter == nil || page.Done == nil ||
+			*page.NextAfter != *page.Through || (cursor.through != nil && *cursor.through != *page.Through) ||
+			(page.Source != "live_owner" && page.Source != "persisted") {
+			return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
+		}
+		if !*page.Done && (page.NextBefore == nil || *page.NextBefore == 0 || *page.NextBefore > *page.Through ||
+			(before != nil && *page.NextBefore >= *before)) {
+			return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
+		}
+		var previous uint64
+		for _, event := range page.Items {
+			if !event.valid() || event.Sequence <= previous || event.Sequence > *page.Through ||
+				(before != nil && event.Sequence >= *before) || (page.NextBefore != nil && event.Sequence < *page.NextBefore) {
+				return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
+			}
+			previous = event.Sequence
+			for _, text := range event.Text {
+				size += len(text)
+			}
+			size += len(event.Delta) + 256
+		}
+		if size > mobileHistoryBytes {
+			return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
+		}
+		cursor.through = page.Through
+		source = page.Source
+		done = *page.Done
+		before = page.NextBefore
+		events = slices.Concat(page.Items, events)
+		// A complete turn starts a fresh set of model request identities. If native
+		// paging cuts through a turn, never create its first row from that suffix.
+		start := 0
+		if !done {
+			start = slices.IndexFunc(events, func(event v4MobileFact) bool { return event.Kind == "turn_start" })
+			if start < 0 {
+				continue
+			}
+		}
+		projected, err := mobileHistoryRows(target, events[start:])
+		if err != nil {
+			return mobileLoadReply{}, cursor, err
+		}
+		rows = projected
+		if !done {
+			cursor.before = &events[start].Sequence
+		}
+	}
+	rows = slices.Concat(rows, cursor.older)
+	if rows == nil {
+		rows = []mobileMessage{}
+	}
+	start := max(len(rows)-limit, 0)
+	// Keep the most recent complete rows that fit one legacy encrypted frame.
+	for bytes, i := 0, len(rows)-1; i >= start; i-- {
+		encoded, err := json.Marshal(rows[i])
+		if err != nil || len(encoded) > mobileReplyBytes {
+			return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
+		}
+		bytes += len(encoded) + 1
+		if bytes > mobileReplyBytes {
+			start = i + 1
+			break
+		}
+	}
+	cursor.done = done
+	cursor.older = slices.Clone(rows[:start])
+	cursor.name = ""
+	reply := mobileLoadReply{Messages: rows[start:], HasMore: start > 0, Source: source}
+	if reply.HasMore {
+		cursor.name = reply.Messages[0].ID
+		reply.BeforeMessageID = cursor.name
+	}
+	return reply, cursor, nil
+}
+
+type mobileNotification struct {
+	Version string `json:"jsonrpc"`
+	Method  string `json:"method"`
+	Params  any    `json:"params"`
+}
+
+type mobileUserNotice struct {
+	SessionID string        `json:"sessionId"`
+	Message   mobileMessage `json:"message"`
+}
+
+type mobileDeltaNotice struct {
+	SessionID string `json:"sessionId"`
+	MessageID string `json:"messageId"`
+	Delta     string `json:"delta"`
+}
+
+type mobileRunNotice struct {
+	SessionID string `json:"sessionId"`
+	RunID     string `json:"runId"`
+}
+
+func (b *mobileBusiness) load(ctx context.Context, raw json.RawMessage) (mobileLoadReply, error) {
+	params, limit, err := readMobileLoad(raw, false)
+	if err != nil {
+		return mobileLoadReply{}, err
+	}
+	page, err := b.directory.sessions(ctx, v4CatalogParams{
+		mobileCatalogWindow: mobileCatalogWindow{Limit: 1},
+		SessionIDs:          []string{params.SessionID}, WithACPSessions: true, WithAutomation: true,
+	})
+	if err != nil {
+		return mobileLoadReply{}, err
+	}
+	if len(page.Sessions) != 1 || page.Sessions[0].ID != params.SessionID || page.NextCursor != "" {
+		return mobileLoadReply{}, errMobileHistoryIncomplete
+	}
+	row := page.Sessions[0]
+	summary, err := row.mobile()
+	if err != nil {
+		return mobileLoadReply{}, err
+	}
+	if workspace := b.directory.workspace[params.ProjectID]; workspace != "" && workspace != row.Cwd {
+		return mobileLoadReply{}, errMobileDirectoryParams
+	}
+	if params.EndpointID != "" {
+		if workspace := b.directory.workspace[strings.TrimPrefix(params.ProjectID, params.EndpointID+":")]; workspace != "" && workspace != row.Cwd {
+			return mobileLoadReply{}, errMobileDirectoryParams
+		}
+	}
+	b.attaching = params.SessionID
+	defer func() { b.attaching = "" }()
+	var attached v4MobileAttached
+	if err := b.call(ctx, "session.attach", v4MobileAttach{SessionID: params.SessionID, Cwd: row.Cwd, Mobile: true}, &attached); err != nil {
+		return mobileLoadReply{}, err
+	}
+	installed := false
+	defer func() {
+		if !installed {
+			if b.active != nil && b.active.SessionID == params.SessionID {
+				// The new attach replaced this subscription; its old stream cannot resume.
+				b.active = nil
+				b.noticeErr = errMobileHistoryIncomplete
+			}
+			if err := b.detach(ctx, params.SessionID); err != nil {
+				b.noticeErr = err
+			}
+		}
+	}()
+	if attached.SessionID != params.SessionID || attached.Cwd != row.Cwd || attached.DefaultBranch.ID == "" || attached.DefaultBranch.Sequence == nil {
+		return mobileLoadReply{}, errMobileHistoryIncomplete
+	}
+	target := v4MobileTarget{SessionID: attached.SessionID, BranchID: attached.DefaultBranch.ID}
+	reply, cursor, err := b.historyPage(ctx, target, mobileHistoryCursor{}, limit)
+	if err != nil {
+		return mobileLoadReply{}, err
+	}
+	if *cursor.through < *attached.DefaultBranch.Sequence {
+		return mobileLoadReply{}, errMobileHistoryIncomplete
+	}
+	if b.active != nil && b.active.SessionID != params.SessionID {
+		if err := b.detach(ctx, b.active.SessionID); err != nil {
+			b.noticeErr = err
+			return mobileLoadReply{}, err
+		}
+	}
+	b.active = &mobileSubscription{v4MobileTarget: target, endpointID: params.EndpointID,
+		projectID: params.ProjectID, history: cursor, lastSequence: *cursor.through}
+	installed = true
+	reply.Session = &summary
+	if params.IncludeTarget {
+		reply.BranchID = target.BranchID
+	}
+	if params.ReadAccess {
+		reply.Access = &mobileReadAccess{Mode: "read_only", Reason: "access_unconfirmed"}
+	} else {
+		reply.Source = ""
+	}
+	return reply, nil
+}
+
+func (b *mobileBusiness) loadOlder(ctx context.Context, raw json.RawMessage) (mobileLoadReply, error) {
+	params, limit, err := readMobileLoad(raw, true)
+	if err != nil {
+		return mobileLoadReply{}, err
+	}
+	active := b.active
+	if active == nil || active.SessionID != params.SessionID || active.history.name != params.BeforeMessageID ||
+		(params.EndpointID != "" && params.EndpointID != active.endpointID) ||
+		(params.ProjectID != "" && params.ProjectID != active.projectID) {
+		return mobileLoadReply{}, errMobileHistoryCursor
+	}
+	reply, cursor, err := b.historyPage(ctx, active.v4MobileTarget, active.history, limit)
+	if err != nil {
+		return mobileLoadReply{}, err
+	}
+	active.history = cursor
+	reply.Source = ""
+	return reply, nil
+}
+
+func (b *mobileBusiness) detach(ctx context.Context, sessionID string) error {
+	return b.call(ctx, "session.detach", struct {
+		SessionID string `json:"sessionId"`
+	}{sessionID}, &struct{}{})
+}
+
+func (b *mobileBusiness) bufferNotice(message mobileBackendMessage) error {
+	if message.Method != "session.mobile.event" {
+		return nil
+	}
+	var notice v4MobileNotice
+	if err := json.Unmarshal(message.Params, &notice); err != nil || notice.SessionID == "" || notice.BranchID == "" || !notice.Fact.valid() {
+		return errMobileHistoryIncomplete
+	}
+	if notice.SessionID != b.attaching && (b.active == nil || notice.v4MobileTarget != b.active.v4MobileTarget) {
+		return nil
+	}
+	b.noticeBytes += len(message.Params)
+	if len(b.notices) >= mobileNoticeLimit || b.noticeBytes > mobileHistoryBytes {
+		return errMobileHistoryIncomplete
+	}
+	b.notices = append(b.notices, notice)
+	return nil
+}
+
+func (b *mobileBusiness) flushNotices(send func(mobileNotification) error) error {
+	defer func() {
+		b.notices = nil
+		b.noticeBytes = 0
+	}()
+	if b.noticeErr != nil {
+		return b.noticeErr
+	}
+	active := b.active
+	if active == nil {
+		return nil
+	}
+	for _, notice := range b.notices {
+		if notice.v4MobileTarget != active.v4MobileTarget {
+			continue
+		}
+		event := notice.Fact
+		if event.Sequence <= *active.history.through || (event.Sequence == active.lastSequence && event.ID == active.lastID) {
+			continue
+		}
+		if event.Sequence <= active.lastSequence {
+			return errMobileHistoryIncomplete
+		}
+		notification, err := active.project(event)
+		if err != nil {
+			return err
+		}
+		if notification != nil {
+			if err := send(*notification); err != nil {
+				return err
+			}
+		}
+		active.lastID, active.lastSequence = event.ID, event.Sequence
+	}
+	return nil
+}
+
+func (active *mobileSubscription) project(event v4MobileFact) (*mobileNotification, error) {
+	var method string
+	var params any
+	switch event.Kind {
+	case "user":
+		message, err := event.user(active.v4MobileTarget)
+		if err != nil {
+			return nil, err
+		}
+		method, params = "event/message:user", mobileUserNotice{active.SessionID, message}
+	case "text":
+		if event.RequestID == "" {
+			return nil, errMobileHistoryIncomplete
+		}
+		method, params = "event/text:delta", mobileDeltaNotice{
+			active.SessionID, mobileMessageID(active.v4MobileTarget, "assistant", event.RequestID), event.Delta,
+		}
+	case "thinking":
+		// The legacy phone stores this preview by Session. Let authoritative
+		// history place it under its request instead of guessing a live owner.
+		return nil, nil
+	case "turn_start", "turn_end":
+		if event.TurnID == "" {
+			return nil, errMobileHistoryIncomplete
+		}
+		method = "event/run:started"
+		if event.Kind == "turn_end" {
+			method = "event/run:ended"
+		}
+		params = mobileRunNotice{active.SessionID, mobileMessageID(active.v4MobileTarget, "run", event.TurnID)}
+	default:
+		return nil, errMobileHistoryIncomplete
+	}
+	return &mobileNotification{"2.0", method, params}, nil
+}

@@ -113,6 +113,8 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			var rePaired atomic.Bool
 			closed := make(chan error, 1)
 			backendClosed := make(chan error, 1)
+			catalogReached := make(chan struct{})
+			releaseCatalog := make(chan struct{})
 			helloStarted, finishHello, finalAuthorization := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			go func() {
 				closed <- receiver.serve(ctx, func(check context.Context) error {
@@ -136,6 +138,12 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 							case <-finishHello:
 							case <-ctx.Done():
 							}
+						}
+					}, func() {
+						close(catalogReached)
+						select {
+						case <-releaseCatalog:
+						case <-ctx.Done():
 						}
 					})
 					return local, nil
@@ -220,7 +228,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				if reply := read(); reply != `{"jsonrpc":"2.0","id":"write","error":{"code":-32601,"message":"Method not found"}}` {
 					t.Fatalf("unexpected unsupported-method reply %s", reply)
 				}
-				call := func(id byte, method string, params string) []byte {
+				send := func(id byte, method string, params string) {
 					t.Helper()
 					prefix[15] = id
 					body := fmt.Appendf(nil, `{"jsonrpc":"2.0","id":%d,"method":%q,"params":%s}`, id, method, params)
@@ -228,6 +236,9 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					if err := ws.WriteMessage(websocket.BinaryMessage, frame); err != nil {
 						t.Fatal(err)
 					}
+				}
+				call := func(id byte, method string, params string) []byte {
+					send(id, method, params)
 					return []byte(read())
 				}
 				var workspaces struct {
@@ -243,7 +254,21 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					Result mobileSessionList
 				}
 				params := fmt.Sprintf(`{"workspaceRootHash":%q}`, root.RootHash)
-				if err := json.Unmarshal(call(5, "session.list", params), &sessions); err != nil || sessions.ID != 5 || len(sessions.Result.Sessions) != 1 ||
+				send(5, "session.list", params)
+				select {
+				case <-catalogReached:
+				case <-ctx.Done():
+					t.Fatal("encrypted catalog request did not reach the backend")
+				}
+				var activePing struct {
+					ID     int
+					Result mobilePing
+				}
+				if err := json.Unmarshal(call(11, "rcp.ping", `{}`), &activePing); err != nil || activePing.ID != 11 || !activePing.Result.OK {
+					t.Fatalf("ping blocked behind backend catalog: %+v %v", activePing, err)
+				}
+				close(releaseCatalog)
+				if err := json.Unmarshal([]byte(read()), &sessions); err != nil || sessions.ID != 5 || len(sessions.Result.Sessions) != 1 ||
 					sessions.Result.Sessions[0].ID != "session-fixture" || sessions.Result.Sessions[0].RootHash != root.RootHash {
 					t.Fatalf("encrypted scoped session list: %+v %v", sessions, err)
 				}
@@ -312,7 +337,7 @@ func mobileHex(t *testing.T, value string) []byte {
 	return data
 }
 
-func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<- error, duringHello func()) {
+func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<- error, duringHello, duringCatalog func()) {
 	t.Helper()
 	defer conn.Close()
 	decoder := json.NewDecoder(conn)
@@ -357,6 +382,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		case name == "paired" && request.Method == "session.workspace.summaries" && request.ID == 2:
 			result = fmt.Sprintf(`{"workspaces":[{"cwd":%q,"nonAcpSessionCount":1}]}`, workspace)
 		case name == "paired" && request.Method == "session.catalog" && request.ID == 3 && request.Params.Cwd == workspace:
+			duringCatalog()
 			result = fmt.Sprintf(`{"sessions":[{"sessionId":"session-fixture","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
 		default:
 			closed <- errors.New("unexpected method reached the private App Server")

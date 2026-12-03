@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,6 +35,7 @@ type mobileRelay struct {
 	socket   *websocket.Conn
 	key      cipher.AEAD
 	attached atomic.Bool
+	writeMu  sync.Mutex
 }
 
 // The relay dial precedes Manager readiness. Mounting the relay does not attach a business connection.
@@ -192,8 +194,11 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		if err == nil {
 			backend, err = openMobileBackend(attach, dialBackend)
 		}
+		var backendFrames <-chan mobileBackendMessage
+		var backendClosed <-chan struct{}
 		if backend != nil {
 			defer backend.conn.Close()
+			backendFrames, backendClosed = backend.readFrames(ctx)
 		}
 		if err == nil {
 			err = authorize(attach)
@@ -213,15 +218,25 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 			if !time.Now().Before(admissionDeadline) {
 				return context.DeadlineExceeded
 			}
+			select {
+			case <-backendClosed:
+				return errMobileBackendRead
+			default:
+			}
 			if err := r.write(reply, admissionDeadline); err != nil {
 				return err
+			}
+			select {
+			case <-backendClosed:
+				return errMobileBackendRead
+			default:
 			}
 			r.attached.Store(true)
 			return nil
 		}); err != nil {
 			return err
 		}
-		return r.serveBusiness(ctx, backend)
+		return r.serveBusiness(ctx, backend, backendFrames)
 	}
 }
 
@@ -249,7 +264,7 @@ func (r *mobileRelay) decrypt(data []byte) ([]byte, error) {
 	return r.key.Open(nil, data[4:nonceEnd], data[nonceEnd:], nil)
 }
 
-func (r *mobileRelay) write(response mobileResponse, limit time.Time) error {
+func (r *mobileRelay) write(response any, limit time.Time) error {
 	plaintext, err := json.Marshal(response)
 	if err != nil {
 		return err
@@ -265,6 +280,8 @@ func (r *mobileRelay) write(response mobileResponse, limit time.Time) error {
 	if !limit.IsZero() && limit.Before(deadline) {
 		deadline = limit
 	}
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 	if err := r.socket.SetWriteDeadline(deadline); err != nil {
 		return err
 	}

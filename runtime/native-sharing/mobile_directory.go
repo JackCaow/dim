@@ -56,6 +56,15 @@ func (d *mobileDirectory) nativeCursor(token string, scope mobileCatalogScope) (
 	return cursor.native, nil
 }
 
+func (d *mobileDirectory) continuationError(token string, err error) error {
+	if token == "" || !errors.Is(err, errMobileBackendInvalidParams) {
+		return err
+	}
+	delete(d.cursors, token)
+	// The stale token's position can age out of cursorOrder with the other entries.
+	return errMobileDirectoryParams
+}
+
 func (d *mobileDirectory) mobileCursor(native string, scope mobileCatalogScope) string {
 	if native == "" {
 		return ""
@@ -183,7 +192,7 @@ func (d *mobileDirectory) workspaceList(ctx context.Context, raw json.RawMessage
 	}
 	page, err := d.workspaces(ctx, window)
 	if err != nil {
-		return mobileWorkspaceList{}, err
+		return mobileWorkspaceList{}, d.continuationError(params.Cursor, err)
 	}
 	paged := params.Limit != nil || params.Cursor != ""
 	if page.NextCursor != "" && !paged {
@@ -274,7 +283,7 @@ func (d *mobileDirectory) sessionList(ctx context.Context, raw json.RawMessage) 
 	}
 	page, err := d.sessions(ctx, query)
 	if err != nil {
-		return mobileSessionList{}, err
+		return mobileSessionList{}, d.continuationError(params.Cursor, err)
 	}
 	paged := params.ExcludeACP != nil || rootHash != "" || params.Cursor != "" || params.Limit != nil
 	if page.NextCursor != "" && !paged {

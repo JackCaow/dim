@@ -301,6 +301,7 @@ impl Connection {
         display: bool,
         tail: bool,
         transcript: bool,
+        mobile: bool,
     ) -> Result<Reply, RpcError> {
         if transcript && !tail {
             return Err(RpcError::invalid("transcript requires tail"));
@@ -433,8 +434,9 @@ impl Connection {
                 Some(line) => HistoryRead::Open(line, self.protocol_version()),
                 None => HistoryRead::Ended(&tree, self.protocol_version()),
             };
+            let mut persisted = open.is_none();
             let reply = if transcript {
-                display_transcript(&read, branch, before, limit, through).await
+                display_transcript(&read, branch, before, limit, through, mobile).await
             } else if tail {
                 display_tail(&read, branch, before, limit, through).await
             } else {
@@ -450,9 +452,10 @@ impl Connection {
                         .as_ref()
                         .is_some_and(|data| data.app_error == "branch_ended") =>
                 {
+                    persisted = true;
                     let ended = HistoryRead::Ended(&tree, self.protocol_version());
                     if transcript {
-                        display_transcript(&ended, branch, before, limit, through).await
+                        display_transcript(&ended, branch, before, limit, through, mobile).await
                     } else if tail {
                         display_tail(&ended, branch, before, limit, through).await
                     } else {
@@ -462,7 +465,17 @@ impl Connection {
                 other => other,
             };
             return reply.map(|page| {
-                if display {
+                if mobile {
+                    use crate::mobile_projection::{HistorySource, MobileHistory};
+                    Reply::HistoryMobile(MobileHistory {
+                        page: page.into(),
+                        history_source: if persisted {
+                            HistorySource::Persisted
+                        } else {
+                            HistorySource::LiveOwner
+                        },
+                    })
+                } else if display {
                     Reply::HistoryDisplay(page.into())
                 } else {
                     Reply::History(page)
@@ -1474,6 +1487,7 @@ async fn display_transcript(
     before: u64,
     limit: usize,
     through: u64,
+    mobile: bool,
 ) -> Result<wire::HistoryResult, RpcError> {
     let top = before.saturating_sub(1).min(through);
     if top == 0 {
@@ -1492,7 +1506,7 @@ async fn display_transcript(
         },
         values: values.iter().map(|value| (*value).into()).collect(),
     };
-    let filters = [
+    let standard = [
         (
             false,
             kinds(&[
@@ -1525,6 +1539,23 @@ async fn display_transcript(
         ),
         (true, kinds(&["context/compaction"])),
     ];
+    let mobile_only = [(
+        false,
+        kinds(&[
+            "input/message",
+            "step/text",
+            "step/thinking",
+            "step/model-content",
+            "step/tool-use",
+            "step/tool-call",
+            "step/tool-start",
+            "step/tool-completed",
+            "step/tool-result",
+            "turn/start",
+            "turn/end",
+        ]),
+    )];
+    let filters: &[_] = if mobile { &mobile_only } else { &standard };
     let template = TimelineQuery {
         scope: TimelineQueryScope::Branch,
         from: None,
@@ -1551,7 +1582,7 @@ async fn display_transcript(
     let mut more = false;
     for (compaction, filter) in filters {
         let mut query = template.clone();
-        query.query.filter = Some(filter);
+        query.query.filter = Some(filter.clone());
         let page = read.read(branch, query).await.map_err(history_error)?;
         more |= page.next.is_some();
         let QueryOutput::Rows { rows } = page.result else {
@@ -1563,13 +1594,23 @@ async fn display_transcript(
             else {
                 unreachable!("position value")
             };
-            candidates.insert(value.as_u64().expect("event position"), compaction);
+            candidates.insert(value.as_u64().expect("event position"), *compaction);
         }
     }
     more |= candidates.len() > limit;
     let positions: Vec<_> = candidates.into_iter().rev().take(limit).collect();
     let version = match read {
         HistoryRead::Open(_, v) | HistoryRead::Ended(_, v) => *v,
+    };
+    let byte_limit = if mobile {
+        512 * 1024
+    } else {
+        HISTORY_TURN_BYTES
+    };
+    let frame_limit = if mobile {
+        byte_limit
+    } else {
+        REPLY_FRAME_BYTES
     };
     let mut kept = Vec::new();
     let mut bytes = 0;
@@ -1595,7 +1636,19 @@ async fn display_transcript(
                 unreachable!("selected transcript events")
             };
             for row in events {
-                items.extend(history_items(vec![row.event], version)?);
+                if mobile {
+                    let event = crate::mobile_projection::MobileEvent::new(&row.event)
+                        .map(|item| serde_json::value::to_raw_value(&item))
+                        .transpose()
+                        .map_err(|error| RpcError::wire(-32603, error.to_string()))?;
+                    items.push(HistoryItem {
+                        sequence: row.event.sequence,
+                        bytes: event.as_ref().map_or(0, |raw| raw.get().len()),
+                        event,
+                    });
+                } else {
+                    items.extend(history_items(vec![row.event], version)?);
+                }
             }
         }
         let summaries: Vec<_> = batch
@@ -1630,14 +1683,14 @@ async fn display_transcript(
         }
         items.sort_by_key(|item| std::cmp::Reverse(item.sequence));
         for item in items {
-            if item.bytes > REPLY_FRAME_BYTES {
+            if item.bytes > frame_limit {
                 return Err(RpcError::app(
                     -32000,
                     "history_too_large",
                     "A display event exceeds the reply frame budget",
                 ));
             }
-            if bytes > 0 && bytes + item.bytes > HISTORY_TURN_BYTES {
+            if bytes > 0 && bytes + item.bytes > byte_limit {
                 more = true;
                 break 'body;
             }

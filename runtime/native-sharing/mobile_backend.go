@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os/exec"
+	"slices"
 	"sync"
 	"time"
 )
@@ -14,8 +15,9 @@ import (
 const mobileBackendVersion = 4
 
 type mobileBackend struct {
-	conn   io.ReadWriteCloser
-	frames *bufio.Scanner
+	conn       io.ReadWriteCloser
+	frames     *bufio.Scanner
+	mobileRead bool
 }
 
 type mobileBackendPipe struct {
@@ -109,8 +111,9 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 		ID      int             `json:"id"`
 		Error   json.RawMessage `json:"error"`
 		Result  struct {
-			Version    int    `json:"protocolVersion"`
-			InstanceID string `json:"instanceId"`
+			Version    int      `json:"protocolVersion"`
+			InstanceID string   `json:"instanceId"`
+			Features   []string `json:"features"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(reader.Bytes(), &reply); err != nil || reply.Version != "2.0" || reply.ID != hello.ID || len(reply.Error) != 0 || reply.Result.Version != mobileBackendVersion || reply.Result.InstanceID == "" {
@@ -120,5 +123,28 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 		return nil, ctx.Err()
 	}
 	ready = true
-	return &mobileBackend{conn: conn, frames: reader}, nil
+	return &mobileBackend{conn: conn, frames: reader, mobileRead: slices.Contains(reply.Result.Features, "session.history.mobile")}, nil
+}
+
+// readFrames starts before the candidate is published. EOF and invalid local
+// frames are visible to admission even before the phone actor starts.
+func (b *mobileBackend) readFrames(ctx context.Context) (<-chan mobileBackendMessage, <-chan struct{}) {
+	frames := make(chan mobileBackendMessage, 1)
+	closed := make(chan struct{})
+	go func() {
+		defer close(frames)
+		defer close(closed)
+		for b.frames.Scan() {
+			var frame mobileBackendMessage
+			if err := json.Unmarshal(b.frames.Bytes(), &frame); err != nil || frame.Version != "2.0" {
+				return
+			}
+			select {
+			case frames <- frame:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return frames, closed
 }

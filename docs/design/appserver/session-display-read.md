@@ -65,6 +65,13 @@ detail 只读本分支已发布且身份、sequence 同时匹配的完成压缩�
 
 该限制约束回复，不是 Store 内存上限。为判断编码大小，服务端仍读取并解码一个完整详情，成本 O(B)；超限对象也计入这次读取。客户端在现有 RPC 边界解码一次类型化 data，不再拼接字符串后做第二次 JSON 文本解析。
 
+
+### 2.2 本机移动适配器的读取
+
+拥有会话存储的本机 v4 连接通过 `hello` 的 `session.history.mobile` 能力识别此接口。移动适配器先 `session.attach` 并显式传 `mobile:true`，按返回的默认分支读取 `session.history.mobile`。读取参数沿用 transcript 的排他 `before` 和固定 `through`。首读省略 `through`，翻页沿用首读上界。响应包含实际 `historySource`，分支读取由活动 owner 或结束后的持久化树提供。
+
+历史和 `session.mobile.event` 复用同一套根会话事实投影。用户行使用 `dim_agent_types::markup::runtime_context` 判断注入内容。原生文件引用和未能安全转换的显示事实给出 `incomplete`；适配器遇到它应报告读取不完整。手机帧转换、历史与实时的交接及会话切换见 [移动协议 §2–3](../research/mobile-appserver-protocol.md#2-列表首次打开和翻页)。
+
 ## 3. 窗口与数据读取
 
 1. 固定 through 和原始位置游标。transcript 先按 kind 筛选并限制位置数量；仅协商 tail 时保留原始序号窗口。端点不要求完整批次；旧显式 latestTurn 保持原约定。

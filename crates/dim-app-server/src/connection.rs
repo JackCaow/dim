@@ -783,6 +783,15 @@ impl Connection {
         {
             return Err(integration_pending());
         }
+        if matches!(
+            call,
+            Call::HistoryDisplay(_, _, _, true) | Call::Attach(Attach { mobile: true, .. })
+        ) && (self.protocol_version() != 4 || self.entry != Entry::Local)
+        {
+            return Err(RpcError::invalid(
+                "Mobile projection requires a local v4 connection",
+            ));
+        }
         if self.protocol_version() < 3
             && matches!(
                 call,
@@ -1465,9 +1474,9 @@ impl Connection {
             }
             Call::Submit(params) => self.submit(rpc, params).await,
             Call::InputLookup(params) => self.input_lookup(rpc, params).await,
-            Call::History(params) => self.history(rpc, params, false, false, false).await,
-            Call::HistoryDisplay(params, tail, transcript) => {
-                self.history(rpc, params, true, tail, transcript).await
+            Call::History(params) => self.history(rpc, params, false, false, false, false).await,
+            Call::HistoryDisplay(params, tail, transcript, mobile) => {
+                self.history(rpc, params, true, tail, transcript, mobile).await
             }
             Call::HistoryDetail(params) => tokio::select! {
                 biased;
