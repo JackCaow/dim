@@ -1052,6 +1052,19 @@ export type ModelStartup = {
   autoCompactWindowExplicit?: boolean
 }
 
+export type IosPolicyName = "ios_nano_v1" | "ios_store_v1"
+
+export type IosClientPolicy = {
+  name: IosPolicyName
+  issuer: string
+  subject: string
+}
+
+export type IosExecutionPolicy = {
+  owner: string
+  clientPolicy: IosClientPolicy
+}
+
 export type RequestMetadata = {
   /** Operator message position for this turn, or background when it has no operator input. */
   turnInput?: TurnInput | null
@@ -1060,6 +1073,8 @@ export type RequestMetadata = {
   traceId?: string | null
   turnId?: string | null
   startup?: ModelStartup | null
+  /** Shared-host ticket constraints for the inputs carried by this request. */
+  iosExecutionPolicies?: IosExecutionPolicy[]
   /**
    * The Agent profile whose prompt the branch runs: the profile it last
    * adopted. An adoption from a profile records it; a model selection and a

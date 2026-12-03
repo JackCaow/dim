@@ -48,6 +48,8 @@ Account status reports `iosEligibilityAvailable` for a signed-in issuer with a v
 
 The lookup reads `/api/me/apple-iap/eligibility` on the verified issuer. `ios_nano_v1` uses the original URL. `ios_store_v1` sends `client_policy=ios_store_v1` and requires the same policy in the reply. A successful reply on the private pipe contains `owner`, `providerId`, `clientPolicy` and a nonempty `allowedModels` list. The sharing and model owners use this result alongside their own connection and execution authorization checks.
 
+For model execution, the owner uses the grant and model stored by the actual credential lease. It checks the ticket's account and policy against the issuer's current eligibility using that grant and compares the lease's exact model ID to `allowedModels`. Rejected eligibility or an account change fails authorization. A recovered credential starts a new checked attempt. Execution authorization leaves the grant unchanged.
+
 ## Account billing and referrals
 
 The provider implements the host's usage, referral, reset-batch and reset-apply operations. It calls `GET {issuer}/api/me/usage`, `GET {issuer}/api/me/referral`, `GET {issuer}/api/me/usage-resets` and `POST {issuer}/api/me/usage-resets/apply` with the authenticated grant, identity headers and the same single 401 recovery as relay requests. No operation accepts an issuer or credentials from the browser. A 403 does not trigger refresh or sign-out, and upstream messages and unknown fields are not copied into public replies.

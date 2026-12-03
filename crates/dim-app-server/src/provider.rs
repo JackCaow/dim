@@ -59,8 +59,8 @@ use dim_agent_capabilities::context_model::output_allowance;
 use dim_agent_capabilities::host::*;
 use dim_agent_runtime::{AgentError, Names};
 use dim_agent_types::{
-    MessageContent, MessagePart, ModalityModelSnapshot, ModelCapabilitySnapshot, ModelConfig,
-    ModelId, ModelRequest, ModelSelection, in_word_family,
+    IosExecutionPolicy, MessageContent, MessagePart, ModalityModelSnapshot,
+    ModelCapabilitySnapshot, ModelConfig, ModelId, ModelRequest, ModelSelection, in_word_family,
 };
 use futures_util::future::BoxFuture as SharedFuture;
 use reqwest::Client;
@@ -3225,6 +3225,16 @@ impl ConnectionUse<'_> {
         request.metadata.as_ref()?.session_id.as_deref()
     }
 
+    fn ios_execution_policies(&self) -> &[IosExecutionPolicy] {
+        match self {
+            Self::Chat(request) => request
+                .metadata
+                .as_ref()
+                .map_or(&[], |metadata| metadata.ios_execution_policies.as_slice()),
+            Self::Modality { .. } => &[],
+        }
+    }
+
     /// The realtime transport the selected entry declares, for a `realtime.*`
     /// operation only. A declaration that does not parse is an invalid request
     /// naming the field, never a silent absence.
@@ -3265,6 +3275,9 @@ impl ProviderService {
             .await
             .map_err(failure)?
         {
+            if !use_.ios_execution_policies().is_empty() {
+                return Err(ios_execution_denied());
+            }
             let lookup = provider_id.to_owned();
             let target = model_id.to_owned();
             let db = self.db.clone();
@@ -3497,6 +3510,13 @@ fn chatgpt_requires_client_session() -> HostError {
     )
 }
 
+fn ios_execution_denied() -> HostError {
+    HostError::classified(
+        HostErrorKind::InvalidRequest,
+        "The selected model is unavailable for this iOS channel",
+    )
+}
+
 struct ProductResolver(Arc<ProviderService>);
 impl ResolveModelConnection for ProductResolver {
     fn resolve(
@@ -3521,6 +3541,12 @@ impl ResolveModelConnection for ProductResolver {
                 .and_then(|metadata| metadata.startup.as_ref())
                 .and_then(|startup| startup.connection.as_ref())
             {
+                if !ConnectionUse::Chat(&request)
+                    .ios_execution_policies()
+                    .is_empty()
+                {
+                    return Err(ios_execution_denied());
+                }
                 if source.id != request.provider_id {
                     return Err(failure(
                         "Temporary model connection identity does not match request",
@@ -3735,6 +3761,31 @@ fn plugin_connection(
     }
 }
 impl RecoverModelConnection for PluginRecovery {
+    fn authorize_attempt<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        cancel: CancellationToken,
+    ) -> Option<HostFuture<'a, ()>> {
+        let metadata = request.metadata.as_ref()?;
+        Some(Box::pin(async move {
+            self.owner.check(&cancel)?;
+            let target = ModelId {
+                provider_id: request.provider_id.clone(),
+                model_id: request.model_id.clone(),
+            };
+            self.owner
+                .oauth
+                .authorize_ios_execution(
+                    &self.lease,
+                    &target,
+                    &metadata.ios_execution_policies,
+                    &cancel,
+                )
+                .await
+                .map_err(|_| ios_execution_denied())?;
+            self.owner.check(&cancel)
+        }))
+    }
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
         if self.chatgpt && matches!(phase, CredentialRecoveryPhase::Recovered) {
             CredentialRejection::Unrelated

@@ -17,9 +17,10 @@ use dim_agent_capabilities::file_storage::FileStorage;
 use dim_agent_runtime::{Names, register_part};
 use dim_app_server::{
     managed_provider::{
-        AccountSnapshot, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError, ManagedFuture,
-        ManagedModel, ManagedProvider, ManagedProviderRow, ProviderDescriptor,
-        SubscriptionExpiration, WebSearchHit, WebSearchRequest, WebSearchResponse,
+        AccountSnapshot, CredentialLease, IosExecutionPolicy, LeaseOwner, ManagedCatalog,
+        ManagedError, ManagedFuture, ManagedModel, ManagedProvider, ManagedProviderRow, ModelId,
+        ProviderDescriptor, SubscriptionExpiration, WebSearchHit, WebSearchRequest,
+        WebSearchResponse,
         management::{
             ApplyReset, BrowserLogin, BrowserLoginBegin, DeviceLogin, LoginBegin, LoginState,
             ManagedBrowserLoginComplete, ManagedLoginAttempt, Referral, ResetApplied, ResetBatches,
@@ -1434,6 +1435,49 @@ impl ManagedProvider for DimOAuth {
     fn credential(&self, provider: &str, model: &str) -> ManagedFuture<CredentialLease> {
         let (provider, model) = (provider.to_owned(), model.to_owned());
         self.owned(|inner| inner.credential(provider, model))
+    }
+    fn authorize_ios_execution(
+        &self,
+        lease: &CredentialLease,
+        target: &ModelId,
+        policies: &[IosExecutionPolicy],
+        cancel: CancellationToken,
+    ) -> ManagedFuture<()> {
+        let inner = self.0.clone();
+        let id = lease.id().to_owned();
+        let target = target.clone();
+        let policies = policies.to_vec();
+        Box::pin(async move {
+            let work = async {
+                input(&target.provider_id)?;
+                let (grant, model, _) = inner.held(&id)?;
+                if model.entry.model_id != target.model_id {
+                    return Err(ManagedError::UnknownModel);
+                }
+                for policy in &policies {
+                    remote_host::ios::authorize_lease(
+                        &inner.store,
+                        &inner.client,
+                        &grant,
+                        &model.entry.model_id,
+                        policy,
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        remote_host::ios::Error::AccountChanged => ManagedError::AccountChanged,
+                        remote_host::ios::Error::NotEligible => ManagedError::UnknownModel,
+                        _ => ManagedError::InvalidResponse,
+                    })?;
+                }
+                Ok(())
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(ManagedError::Cancelled),
+                _ = inner.stop.cancelled() => Err(ManagedError::ServiceReloading),
+                result = work => result,
+            }
+        })
     }
     fn recover_rejected(&self, lease: &CredentialLease) -> ManagedFuture<CredentialLease> {
         let id = lease.id().to_owned();

@@ -945,6 +945,20 @@ impl ContextPreparationOwner {
             .await?;
         validate_capability_snapshot(&request)?;
         crate::context_policy::check_cancel(&cancel)?;
+        let source_policies = source
+            .request
+            .metadata
+            .iter()
+            .flat_map(|metadata| &metadata.ios_execution_policies);
+        let prepared_policies = request
+            .metadata
+            .iter()
+            .flat_map(|metadata| &metadata.ios_execution_policies);
+        if !source_policies.eq(prepared_policies) {
+            return Err(HostError::failed(
+                "Context preparation changed an iOS execution policy",
+            ));
+        }
         if request.messages.len() < source.request.messages.len()
             || !source
                 .request

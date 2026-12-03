@@ -94,14 +94,31 @@ pub async fn invoke<S: Send + RetryObserver, T>(
     }
     let mut retry_forbidden = false;
     let mut request = request.clone();
+    let restricted = request
+        .metadata
+        .as_ref()
+        .is_some_and(|metadata| !metadata.ios_execution_policies.is_empty());
     let result = if recovery_state.attempts >= MAX_ATTEMPTS || recovery_state.waited >= WAIT_BUDGET
     {
         Err(HostError::failed(SPENT_FAILURE_CHAIN))
     } else {
         loop {
             check_cancel(cancel)?;
-            recovery_state.attempts += 1;
             let attempt = cancel.child_token();
+            if restricted {
+                recovery
+                    .as_ref()
+                    .and_then(|credential| credential.authorize_attempt(&request, attempt.clone()))
+                    .ok_or_else(|| {
+                        HostError::classified(
+                            HostErrorKind::InvalidRequest,
+                            "The selected model does not support iOS execution authorization",
+                        )
+                    })?
+                    .await?;
+                check_cancel(&attempt)?;
+            }
+            recovery_state.attempts += 1;
             let mut replay_safe = true;
             let result = match host
                 .0

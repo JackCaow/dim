@@ -11,14 +11,16 @@ use dim_agent_capabilities::{
     file_storage::{FileLease, FileStorage, FileStorageError, FileStoragePlugin},
     history::HistoryRenderer,
     host::{
-        HostError, HostFuture, ModalityConnectionHost, ModalityTarget, ModelConnection,
-        ModelDriver, ModelHost, ModelProtocol, ModelStream, ProviderConnectionResolver,
-        SelectableModelsHost,
+        HostError, HostErrorKind, HostFuture, ModalityConnectionHost, ModalityTarget,
+        ModelConnection, ModelDriver, ModelHost, ModelProtocol, ModelStream,
+        ProviderConnectionResolver, SelectableModelsHost,
     },
+    model_provider::{RecoveryContext, invoke_with_recovery},
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Names};
 use dim_agent_types::{
-    Message, ModelCapabilities, ModelCapabilitySnapshot, ModelId, ModelRequest, Role,
+    IosClientPolicy, IosExecutionPolicy, IosPolicyName, Message, ModelCapabilities,
+    ModelCapabilitySnapshot, ModelId, ModelRequest, RequestMetadata, Role,
 };
 use dim_app_server::{
     RunningServer, ServerConfig,
@@ -2555,6 +2557,159 @@ async fn provider_process(home: &Path) -> Process {
         active(view).await;
     }
     process
+}
+
+struct FixtureChat(reqwest::Client);
+impl ModelDriver for FixtureChat {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async move {
+            let ModelConnection::Http(connection) = connection else {
+                panic!("the managed model must resolve to its relay");
+            };
+            let response = self
+                .0
+                .post(format!("{}/chat/completions", connection.base_url))
+                .bearer_auth(connection.bearer.unwrap())
+                .json(&json!({"model": request.model_id, "messages": request.messages}))
+                .send()
+                .await
+                .unwrap();
+            if !response.status().is_success() {
+                return Err(HostError::classified(
+                    HostErrorKind::Http {
+                        status: Some(response.status().as_u16()),
+                        code: None,
+                    },
+                    "Fixture relay denied the request",
+                ));
+            }
+            EchoModel
+                .invoke(request, ModelConnection::Local, cancel)
+                .await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ios_model_execution_authorizes_the_selected_lease_and_recovered_credential() {
+    let fixture = oauth::start().await;
+    let home = home();
+    let Process { root, providers } = provider_process(&home).await;
+    let account = login(&providers, &fixture.base).await;
+    root.get::<ProviderService>()
+        .unwrap()
+        .refresh_for(PROVIDER.into(), &cancel())
+        .await
+        .unwrap();
+    let resolver = root.get::<ProviderConnectionResolver>().unwrap();
+    let host = ModelHost(Arc::new(FixtureChat(reqwest::Client::new())));
+    let request = |model: &str, name| {
+        Arc::new(ModelRequest {
+            capability_snapshot: Some(ModelCapabilitySnapshot {
+                target: ModelId {
+                    provider_id: PROVIDER.into(),
+                    model_id: model.into(),
+                },
+                capabilities: ModelCapabilities::with_limits(32000, 128),
+                reasoning: None,
+                service_tier: None,
+            }),
+            metadata: Some(RequestMetadata {
+                ios_execution_policies: vec![IosExecutionPolicy {
+                    owner: format!("{}/{}", account.credential_epoch, account.generation),
+                    client_policy: IosClientPolicy {
+                        name,
+                        issuer: fixture.base.clone(),
+                        subject: "fixture-subject".into(),
+                    },
+                }],
+                ..Default::default()
+            }),
+            ..ModelRequest::new(
+                PROVIDER,
+                model,
+                vec![Message::text(Role::User, "restricted input")],
+            )
+        })
+    };
+
+    for (leased_model, attempted_model, name, allowed) in [
+        (
+            "fixture-model",
+            "fixture-claude",
+            IosPolicyName::Nano,
+            false,
+        ),
+        (
+            "fixture-claude",
+            "fixture-claude",
+            IosPolicyName::Nano,
+            false,
+        ),
+        ("fixture-model", "fixture-model", IosPolicyName::Nano, true),
+        (
+            "fixture-model",
+            "fixture-model",
+            IosPolicyName::Store,
+            false,
+        ),
+    ] {
+        let connection = resolver
+            .0
+            .resolve(request(leased_model, name), cancel())
+            .await
+            .unwrap();
+        let request = request(attempted_model, name);
+        if name == IosPolicyName::Store {
+            fixture
+                .service
+                .rejected
+                .lock()
+                .unwrap()
+                .push("access-0".into());
+            *fixture.service.ios_disallowed_bearer.lock().unwrap() = Some("access-1".into());
+        }
+        let result = invoke_with_recovery(
+            &host,
+            &request,
+            RecoveryContext::Conversation(None),
+            connection,
+            &cancel(),
+            &mut (),
+            |_stream, _, _, _| Box::pin(async { Ok(()) }),
+        )
+        .await;
+        if allowed {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "The selected model is unavailable for this iOS channel"
+            );
+        }
+    }
+    assert_eq!(
+        *fixture.service.chat_bearers.lock().unwrap(),
+        ["access-0", "access-0"]
+    );
+    assert_eq!(fixture.service.refreshes.load(Ordering::SeqCst), 1);
+    let store = Some("ios_store_v1".into());
+    assert_eq!(
+        *fixture.service.ios_eligibility_requests.lock().unwrap(),
+        [
+            (None, "access-0".into()),
+            (None, "access-0".into()),
+            (store.clone(), "access-0".into()),
+            (store, "access-1".into()),
+        ]
+    );
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

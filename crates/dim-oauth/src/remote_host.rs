@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-mod ios;
+pub(super) mod ios;
 #[cfg(test)]
 #[path = "remote_host/ios_tests.rs"]
 mod ios_tests;

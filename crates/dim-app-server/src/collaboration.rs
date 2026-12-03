@@ -2212,6 +2212,7 @@ impl CollaborationSession {
                 trace_id: None,
                 turn_id: None,
                 startup: metadata.startup,
+                ios_execution_policies: Vec::new(),
                 // The member adopts the model, not the profile the source
                 // Session adopted it from.
                 agent_id: None,

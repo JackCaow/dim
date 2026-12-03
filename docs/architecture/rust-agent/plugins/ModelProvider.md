@@ -103,6 +103,12 @@ shows the pending attempt; that is display state, not a Timeline fact. The proce
 process `ProviderConnectionResolver` to resolve each request's connection; this
 profile does not.
 
+When a request carries signed iOS ticket constraints, its resolved credential
+owner must authorize each attempt before the driver receives the request. This
+includes a replay with a recovered credential. Summarizer calls that receive
+that request's context retain the same constraints. The product resolver uses
+the [managed provider contract](../../../../crates/dim-app-server/README.md#managed-provider-contract).
+
 A provider's `max_tokens` stop fails that request with a `max_tokens`
 presentation, the request's provider/model identity and an action to increase the
 output limit. It also writes `failure.kind = output_limit`. The Loop ends that

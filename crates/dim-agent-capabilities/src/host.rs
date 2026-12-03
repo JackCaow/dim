@@ -657,6 +657,14 @@ pub enum CredentialRejection {
     Terminal,
 }
 pub trait RecoverModelConnection: Send + Sync + 'static {
+    /// An optional check against the exact credentials this attempt will use.
+    fn authorize_attempt<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        _cancel: CancellationToken,
+    ) -> Option<HostFuture<'a, ()>> {
+        None
+    }
     /// Pure authority-specific interpretation; a terminal rejection requires
     /// settlement even when output or policy prevents replay.
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection;

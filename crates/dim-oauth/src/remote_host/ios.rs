@@ -1,6 +1,11 @@
 use super::{HostClient, Registration, account_owner};
-use crate::{PROVIDER_ID, store::Store};
-use dim_app_server::managed_provider::{AccountSnapshot, ManagedError};
+use crate::{
+    PROVIDER_ID, Tokens,
+    store::{Grant, Store},
+};
+use dim_app_server::managed_provider::{
+    AccountSnapshot, IosClientPolicy, IosExecutionPolicy, IosPolicyName, ManagedError,
+};
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
@@ -8,27 +13,11 @@ use url::{Host, Url};
 
 const RESPONSE_LIMIT: usize = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-enum PolicyName {
-    #[serde(rename = "ios_nano_v1")]
-    Nano,
-    #[serde(rename = "ios_store_v1")]
-    Store,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ClientPolicy {
-    name: PolicyName,
-    issuer: String,
-    subject: String,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Request {
     account_id: String,
-    client_policy: ClientPolicy,
+    client_policy: IosClientPolicy,
 }
 
 #[derive(Serialize)]
@@ -36,12 +25,12 @@ pub(super) struct Request {
 pub(super) struct Eligible {
     owner: String,
     provider_id: &'static str,
-    client_policy: ClientPolicy,
+    client_policy: IosClientPolicy,
     allowed_models: Vec<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum Error {
+pub(crate) enum Error {
     InvalidRequest,
     AccountChanged,
     OfficialProviderRequired,
@@ -90,7 +79,7 @@ struct EligibilityData {
     issuer: String,
     subject: String,
     allowed_models: Vec<String>,
-    client_policy: Option<PolicyName>,
+    client_policy: Option<IosPolicyName>,
 }
 
 #[derive(Deserialize)]
@@ -100,7 +89,7 @@ enum EligibilityReason {
     Denied(String),
 }
 
-fn same_owner(snapshot: &AccountSnapshot, owner: &str, policy: &ClientPolicy) -> bool {
+fn same_owner(snapshot: &AccountSnapshot, owner: &str, policy: &IosClientPolicy) -> bool {
     owner == account_owner(snapshot)
         && snapshot.account.as_ref().is_some_and(|account| {
             account.issuer == policy.issuer && account.subject == policy.subject
@@ -156,7 +145,7 @@ pub(super) async fn check(
     request: &Request,
 ) -> Result<Eligible, Error> {
     let owner = owner
-        .filter(|s| !s.is_empty())
+        .filter(|owner| !owner.is_empty())
         .ok_or(Error::InvalidRequest)?;
     let policy = &request.client_policy;
     if policy.subject.trim().is_empty() || request.account_id != policy.subject {
@@ -165,21 +154,74 @@ pub(super) async fn check(
     let host = profiles
         .get(&policy.issuer)
         .and_then(|profile| profile.host.as_ref());
-    let issuer = eligibility_issuer(&policy.issuer, host)?;
-    let mut endpoint = issuer
-        .join("/api/me/apple-iap/eligibility")
-        .map_err(|_| Error::InvalidRequest)?;
-    if policy.name == PolicyName::Store {
-        endpoint
-            .query_pairs_mut()
-            .append_pair("client_policy", "ios_store_v1");
+    let check = EligibilityCheck::new(eligibility_issuer(&policy.issuer, host)?, owner, policy)?;
+    let validate = |snapshot: &AccountSnapshot, tokens: &Tokens| check.validate(snapshot, tokens);
+    let mut grant = store.resolve_checked(None, validate).await?;
+    let mut response = check.get(client, &grant).await?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        grant = store.resolve_checked(Some(&grant), validate).await?;
+        response = check.get(client, &grant).await?;
     }
-    let origin = issuer.origin();
-    let validate = |snapshot: &AccountSnapshot, tokens: &crate::Tokens| {
-        if !same_owner(snapshot, owner, policy) || tokens.0.contains_key("clientSecret") {
+    let allowed_models = check.confirm(store, response).await?;
+    Ok(Eligible {
+        owner: owner.into(),
+        provider_id: PROVIDER_ID,
+        client_policy: policy.clone(),
+        allowed_models,
+    })
+}
+
+pub(crate) async fn authorize_lease(
+    store: &Store,
+    client: &Client,
+    grant: &Grant,
+    model_id: &str,
+    restriction: &IosExecutionPolicy,
+) -> Result<(), Error> {
+    let policy = &restriction.client_policy;
+    let check = EligibilityCheck::new(trusted_issuer(&policy.issuer)?, &restriction.owner, policy)?;
+    check.validate(&grant.account, &grant.tokens)?;
+    let response = check.get(client, grant).await?;
+    let allowed_models = check.confirm(store, response).await?;
+    if allowed_models.iter().any(|model| model == model_id) {
+        Ok(())
+    } else {
+        Err(Error::NotEligible)
+    }
+}
+
+struct EligibilityCheck<'a> {
+    endpoint: Url,
+    owner: &'a str,
+    policy: &'a IosClientPolicy,
+}
+
+impl<'a> EligibilityCheck<'a> {
+    fn new(issuer: Url, owner: &'a str, policy: &'a IosClientPolicy) -> Result<Self, Error> {
+        if owner.is_empty() || policy.subject.trim().is_empty() {
+            return Err(Error::InvalidRequest);
+        }
+        let mut endpoint = issuer
+            .join("/api/me/apple-iap/eligibility")
+            .map_err(|_| Error::InvalidRequest)?;
+        if policy.name == IosPolicyName::Store {
+            endpoint
+                .query_pairs_mut()
+                .append_pair("client_policy", "ios_store_v1");
+        }
+        Ok(Self {
+            endpoint,
+            owner,
+            policy,
+        })
+    }
+
+    fn validate(&self, snapshot: &AccountSnapshot, tokens: &Tokens) -> Result<(), ManagedError> {
+        if !same_owner(snapshot, self.owner, self.policy) || tokens.0.contains_key("clientSecret") {
             return Err(ManagedError::AccountChanged);
         }
-        if tokens.str("issuer") != policy.issuer
+        let origin = self.endpoint.origin();
+        if tokens.str("issuer") != self.policy.issuer
             || ["relayBaseUrl", "tokenEndpoint"].iter().any(|key| {
                 Url::parse(tokens.str(key)).map_or(true, |url| {
                     url.origin() != origin
@@ -192,63 +234,58 @@ pub(super) async fn check(
             return Err(ManagedError::ConfigError);
         }
         Ok(())
-    };
-    let mut grant = store.resolve_checked(None, validate).await?;
-    let get = |grant: &crate::store::Grant| {
+    }
+
+    async fn get(&self, client: &Client, grant: &Grant) -> Result<Response, Error> {
         client
-            .get(endpoint.clone())
+            .get(self.endpoint.clone())
             .bearer_auth(grant.tokens.str("access"))
             .send()
-    };
-    let mut response = get(&grant).await.map_err(|_| Error::Unavailable)?;
-    if response.status() == StatusCode::UNAUTHORIZED {
-        grant = store.resolve_checked(Some(&grant), validate).await?;
-        response = get(&grant).await.map_err(|_| Error::Unavailable)?;
+            .await
+            .map_err(|_| Error::Unavailable)
     }
-    if !response.status().is_success() {
-        return Err(Error::Unavailable);
-    }
-    let Envelope { success, data } = read_eligibility(response).await?;
-    if !success
-        || data.issuer != policy.issuer
-        || data.subject != policy.subject
-        || match policy.name {
-            PolicyName::Store => data.client_policy != Some(PolicyName::Store),
-            PolicyName::Nano => data
-                .client_policy
-                .is_some_and(|name| name != PolicyName::Nano),
+
+    async fn confirm(&self, store: &Store, response: Response) -> Result<Vec<String>, Error> {
+        if !response.status().is_success() {
+            return Err(Error::Unavailable);
         }
-    {
-        return Err(Error::InvalidResponse);
-    }
-    if !data.eligible {
-        if let EligibilityReason::Denied(reason) = data.reason
-            && !reason.trim().is_empty()
+        let Envelope { success, data } = read_eligibility(response).await?;
+        if !success
+            || data.issuer != self.policy.issuer
+            || data.subject != self.policy.subject
+            || match self.policy.name {
+                IosPolicyName::Store => data.client_policy != Some(IosPolicyName::Store),
+                IosPolicyName::Nano => data
+                    .client_policy
+                    .is_some_and(|name| name != IosPolicyName::Nano),
+            }
         {
-            return Err(Error::NotEligible);
+            return Err(Error::InvalidResponse);
         }
-        return Err(Error::InvalidResponse);
+        if !data.eligible {
+            if let EligibilityReason::Denied(reason) = data.reason
+                && !reason.trim().is_empty()
+            {
+                return Err(Error::NotEligible);
+            }
+            return Err(Error::InvalidResponse);
+        }
+        if !matches!(data.reason, EligibilityReason::Clear(()))
+            || data.allowed_models.is_empty()
+            || data
+                .allowed_models
+                .iter()
+                .any(|model| model.is_empty() || model.trim() != model)
+        {
+            return Err(Error::InvalidResponse);
+        }
+        let current = store
+            .current_status()
+            .await
+            .ok_or(Error::AccountChanged)??;
+        if !same_owner(&current, self.owner, self.policy) {
+            return Err(Error::AccountChanged);
+        }
+        Ok(data.allowed_models)
     }
-    if !matches!(data.reason, EligibilityReason::Clear(()))
-        || data.allowed_models.is_empty()
-        || data
-            .allowed_models
-            .iter()
-            .any(|model| model.is_empty() || model.trim() != model)
-    {
-        return Err(Error::InvalidResponse);
-    }
-    let current = store
-        .current_status()
-        .await
-        .ok_or(Error::AccountChanged)??;
-    if !same_owner(&current, owner, policy) {
-        return Err(Error::AccountChanged);
-    }
-    Ok(Eligible {
-        owner: owner.into(),
-        provider_id: PROVIDER_ID,
-        client_policy: policy.clone(),
-        allowed_models: data.allowed_models,
-    })
 }
