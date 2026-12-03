@@ -128,6 +128,8 @@
 
 手机和插件在每次连接上重新协商。下表中的新方法沿用 JSON-RPC 2.0，回复沿用本连接的请求 ID。已有方法的新增字段按请求选择。所有字段组、请求及回复定义见[扩展 Schema](mobile-protocol/mobile-extensions.schema.json)。
 
+新版宿主在手机加密业务链路的 `rcp.ping.result.capabilities` 中公布现有标识 `dim.app-server.v4`。它只用于手机选择本连接的业务契约，配对和准入仍由 [账号共享](../remote-sharing.md) 的授权、票据及各自协议的持钥验证决定。手机通过账号票据发起 `rcp.pair` 时可提出 `input_accepted_v1`。只有手机提出、成功的加密配对回复确认、成功的业务 ping 同时公布宿主标识和该能力时，手机才调用增强发送。识别为 App Server 后，缺少任一确认时走基础读取；同连接重新探测时能力撤回也回到基础读取。重新建连从新握手开始。既有宿主继续按旧发送契约工作。
+
 | 能力或条件 | 字段与行为 |
 | --- | --- |
 | `input_accepted_v1` | `session.send_input` 携带持久化的 `clientMessageId`（UUID）和原目标。已有会话用 S/B，新建用 workspaceId 及可选模型。`accepted` 回显 UUID、实际 S/B 和已提交的 `inputEventId`。只有真实 `turn/start` 才发布运行通知。`notWritten` 表示确认写前拒绝；`created` 区分首发 `notSubmitted` 与 `unknown`，后者须给出原 B；`unknown` 保留草稿；`conflict` 要求显式解决意图冲突。换连接用原 UUID 调 `session.send_status`，只查原目标。旧版普通提交及新建首发若无法给出有因果依据的 runId，须在任何写入之前拒绝。 |
