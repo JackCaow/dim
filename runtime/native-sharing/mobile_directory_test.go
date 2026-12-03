@@ -1,0 +1,82 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestMobileDirectoryWire(t *testing.T) {
+	workspace := filepath.Join(t.TempDir(), "project")
+	directory := mobileDirectory{}
+	mode := "ready"
+	directory.call = func(_ context.Context, method string, params, output any) error {
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		switch method {
+		case "session.workspace.summaries":
+			if string(raw) != "{\"limit\":200}" {
+				t.Fatalf("unexpected workspace request: %s", raw)
+			}
+			summary := fmt.Sprintf("{\"workspaces\":[{\"cwd\":%q,\"sessionCount\":1,\"nonAcpSessionCount\":1,\"createdAt\":1720000000000,\"latestUpdatedAt\":1720000001000}]}", workspace)
+			return json.Unmarshal([]byte(summary), output)
+		case "session.catalog":
+			var request struct {
+				Cwd             string
+				Limit           int
+				WithACPSessions bool
+			}
+			if err := json.Unmarshal(raw, &request); err != nil {
+				return err
+			}
+			if mode == "filtered" && (request.Cwd != workspace || request.Limit != 1 || request.WithACPSessions) {
+				t.Fatalf("invalid owner scope %s", raw)
+			}
+			reply := fmt.Sprintf("{\"sessions\":[{\"sessionId\":\"s1\",\"cwd\":%q,\"createdAt\":1720000000000,\"updatedAt\":1720000001000,\"closed\":false,\"running\":true,\"pendingApprovalCount\":1,\"pendingQuestionCount\":0,\"origin\":\"client\"}]}", workspace)
+			if mode == "needs-next-page" {
+				reply = strings.TrimSuffix(reply, "}") + ",\"nextCursor\":\"opaque-owner-cursor\"}"
+			}
+			return json.Unmarshal([]byte(reply), output)
+		default:
+			t.Fatalf("unexpected request %s", method)
+			return nil
+		}
+	}
+
+	workspaces, err := directory.workspaceList(t.Context(), json.RawMessage("{\"includeCreationTargets\":true,\"includeTerminalSessions\":true}"))
+	if err != nil || len(workspaces.Workspaces) != 1 {
+		t.Fatalf("workspaces=%+v err=%v", workspaces, err)
+	}
+	root := workspaces.Workspaces[0]
+	wire, err := json.Marshal(workspaces)
+	if err != nil || strings.Contains(string(wire), workspace) || root.RootLabel != "project" || len(root.RootHash) != 64 {
+		t.Fatalf("invalid mobile workspace payload: %s err=%v", wire, err)
+	}
+	sessions, err := directory.sessionList(t.Context(), nil)
+	if err != nil || len(sessions.Sessions) != 1 || sessions.HasMore != nil {
+		t.Fatalf("sessions=%+v err=%v", sessions, err)
+	}
+	row := sessions.Sessions[0]
+	if row.RootHash != root.RootHash || row.Execution != "waiting_permission" || !row.PendingInteraction ||
+		row.Updated != "2024-07-03T09:46:41.000Z" || row.Title != "New session" {
+		t.Fatalf("invalid legacy session projection %+v", row)
+	}
+	mode = "filtered"
+	scoped, err := directory.sessionList(t.Context(), json.RawMessage(fmt.Sprintf("{\"workspaceRootHash\":%q,\"limit\":1,\"excludeAcp\":true}", root.RootHash)))
+	if err != nil || len(scoped.Sessions) != 1 || scoped.HasMore == nil || *scoped.HasMore {
+		t.Fatalf("scoped sessions=%+v err=%v", scoped, err)
+	}
+	if _, err := directory.sessionList(t.Context(), json.RawMessage("{\"workspaceRootHash\":\""+strings.Repeat("a", 64)+"\"}")); !errors.Is(err, errMobileWorkspaceRefresh) {
+		t.Fatalf("unknown root unexpectedly resolved, err=%v", err)
+	}
+	mode = "needs-next-page"
+	if _, err := directory.sessionList(t.Context(), nil); !errors.Is(err, errMobileDirectoryIncomplete) {
+		t.Fatalf("incomplete unpaged legacy directory accepted, err=%v", err)
+	}
+}

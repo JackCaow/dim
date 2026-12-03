@@ -9,10 +9,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -218,6 +220,40 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				if reply := read(); reply != `{"jsonrpc":"2.0","id":"write","error":{"code":-32601,"message":"Method not found"}}` {
 					t.Fatalf("unexpected unsupported-method reply %s", reply)
 				}
+				call := func(id byte, method string, params string) []byte {
+					t.Helper()
+					prefix[15] = id
+					body := fmt.Appendf(nil, `{"jsonrpc":"2.0","id":%d,"method":%q,"params":%s}`, id, method, params)
+					frame := key.Seal(prefix, prefix[4:], body, nil)
+					if err := ws.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+						t.Fatal(err)
+					}
+					return []byte(read())
+				}
+				var workspaces struct {
+					ID     int
+					Result mobileWorkspaceList
+				}
+				if err := json.Unmarshal(call(4, "workspace.list", `{"includeTerminalSessions":true}`), &workspaces); err != nil || workspaces.ID != 4 || len(workspaces.Result.Workspaces) != 1 {
+					t.Fatalf("encrypted workspace list: %+v %v", workspaces, err)
+				}
+				root := workspaces.Result.Workspaces[0]
+				var sessions struct {
+					ID     int
+					Result mobileSessionList
+				}
+				params := fmt.Sprintf(`{"workspaceRootHash":%q}`, root.RootHash)
+				if err := json.Unmarshal(call(5, "session.list", params), &sessions); err != nil || sessions.ID != 5 || len(sessions.Result.Sessions) != 1 ||
+					sessions.Result.Sessions[0].ID != "session-fixture" || sessions.Result.Sessions[0].RootHash != root.RootHash {
+					t.Fatalf("encrypted scoped session list: %+v %v", sessions, err)
+				}
+				for i, method := range []string{"submit", "session.create_and_submit"} {
+					var rejection mobileResponse
+					if err := json.Unmarshal(call(byte(6+i), method, `{"message":"keep this draft"}`), &rejection); err != nil ||
+						rejection.Error == nil || rejection.Error.Code != -32602 || !strings.Contains(rejection.Error.Message, "read-only") {
+						t.Fatalf("%s response did not confirm a pre-write rejection: %+v %v", method, rejection, err)
+					}
+				}
 				cancel()
 			} else {
 				ws.SetReadDeadline(time.Now().Add(time.Second))
@@ -294,10 +330,34 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		closed <- err
 		return
 	}
-	var unexpected json.RawMessage
-	if err := decoder.Decode(&unexpected); err == nil {
-		closed <- errors.New("phone business traffic was forwarded to the private App Server")
+	workspace, err := filepath.Abs("fixture-project")
+	if err != nil {
+		closed <- err
 		return
 	}
-	closed <- nil
+	for {
+		var request struct {
+			ID     int
+			Method string
+			Params struct{ Cwd string }
+		}
+		if err := decoder.Decode(&request); err != nil {
+			closed <- nil
+			return
+		}
+		var result string
+		switch {
+		case name == "paired" && request.Method == "session.workspace.summaries" && request.ID == 2:
+			result = fmt.Sprintf(`{"workspaces":[{"cwd":%q,"nonAcpSessionCount":1}]}`, workspace)
+		case name == "paired" && request.Method == "session.catalog" && request.ID == 3 && request.Params.Cwd == workspace:
+			result = fmt.Sprintf(`{"sessions":[{"sessionId":"session-fixture","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
+		default:
+			closed <- errors.New("unexpected method reached the private App Server")
+			return
+		}
+		if _, err := fmt.Fprintf(conn, `{"jsonrpc":"2.0","id":%d,"result":%s}`+"\n", request.ID, result); err != nil {
+			closed <- err
+			return
+		}
+	}
 }

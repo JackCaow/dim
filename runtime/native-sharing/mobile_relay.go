@@ -157,7 +157,6 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 	if err := r.pair(data); err != nil {
 		return err
 	}
-	var backend *mobileBackend
 	for {
 		kind, data, err := r.socket.ReadMessage()
 		if err != nil {
@@ -177,83 +176,52 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		if err != nil {
 			return err
 		}
-		firstPing := backend == nil
-		var admissionDeadline time.Time
-		if firstPing {
-			if request.Method != "rcp.ping" {
-				return errors.New("expected an authenticated mobile ping before business requests")
-			}
-			admissionDeadline = time.Now().Add(accountCheckTimeout)
-			if admissionDeadline.After(r.ticket.ExpiresAt) {
-				admissionDeadline = r.ticket.ExpiresAt
-			}
-			attach, cancel := context.WithDeadline(ctx, admissionDeadline)
+		if request.Method != "rcp.ping" {
+			return errors.New("expected an authenticated mobile ping before business requests")
+		}
+		admissionDeadline := time.Now().Add(accountCheckTimeout)
+		if admissionDeadline.After(r.ticket.ExpiresAt) {
+			admissionDeadline = r.ticket.ExpiresAt
+		}
+		attach, cancel := context.WithDeadline(ctx, admissionDeadline)
+		err = attach.Err()
+		if err == nil {
+			err = authorize(attach)
+		}
+		var backend *mobileBackend
+		if err == nil {
+			backend, err = openMobileBackend(attach, dialBackend)
+		}
+		if backend != nil {
+			defer backend.conn.Close()
+		}
+		if err == nil {
+			err = authorize(attach)
+		}
+		if err == nil {
 			err = attach.Err()
-			if err == nil {
-				err = authorize(attach)
-			}
-			if err == nil {
-				backend, err = openMobileBackend(attach, dialBackend)
-			}
-			if err == nil {
-				err = authorize(attach)
-			}
-			if err == nil {
-				err = attach.Err()
-			}
-			cancel()
-			if err != nil {
-				if backend != nil {
-					backend.conn.Close()
-				}
-				return err
-			}
-			stopped := make(chan struct{})
-			go func() {
-				defer close(stopped)
-				for backend.frames.Scan() {
-					// PR 2 has no mobile-facing App Server notifications.
-				}
-				r.socket.Close()
-			}()
-			defer func() {
-				backend.conn.Close()
-				<-stopped
-			}()
 		}
-		if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
+		cancel()
+		if err != nil {
 			return err
 		}
-		reply := mobileResponse{Version: "2.0", ID: request.ID}
-		if request.Method == "rcp.ping" {
-			reply.Result = struct {
-				OK              bool     `json:"ok"`
-				HostTime        int64    `json:"hostTimeMs"`
-				ProtocolVersion int      `json:"protocolVersion"`
-				Capabilities    []string `json:"capabilities"`
-			}{true, time.Now().UnixMilli(), mobileRCPVersion, []string{"dim.app-server.v4"}}
-		} else {
-			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
-		}
-		if firstPing {
-			if err := confirm(func() error {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if !time.Now().Before(admissionDeadline) {
-					return context.DeadlineExceeded
-				}
-				if err := r.write(reply, admissionDeadline); err != nil {
-					return err
-				}
-				r.attached.Store(true)
-				return nil
-			}); err != nil {
+		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing()}
+		if err := confirm(func() error {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-		} else if err := r.write(reply, time.Time{}); err != nil {
+			if !time.Now().Before(admissionDeadline) {
+				return context.DeadlineExceeded
+			}
+			if err := r.write(reply, admissionDeadline); err != nil {
+				return err
+			}
+			r.attached.Store(true)
+			return nil
+		}); err != nil {
 			return err
 		}
+		return r.serveBusiness(ctx, backend)
 	}
 }
 
