@@ -268,6 +268,20 @@ async fn a_line_cut_at_zero_answers_context_usage_and_compacts() {
         .await;
     assert_ok(&usage);
     assert_eq!(usage["result"]["contextWindow"], 16_000.0, "{usage}");
+    let through = usage["result"]["through"].as_u64().expect("usage boundary");
+    let at_usage = client
+        .rpc(
+            "session.model.get",
+            json!({"sessionId":sid,"branchId":line,"through":through}),
+        )
+        .await;
+    assert_ok(&at_usage);
+    assert_eq!(at_usage["result"]["through"], through, "{at_usage}");
+    assert_eq!(at_usage["result"]["branchId"], line, "{at_usage}");
+    assert_eq!(
+        at_usage["result"]["configuration"]["model"]["modelId"], "initial",
+        "{at_usage}"
+    );
     let compact = client
         .rpc(
             "session.context.compact",

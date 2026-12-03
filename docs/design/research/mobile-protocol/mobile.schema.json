@@ -1119,9 +1119,9 @@
         "method": {"const": "session.set_model"},
         "params": {
           "type": "object",
-          "properties": {"sessionId": {"type": "string"}, "providerId": {"type": "string"}, "modelId": {"type": "string"}},
+          "properties": {"sessionId": {"type": "string"}, "branchId": {"type": "string"}, "providerId": {"type": "string"}, "modelId": {"type": "string"}},
           "additionalProperties": false,
-          "required": ["sessionId", "providerId", "modelId"]
+          "required": ["sessionId", "branchId", "providerId", "modelId"]
         }
       },
       "additionalProperties": false,

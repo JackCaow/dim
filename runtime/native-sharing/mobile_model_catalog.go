@@ -58,6 +58,7 @@ type mobileModelProvider struct {
 
 type mobileModelList struct {
 	Providers []mobileModelProvider `json:"providers"`
+	Selection *mobileModelTarget    `json:"selection,omitempty"`
 }
 
 var errMobileModelCatalog = errors.New("The model list is unavailable on this host.")
@@ -70,6 +71,10 @@ func (b *mobileBusiness) modelList(ctx context.Context, raw json.RawMessage) (mo
 	if params.EndpointID != "" && params.EndpointID != b.endpointID || params.WorkspaceRoot != "" || params.ExecutionTargetID != "" ||
 		params.SessionID != "" && (b.active == nil || b.active.SessionID != params.SessionID) {
 		return mobileModelList{}, errMobileDirectoryParams
+	}
+	readSelection := b.features.modelSelect && params.SessionID != ""
+	if readSelection && b.inputAuthorize(ctx) != nil {
+		return mobileModelList{}, errMobileControlDenied
 	}
 	workspace := params.WorkspaceRootHash
 	if params.ProjectID != "" {
@@ -120,6 +125,17 @@ func (b *mobileBusiness) modelList(ctx context.Context, raw json.RawMessage) (mo
 			provider.Models = append(provider.Models, mobileModel(row.Model))
 		}
 		if page.Next == nil {
+			if readSelection {
+				read := v4MobileModelRead{v4MobileTarget: b.active.v4MobileTarget}
+				var adopted v4MobileModelState
+				if err := b.call(ctx, mobileNativeModelGet, read, &adopted); err != nil {
+					return mobileModelList{}, errMobileModelCatalog
+				}
+				selection := adopted.modelFor(read)
+				if selection.ProviderID != "" && selection.ModelID != "" {
+					list.Selection = &selection
+				}
+			}
 			return list, nil
 		}
 		if page.Next.ProviderID == "" || query.After != nil && *page.Next == *query.After {

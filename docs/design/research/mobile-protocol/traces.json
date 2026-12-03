@@ -1533,6 +1533,7 @@
   },
   {
     "case": "context-usage",
+    "mobileCapabilities": ["context_usage_v1"],
     "steps": [
       {
         "when": "known model identity at unchanged branch configuration",
@@ -1557,7 +1558,7 @@
         ]
       },
       {
-        "when": "estimated occupancy, no cumulative counter",
+        "when": "native usage reports a fixed branch cutoff",
         "given": [
           {
             "wire": "appserver",
@@ -1573,6 +1574,27 @@
                 "estimatedInputTokens": 75,
                 "baselineSource": "full_estimate"
               }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "ModelRequest",
+            "frame": {"jsonrpc": "2.0", "id": 36, "method": "session.model.get", "params": {"sessionId": "s", "branchId": "b", "through": 29}}
+          }
+        ]
+      },
+      {
+        "when": "the model at the usage cutoff identifies the estimate",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "ModelReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 36,
+              "result": {"branchId": "b", "through": 29, "configuration": {"model": {"providerId": "demo", "modelId": "sample"}}}
             }
           }
         ],
@@ -1804,6 +1826,7 @@
   },
   {
     "case": "set-model",
+    "mobileCapabilities": ["input_accepted_v1", "session_set_model_v1"],
     "steps": [
       {
         "when": "user switches model on the selected branch",
@@ -1815,7 +1838,7 @@
               "jsonrpc": "2.0",
               "id": 20,
               "method": "session.set_model",
-              "params": {"sessionId": "s", "providerId": "demo", "modelId": "sample"}
+              "params": {"sessionId": "s", "branchId": "b", "providerId": "demo", "modelId": "sample"}
             }
           }
         ],
@@ -1833,7 +1856,7 @@
         ]
       },
       {
-        "when": "model change committed",
+        "when": "the owner reports the model change committed",
         "given": [
           {
             "wire": "appserver",
@@ -1842,6 +1865,27 @@
               "jsonrpc": "2.0",
               "id": 40,
               "result": {"model": {"providerId": "demo", "modelId": "sample"}, "outcome": "adopted"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "ModelRequest",
+            "frame": {"jsonrpc": "2.0", "id": 41, "method": "session.model.get", "params": {"sessionId": "s", "branchId": "b"}}
+          }
+        ]
+      },
+      {
+        "when": "the original branch still uses the selected model",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "ModelReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 41,
+              "result": {"branchId": "b", "through": 30, "configuration": {"model": {"providerId": "demo", "modelId": "sample"}}}
             }
           }
         ],

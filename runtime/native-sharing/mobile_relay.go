@@ -160,6 +160,8 @@ func (r *mobileRelay) pair(data []byte) error {
 			questions:      controls && r.ticket.ClientPolicy == nil && slices.Contains(params.Capabilities, mobileQuestionCapability),
 			fork:           fork,
 			forkAnchor:     fork && slices.Contains(params.Capabilities, mobileForkAnchorCapability),
+			modelSelect:    controls && r.ticket.ClientPolicy == nil && slices.Contains(params.Capabilities, mobileModelSelectCapability),
+			contextUsage:   r.inputAuthorize != nil && slices.Contains(params.Capabilities, mobileContextUsageCapability),
 		}
 	}
 	result := struct {
@@ -275,6 +277,8 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 			questions:      r.pairedCapabilities.questions && input != nil && backend.mobileQuestions,
 			fork:           fork,
 			forkAnchor:     fork && r.pairedCapabilities.forkAnchor,
+			modelSelect:    r.pairedCapabilities.modelSelect && input != nil && backend.mobileModelSelect,
+			contextUsage:   r.pairedCapabilities.contextUsage && backend.mobileContextUsage,
 		}
 		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil, features)}
 		if err := confirm(func() error {

@@ -317,6 +317,18 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 		} else {
 			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
 		}
+	case "session.set_model":
+		if b.features.modelSelect {
+			reply.Result, err = b.setModel(read, request.Params)
+		} else {
+			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
+		}
+	case "session.context_usage":
+		if b.features.contextUsage {
+			reply.Result, err = b.contextUsage(read, request.Params)
+		} else {
+			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
+		}
 	case "submit", "session.create_and_submit", "session.steer":
 		if request.Method == "session.steer" && b.features.steer {
 			reply.Result, err = b.steerSession(read, request.Params)
@@ -355,6 +367,8 @@ type mobileCapabilities struct {
 	questions      bool
 	fork           bool
 	forkAnchor     bool
+	modelSelect    bool
+	contextUsage   bool
 }
 
 func (features mobileCapabilities) appendTo(capabilities []string) []string {
@@ -384,6 +398,12 @@ func (features mobileCapabilities) appendTo(capabilities []string) []string {
 	}
 	if features.forkAnchor {
 		capabilities = append(capabilities, mobileForkAnchorCapability)
+	}
+	if features.modelSelect {
+		capabilities = append(capabilities, mobileModelSelectCapability)
+	}
+	if features.contextUsage {
+		capabilities = append(capabilities, mobileContextUsageCapability)
 	}
 	return capabilities
 }

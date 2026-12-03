@@ -190,9 +190,9 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 
 			pair := mobileFixturePair
 			if updated {
-				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1","session_fork_v1","session_fork_anchor_v1"`, 1)
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1","session_fork_v1","session_fork_anchor_v1","session_set_model_v1","context_usage_v1"`, 1)
 			} else if unrestrictedControls {
-				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1","session_fork_v1","session_fork_anchor_v1"`, 1)
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1","session_fork_v1","session_fork_anchor_v1","session_set_model_v1","context_usage_v1"`, 1)
 			}
 			if name == "other key" {
 				pair = strings.Replace(pair, "D6po", "A6po", 1)
@@ -203,9 +203,9 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			if name != "other key" {
 				want := `{"jsonrpc":"2.0","id":0,"result":{"ok":true}}`
 				if updated {
-					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1"]}}`
+					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1","context_usage_v1"]}}`
 				} else if unrestrictedControls {
-					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1","session_fork_v1","session_fork_anchor_v1"]}}`
+					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1","session_fork_v1","session_fork_anchor_v1","session_set_model_v1","context_usage_v1"]}}`
 				}
 				if reply := read(); reply != want {
 					t.Fatalf("unexpected pair reply %s", reply)
@@ -265,6 +265,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					history: name == "updated Nano", groupWorktrees: name == "updated Nano", mergeCatalog: updated,
 					cancel: unrestrictedControls || name == "updated Nano", steer: unrestrictedControls,
 					approvals: approvals, questions: approvals, fork: approvals, forkAnchor: approvals,
+					modelSelect: approvals, contextUsage: approvals || name == "updated Nano",
 				}
 				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(nativeRead, writable, restricted, wantFeatures).Capabilities) {
 					t.Fatalf("unexpected authenticated ping: %+v %v", ping, err)
@@ -315,6 +316,26 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					if err := json.Unmarshal(call(control.id, control.method, params), &rejection); err != nil || rejection.Result != nil ||
 						rejection.Error == nil || rejection.Error.Code != control.code || !strings.Contains(rejection.Error.Message, control.text) {
 						t.Fatalf("encrypted %s: %+v %v", control.method, rejection, err)
+					}
+				}
+				for _, check := range []struct {
+					id             byte
+					method, params string
+					enabled        bool
+				}{
+					{27, "session.set_model", `{"sessionId":"session-fixture","branchId":"main","providerId":"dimcode-api-oauth","modelId":"m1"}`, wantFeatures.modelSelect},
+					{28, "session.context_usage", `{"sessionId":"session-fixture"}`, wantFeatures.contextUsage},
+					{29, "session.set_reasoning_effort", `{"sessionId":"session-fixture","providerId":"dimcode-api-oauth","modelId":"m1","effort":"high"}`, false},
+					{30, "session.set_service_tier", `{"sessionId":"session-fixture","providerId":"dimcode-api-oauth","modelId":"m1"}`, false},
+				} {
+					code := -32601
+					if check.enabled {
+						code = -32602
+					}
+					var rejection mobileResponse
+					if wire := call(check.id, check.method, check.params); json.Unmarshal(wire, &rejection) != nil ||
+						rejection.Result != nil || rejection.Error == nil || rejection.Error.Code != code {
+						t.Fatalf("unexpected model control before attach: %s", wire)
 					}
 				}
 				var workspaces struct {
@@ -405,6 +426,16 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					}
 					if replay := read(); !strings.Contains(replay, `"method":"event/permission:requested"`) || !strings.Contains(replay, `\"main\",\"approval\",\"ask-fixture\"`) {
 						t.Fatalf("missing encrypted approval replay: %s", replay)
+					}
+					const selected = `{"sessionId":"session-fixture","branchId":"main","providerId":"dimcode-api-oauth","modelId":"m1"}`
+					if response := string(call(31, "session.set_model", selected)); response != `{"jsonrpc":"2.0","id":31,"result":{"ok":true}}` {
+						t.Fatalf("native model adoption was not acknowledged: %s", response)
+					}
+					if response := string(call(32, "session.context_usage", `{"sessionId":"session-fixture"}`)); response != `{"jsonrpc":"2.0","id":32,"result":{"sessionId":"session-fixture","snapshot":{"providerId":"dimcode-api-oauth","modelId":"m1","usedTokens":75,"contextWindowTokens":10000,"estimated":true}}}` {
+						t.Fatalf("usage did not identify the adopted model: %s", response)
+					}
+					if response := call(33, "model.list", `{"sessionId":"session-fixture"}`); !bytes.Contains(response, []byte(`"selection":{"providerId":"dimcode-api-oauth","modelId":"m1"}`)) {
+						t.Fatalf("session model list did not expose the adopted model: %s", response)
 					}
 					if response := string(call(19, "permission_response", approve)); response != `{"jsonrpc":"2.0","id":19,"result":{"ok":true}}` {
 						t.Fatalf("native approval was not acknowledged: %s", response)
@@ -544,7 +575,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 		reply = strings.Replace(reply, `"session.input_lookup"`, `"session.input_lookup","session.stop","session.fork"`, 1)
 	}
 	if name == "updated Nano" || name == "updated unrestricted" {
-		reply = strings.Replace(reply, `"session.stop"`, `"session.stop","session.attach.mobile.approvals","session.attach.mobile.questions","session.fork.resolve"`, 1)
+		reply = strings.Replace(reply, `"session.stop"`, `"session.stop","session.attach.mobile.approvals","session.attach.mobile.questions","session.fork.resolve","session.model.get","session.model.update","session.methods"`, 1)
 	}
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
@@ -578,6 +609,9 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 				SessionIDs     []string
 				SessionID      string
 				BranchID       string
+				ProviderID     string
+				ModelID        string
+				Through        *uint64
 				RequestID      string
 				Decision       string
 				Mobile         bool
@@ -624,6 +658,17 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 			result = `{"methods":[{"name":"session.question.pending","mutating":false},{"name":"session.question.respond","mutating":true}]}`
 		case name == "updated unrestricted" && request.Method == "session.question.pending" && request.Params.SessionID == "session-fixture" && request.Params.BranchID == "main":
 			result = `{"branchId":"main","through":29,"batches":[],"next":null}`
+		case name == "updated unrestricted" && request.Params.SessionID == "session-fixture" && request.Params.BranchID == "main" &&
+			request.Method == mobileNativeModelUpdate && request.Params.ProviderID == "dimcode-api-oauth" && request.Params.ModelID == "m1":
+			result = `{"model":{"providerId":"dimcode-api-oauth","modelId":"m1"},"outcome":"adopted"}`
+		case name == "updated unrestricted" && request.Params.SessionID == "session-fixture" && request.Params.BranchID == "main" &&
+			request.Method == mobileNativeContextUsage:
+			result = `{"through":29,"contextWindow":10000.0,"estimatedInputTokens":75.0}`
+		case name == "updated unrestricted" && request.Params.SessionID == "session-fixture" && request.Params.BranchID == "main" &&
+			request.Method == mobileNativeModelGet && (request.Params.Through == nil || *request.Params.Through == 29):
+			result = `{"branchId":"main","through":29,"configuration":{"model":{"providerId":"dimcode-api-oauth","modelId":"m1"}}}`
+		case name == "updated unrestricted" && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.Params.After == nil:
+			result = `{"models":[{"providerId":"dimcode-api-oauth","providerName":"Fixture","model":{"id":"m1","name":"Model 1"}}],"next":null}`
 		case name == "updated unrestricted" && !approvalSettled && request.Method == "approval.respond" && request.Params.SessionID == "session-fixture" &&
 			request.Params.BranchID == "main" && request.Params.RequestID == "ask-fixture" && request.Params.Decision == "allow":
 			approvalSettled = true

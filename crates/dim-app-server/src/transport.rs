@@ -738,6 +738,9 @@ async fn run_connection(
                                             "session.attach.expectedCwd",
                                             "session.attach.expectedConfig",
                                         ]);
+                                        if params.protocol_version == 4 {
+                                            features.push("session.model.update");
+                                        }
                                         if hub.config().product_home.is_some() {
                                             features.push("session.create.clearModelPreferences");
                                         }
