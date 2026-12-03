@@ -325,6 +325,7 @@ TCP 行从私有工作目录读取本次监听所用的证书和密钥文件；�
 - LAN 证书签发需要将授权证明限定到提交 CSR 的那条注册连接。TCP 行为会话入口提供该连接的 TLS exporter，Dim 按 §4.2 使用。见 [rutis-network#83](https://github.com/arcships/rutis-network/issues/83)。
 - Tailscale 监听端需要允许同一节点的候选连接独立完成准入，以便新连接取消时原终端继续工作；由链路所有者提供并发监听选项。见 [rutis-network#84](https://github.com/arcships/rutis-network/issues/84)。
 - 共享设置需要读取当前监听节点的实际状态，以显示登录、过期和恢复；节点的所有者提供状态，宿主按状态更新入口。见 [rutis-network#85](https://github.com/arcships/rutis-network/issues/85)。
+- App Server 的输入、上下文及模型执行所有者需支持 [受限写入的执行约束](research/mobile-appserver-protocol.md#受限-ios-写入前件)。共享宿主据此决定哪些策略可以协商增强发送。
 - Dim 侧跟踪：[#2372](https://github.com/arcships/dim/issues/2372)。
 - 打包与加载归 #2275；TUI 契约归 [Tui.md §3.6](plugins/Tui.md#36-ui-registry-and-ui-leaves)。
 

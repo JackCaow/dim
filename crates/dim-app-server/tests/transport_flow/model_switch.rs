@@ -19,6 +19,13 @@ const SECOND: &str = "second answer";
 #[derive(Default)]
 struct Capture {
     requests: StdMutex<Vec<Value>>,
+    first: Option<FirstRequest>,
+}
+
+#[derive(Default)]
+struct FirstRequest {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 /// The fake Anthropic provider: streams a signed thinking block, then text.
@@ -81,7 +88,15 @@ async fn completions(
     State(capture): State<Arc<Capture>>,
     Json(body): Json<Value>,
 ) -> impl axum::response::IntoResponse {
-    capture.requests.lock().unwrap().push(body);
+    let first = {
+        let mut requests = capture.requests.lock().unwrap();
+        requests.push(body);
+        requests.len() == 1
+    };
+    if first && let Some(hold) = &capture.first {
+        hold.entered.notify_one();
+        hold.release.notified().await;
+    }
     (
         [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
         format!(
@@ -124,7 +139,7 @@ async fn launch(directory: &Path, configuration: &Path) -> Server {
     Server { child, socket }
 }
 
-async fn connect(server: &Server) -> Client {
+async fn connect(server: &Server, version: u32, client_kind: &str) -> Client {
     let mut client = Client {
         transport: Transport::Unix(BufReader::new(
             UnixStream::connect(&server.socket).await.unwrap(),
@@ -136,7 +151,10 @@ async fn connect(server: &Server) -> Client {
     };
     assert_ok(
         &client
-            .rpc("hello", json!({"protocolVersion":3,"clientKind":"other"}))
+            .rpc(
+                "hello",
+                json!({"protocolVersion":version,"clientKind":client_kind}),
+            )
             .await,
     );
     client
@@ -192,6 +210,132 @@ async fn turn(client: &mut Client, session: &Value, text: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_v4_input_uses_the_model_adopted_before_its_turn() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let capture = Arc::new(Capture {
+            first: Some(FirstRequest::default()),
+            ..Capture::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/v1/chat/completions", post(completions))
+            .with_state(capture.clone());
+        let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let directory = tempfile::Builder::new()
+            .prefix("dim-queued-model-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let configuration = directory.path().join("model.json");
+        let model = |id| {
+            json!({"id":id,"contextWindow":32_000,"maxOutputTokens":4_096,
+            "config":{"maxTokens":4_096}})
+        };
+        std::fs::write(
+            &configuration,
+            json!({
+                "defaultModel":{"providerId":"local","modelId":"first-model"},
+                "providers":[{"id":"local","kind":"openai-compatible",
+                    "baseUrl":format!("http://{endpoint}/v1"),
+                    "headers":{"Authorization":"Bearer fixture"},
+                    "models":[model("first-model"),model("next-model")]}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut server = launch(directory.path(), &configuration).await;
+        let mut native = connect(&server, 4, "cli").await;
+        let mut remote = connect(&server, 4, "other").await;
+        let created = native
+            .rpc(
+                "session.create",
+                json!({"cwd":directory.path(),"interactive":true,"tools":[]}),
+            )
+            .await;
+        assert_ok(&created);
+        let session = &created["result"]["sessionId"];
+        let branch = json!({"sessionId":session,"branchId":"main"});
+        assert_ok(
+            &native
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId":session,"branchId":"main","text":"hold the first turn"
+                    }),
+                )
+                .await,
+        );
+        let first = capture.first.as_ref().unwrap();
+        first.entered.notified().await;
+
+        let initial = remote.rpc("session.model.get", branch.clone()).await;
+        assert_ok(&initial);
+        assert_eq!(
+            initial["result"]["configuration"]["model"]["modelId"],
+            "first-model"
+        );
+        let submission = uuid::Uuid::new_v4().to_string();
+        let accepted = remote
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId":session,"branchId":"main","mode":"queue",
+                    "submissionId":submission,"text":"the queued mobile input"
+                }),
+            )
+            .await;
+        assert_ok(&accepted);
+        let event = &accepted["result"]["event"];
+        assert_eq!(event["data"]["submission_id"], submission);
+        assert_eq!(capture.requests.lock().unwrap().len(), 1);
+
+        let switched = native.rpc("session.model.update", json!({
+            "sessionId":session,"branchId":"main","providerId":"local","modelId":"next-model"
+        })).await;
+        assert_ok(&switched);
+        first.release.notify_one();
+        assert_ok(&native.rpc("session.idle", branch).await);
+
+        let recovered = remote
+            .rpc(
+                "session.input_lookup",
+                json!({
+                    "sessionId":session,"branchId":"main","submissionId":submission
+                }),
+            )
+            .await;
+        assert_ok(&recovered);
+        assert_eq!(recovered["result"]["status"], "accepted");
+        assert_eq!(recovered["result"]["event"]["id"], event["id"]);
+
+        {
+            let requests = capture.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["model"], "first-model");
+            assert_eq!(requests[1]["model"], "next-model");
+            assert!(
+                !requests[0]["messages"]
+                    .to_string()
+                    .contains("the queued mobile input")
+            );
+            assert!(
+                requests[1]["messages"]
+                    .to_string()
+                    .contains("the queued mobile input")
+            );
+        }
+        drop(remote);
+        assert_ok(&native.rpc("daemon.shutdown", json!({"force":false})).await);
+        assert!(server.child.wait().await.unwrap().success());
+        http.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_moves_from_claude_thinking_to_chat_and_back() {
     tokio::time::timeout(Duration::from_secs(120), async {
         let claude = Arc::new(Capture::default());
@@ -232,7 +376,7 @@ async fn a_session_moves_from_claude_thinking_to_chat_and_back() {
         )
         .unwrap();
         let mut server = launch(&directory, &configuration).await;
-        let mut client = connect(&server).await;
+        let mut client = connect(&server, 3, "other").await;
 
         let created = client
             .rpc(

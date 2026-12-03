@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -179,6 +180,53 @@ func TestMobileInputConcurrentRetryRecoversTheOriginalBranch(t *testing.T) {
 	disk, err := os.ReadFile(entries[0])
 	if err != nil || strings.Contains(string(disk), "keep my unsent copy") || submitted.Load() != 1 {
 		t.Fatal("the host retained the draft or dispatched more than once")
+	}
+}
+
+func TestMobileInputRecoveryIsScopedToTheTicketPolicy(t *testing.T) {
+	ticket := accountTicket{AccountID: "owner", ComputerID: "host", ClientDeviceID: "phone", AuthorizedClientID: "grant", Generation: "g1"}
+	dir := t.TempDir()
+	params := fmt.Sprintf(`{"target":{"sessionId":"s","branchId":"real-branch"},"clientMessageId":%q,"message":"a scoped input"}`, fixtureInputID)
+	status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
+	var nativeIDs []string
+	for i, policy := range []*accountIOSPolicy{
+		nil,
+		{Name: iosNanoPolicy, Issuer: "https://accounts.example.test", Subject: "owner"},
+		{Name: iosStorePolicy, Issuer: "https://accounts.example.test", Subject: "owner"},
+	} {
+		scope := ticket
+		scope.ClientPolicy = policy
+		store := newMobileInputStore(dir, scope)
+		if policy == nil {
+			const prePolicyScope = "6f81b448ef3f9f9cf971fe54929a4b3358c69834c616e8a32658af3727072ca6"
+			store = mobileInputStore{dir: dir, scope: prePolicyScope}
+		}
+		var nativeID string
+		business := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
+			var submit v4MobileSubmit
+			if request.Method != "session.submit" || json.Unmarshal(request.Params, &submit) != nil {
+				t.Errorf("unexpected native request for scope %d: %s %s", i, request.Method, request.Params)
+				return ""
+			}
+			nativeID = submit.UUID
+			return fmt.Sprintf(`{"event":{"id":%q,"type":"input","name":"message","data":{"submission_id":%q}}}`, fmt.Sprintf("event-%d", i), nativeID)
+		})
+		if reply := inputTestCall(t, business, "session.send_status", status); reply.State != "unknown" {
+			t.Fatalf("scope %d found an operation before accepting its own: %+v", i, reply)
+		}
+		accepted := inputTestCall(t, business, "session.send_input", params)
+		if accepted.State != "accepted" || nativeID == "" || slices.Contains(nativeIDs, nativeID) {
+			t.Fatalf("scope %d reused another operation: %+v native ID %q", i, accepted, nativeID)
+		}
+		nativeIDs = append(nativeIDs, nativeID)
+		scope.ID = "replacement-ticket"
+		reconnected := inputTestBusiness(t, newMobileInputStore(dir, scope), func(request mobileInputTestRequest) string {
+			t.Errorf("reconnecting to scope %d dispatched %s", i, request.Method)
+			return ""
+		})
+		if reply := inputTestCall(t, reconnected, "session.send_status", status); reply != accepted {
+			t.Fatalf("scope %d did not recover its own operation: %+v", i, reply)
+		}
 	}
 }
 

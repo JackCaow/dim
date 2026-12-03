@@ -99,6 +99,11 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if knownIOSPolicy(name) {
+				store := newMobileInputStore(t.TempDir(), ticket)
+				receiver.input = &store
+				receiver.inputAuthorize = func(context.Context) error { return nil }
+			}
 			defer receiver.socket.Close()
 			ws := <-mounted
 			defer ws.Close()
@@ -182,7 +187,11 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				t.Fatal(err)
 			}
 			if name != "other key" {
-				if reply := read(); reply != `{"jsonrpc":"2.0","id":0,"result":{"ok":true}}` {
+				want := `{"jsonrpc":"2.0","id":0,"result":{"ok":true}}`
+				if knownIOSPolicy(name) {
+					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1"]}}`
+				}
+				if reply := read(); reply != want {
 					t.Fatalf("unexpected pair reply %s", reply)
 				}
 				if name == "paired" {
@@ -267,6 +276,19 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					t.Fatalf("encrypted workspace list: %+v %v", workspaces, err)
 				}
 				root := workspaces.Result.Workspaces[0]
+				if knownIOSPolicy(name) {
+					const id = "a6a285e6-2b40-4cd8-88f5-a64fce7d9e8e"
+					for i, statement := range []struct{ method, params string }{
+						{"session.send_input", fmt.Sprintf(`{"clientMessageId":%q,"message":"keep this draft","target":{"workspaceId":%q}}`, id, root.ID)},
+						{"session.send_status", fmt.Sprintf(`{"clientMessageId":%q}`, id)},
+					} {
+						var rejected mobileResponse
+						if err := json.Unmarshal(call(byte(14+i), statement.method, statement.params), &rejected); err != nil ||
+							rejected.Error == nil || rejected.Error.Code != -32601 || rejected.Result != nil {
+							t.Fatalf("restricted %s reached the write profile: %+v %v", statement.method, rejected, err)
+						}
+					}
+				}
 				var sessions struct {
 					ID     int
 					Result mobileSessionList
@@ -403,6 +425,9 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 	reply := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"local","features":["provider.models.query"]}}`
 	if knownIOSPolicy(name) || name == "ineligible after hello" {
 		reply = strings.Replace(reply, `["provider.models.query"]`, `["provider.models.query","session.history.mobile","session.catalog","session.catalog.sessionIds","session.workspace.summaries","session.attach.expectedCwd"]`, 1)
+	}
+	if knownIOSPolicy(name) {
+		reply = strings.Replace(reply, `"session.attach.expectedCwd"]`, `"session.attach.expectedCwd","session.create","session.submit","session.input_lookup"]`, 1)
 	}
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
