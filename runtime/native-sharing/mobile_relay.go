@@ -137,7 +137,7 @@ func (r *mobileRelay) pair(data []byte) error {
 
 // The backend connection stays live until the relay closes. It opens only after the ticket's
 // peer proves key possession and the host rechecks the current grant.
-func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context) error, dialBackend func(context.Context) (io.ReadWriteCloser, error), promote func() bool) error {
+func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context) error, dialBackend func(context.Context) (io.ReadWriteCloser, error), confirm func(func() error) error) error {
 	defer r.socket.Close()
 	stop := context.AfterFunc(ctx, func() { r.socket.Close() })
 	defer stop()
@@ -235,23 +235,24 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		} else {
 			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := r.write(reply, admissionDeadline); err != nil {
-			return err
-		}
 		if firstPing {
-			if err := ctx.Err(); err != nil {
+			if err := confirm(func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if !time.Now().Before(admissionDeadline) {
+					return context.DeadlineExceeded
+				}
+				if err := r.write(reply, admissionDeadline); err != nil {
+					return err
+				}
+				r.attached.Store(true)
+				return nil
+			}); err != nil {
 				return err
 			}
-			if !time.Now().Before(admissionDeadline) {
-				return context.DeadlineExceeded
-			}
-			r.attached.Store(true)
-			if !promote() {
-				return errors.New("mobile ticket was replaced before becoming active")
-			}
+		} else if err := r.write(reply, time.Time{}); err != nil {
+			return err
 		}
 	}
 }

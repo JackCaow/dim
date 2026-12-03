@@ -94,6 +94,7 @@ type accountPeer struct {
 	mobile                                             *mobileRelay
 	owner, computer, generation, clientID, ticket, dir string
 	expires                                            time.Time
+	confirming                                         bool
 }
 
 func (p accountPeer) close() {

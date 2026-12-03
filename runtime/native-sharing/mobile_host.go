@@ -28,7 +28,11 @@ func mountMobileHostTicket(lifetime, startup context.Context, dir, endpoint, own
 	ctx, stop := context.WithCancel(lifetime)
 	link := &linkHost{stop: stop, done: make(chan struct{})}
 	peer := accountPeer{link: link, mobile: mobile, owner: owner, computer: t.ComputerID, generation: t.Generation, clientID: t.ClientDeviceID, ticket: t.ID, expires: t.ExpiresAt}
-	peers.stage(t.AuthorizedClientID, peer)
+	if !peers.stage(t.AuthorizedClientID, peer) {
+		stop()
+		mobile.socket.Close()
+		return errors.New("mobile grant is confirming another connection")
+	}
 	go func() {
 		defer close(link.done)
 		defer stop()
@@ -41,8 +45,8 @@ func mountMobileHostTicket(lifetime, startup context.Context, dir, endpoint, own
 				return errors.New("mobile ticket receiver changed")
 			}
 			return nil
-		}, mobileBackendDialer(ctx, endpoint), func() bool {
-			return peers.promote(t.AuthorizedClientID, peer)
+		}, mobileBackendDialer(ctx, endpoint), func(firstPing func() error) error {
+			return peers.promote(t.AuthorizedClientID, peer, firstPing)
 		})
 	}()
 	return nil

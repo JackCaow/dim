@@ -58,26 +58,47 @@ func (p *accountPeers) replaceNative(id string, next accountPeer) {
 	pending.close()
 }
 
-func (p *accountPeers) stage(id string, next accountPeer) {
+func (p *accountPeers) stage(id string, next accountPeer) bool {
 	p.mu.Lock()
 	old := p.pending[id]
-	p.pending[id] = next
-	p.mu.Unlock()
-	old.close()
-}
-
-func (p *accountPeers) promote(id string, next accountPeer) bool {
-	p.mu.Lock()
-	if p.pending[id].link != next.link {
+	if old.confirming {
 		p.mu.Unlock()
 		return false
 	}
-	old := p.active[id]
-	delete(p.pending, id)
-	p.active[id] = next
+	p.pending[id] = next
 	p.mu.Unlock()
 	old.close()
 	return true
+}
+
+func (p *accountPeers) promote(id string, next accountPeer, firstPing func() error) error {
+	p.mu.Lock()
+	pending := p.pending[id]
+	if pending.link == nil || pending.link != next.link || pending.confirming {
+		p.mu.Unlock()
+		return errors.New("mobile ticket was replaced before becoming active")
+	}
+	// A successor cannot displace this ticket while its success is on the wire.
+	// The short write deadline limits the reservation without holding the shared mutex.
+	pending.confirming = true
+	p.pending[id] = pending
+	p.mu.Unlock()
+	err := firstPing()
+	p.mu.Lock()
+	if p.pending[id].link != next.link {
+		p.mu.Unlock()
+		return errors.New("mobile ticket was retired before becoming active")
+	}
+	delete(p.pending, id)
+	if err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	old := p.active[id]
+	p.active[id] = next
+	p.mu.Unlock()
+	old.close()
+	return nil
 }
 
 func (p *accountPeers) retire(match func(string, accountPeer) bool) {
@@ -109,7 +130,8 @@ func (p *accountPeers) retireUnavailable(ctx context.Context, snapshot accountPe
 		allowed := temporary || current.control != nil && peer.owner == current.Owner && peer.computer == current.control.ComputerID && slices.ContainsFunc(current.grants, func(d accountDevice) bool {
 			return d.ID == id && d.Generation == peer.generation && d.ClientDeviceID == peer.clientID
 		})
-		return !allowed || peer.mobile != nil && !mobileEnabled || peer.link.active(ctx) != nil || !now.Before(peer.expires) && !peer.attached()
+		expired := !peer.confirming && !now.Before(peer.expires) && !peer.attached()
+		return !allowed || peer.mobile != nil && !mobileEnabled || peer.link.active(ctx) != nil || expired
 	})
 }
 

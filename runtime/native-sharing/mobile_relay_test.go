@@ -137,9 +137,12 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						}
 					})
 					return local, nil
-				}, func() bool {
+				}, func(firstPing func() error) error {
+					if err := firstPing(); err != nil {
+						return err
+					}
 					promoted.Add(1)
-					return true
+					return nil
 				})
 			}()
 
