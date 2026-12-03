@@ -85,6 +85,7 @@ func TestMobileDirectoryKeepsNativeCursorsPrivate(t *testing.T) {
 	workspace := filepath.Join(t.TempDir(), "project")
 	nativeCursor := "owner-pagination:" + workspace
 	var calls int
+	var ownerRejected bool
 	directory := mobileDirectory{call: func(_ context.Context, method string, params, output any) error {
 		calls++
 		var cursor string
@@ -107,6 +108,8 @@ func TestMobileDirectoryKeepsNativeCursorsPrivate(t *testing.T) {
 			reply = strings.TrimSuffix(reply, "}") + fmt.Sprintf(`,"nextCursor":%q}`, nativeCursor)
 		} else if cursor != nativeCursor {
 			t.Fatalf("non-native cursor reached the owner: %q", cursor)
+		} else if ownerRejected {
+			return errMobileBackendInvalidParams
 		}
 		return json.Unmarshal([]byte(reply), output)
 	}}
@@ -159,12 +162,25 @@ func TestMobileDirectoryKeepsNativeCursorsPrivate(t *testing.T) {
 	if _, err := otherConnection.workspaceList(t.Context(), json.RawMessage(fmt.Sprintf(`{"limit":1,"cursor":%q}`, first.NextCursor))); !errors.Is(err, errMobileDirectoryParams) {
 		t.Fatalf("cursor crossed connection boundary: %v", err)
 	}
+	ownerRejected = true
+	if err := workspacePage(first.NextCursor, ""); !errors.Is(err, errMobileDirectoryParams) {
+		t.Fatalf("an owner-invalidated cursor did not signal a fresh initial page: %v", err)
+	}
+	ownerRejected = false
+	callsBeforeRetry := calls
+	if err := workspacePage(first.NextCursor, ""); !errors.Is(err, errMobileDirectoryParams) || calls != callsBeforeRetry {
+		t.Fatalf("an owner-invalidated cursor was sent again: %v", err)
+	}
+	later, err := directory.workspaceList(t.Context(), json.RawMessage(`{"limit":1}`))
+	if err != nil || later.NextCursor == "" {
+		t.Fatalf("new workspace page: %+v, %v", later, err)
+	}
 	for range mobileCatalogCursorLimit {
 		if _, err := directory.workspaceList(t.Context(), json.RawMessage(`{"limit":1}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := workspacePage(first.NextCursor, ""); !errors.Is(err, errMobileDirectoryParams) {
+	if err := workspacePage(later.NextCursor, ""); !errors.Is(err, errMobileDirectoryParams) {
 		t.Fatalf("an evicted cursor was accepted: %v", err)
 	}
 }

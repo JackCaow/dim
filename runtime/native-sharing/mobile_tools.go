@@ -43,15 +43,27 @@ type mobileToolNotice struct {
 }
 
 func mobileToolResultText(result v4MobileToolResult) string {
-	if len(result.Structured) > 0 {
-		return string(result.Structured)
-	}
 	if result.Content[0] == '"' {
 		var text string
 		_ = json.Unmarshal(result.Content, &text)
-		return text
+		if text != "" {
+			return text
+		}
+	} else {
+		var blocks []struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(result.Content, &blocks)
+		if len(blocks) == 1 && blocks[0].Text != "" {
+			return blocks[0].Text
+		}
+		for _, block := range blocks {
+			if block.Text != "" {
+				return string(result.Content)
+			}
+		}
 	}
-	return string(result.Content)
+	return string(result.Structured)
 }
 
 // Track dispatch and terminal facts by the original batch. A model-generated

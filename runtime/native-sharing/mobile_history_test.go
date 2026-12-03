@@ -29,6 +29,7 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 				return
 			}
 			var result string
+			var failure json.RawMessage
 			switch request.Method {
 			case "session.catalog":
 				var params v4CatalogParams
@@ -43,7 +44,13 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 					t.Errorf("invalid attach: %s", request.Params)
 					return
 				}
-				result = fmt.Sprintf(`{"sessionId":%q,"cwd":%q,"defaultBranch":{"branchId":"selected","sequence":20}}`, params.SessionID, workspace)
+				if params.SessionID == "rejected" {
+					failure = json.RawMessage(`{"code":-32602,"message":"PRIVATE owner attach error"}`)
+				} else if params.SessionID == "unknown-attach" {
+					result = `{"sessionId":"another-session"}`
+				} else {
+					result = fmt.Sprintf(`{"sessionId":%q,"cwd":%q,"defaultBranch":{"branchId":"selected","sequence":20}}`, params.SessionID, workspace)
+				}
 			case "session.history.mobile":
 				historyCalls++
 				var params v4MobileHistoryParams
@@ -87,7 +94,7 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 			}
 			id := request.ID
 			select {
-			case frames <- mobileBackendMessage{ID: &id, Result: json.RawMessage(result)}:
+			case frames <- mobileBackendMessage{ID: &id, Result: json.RawMessage(result), Error: failure}:
 			case <-t.Context().Done():
 				return
 			}
@@ -130,6 +137,14 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 	if err := business.flushNotices(send); err != nil || len(notices) != 1 {
 		t.Fatalf("old subscription survived newer load: %+v, %v", notices, err)
 	}
+	known := request("session.load", `{"sessionId":"rejected"}`)
+	if known.Error == nil || strings.Contains(known.Error.Message, "PRIVATE") || business.active.SessionID != "b" || business.flushNotices(send) != nil {
+		t.Fatalf("an explicit owner rejection disrupted the active subscription or leaked owner data: %+v", known)
+	}
+	unknown := request("session.load", `{"sessionId":"unknown-attach"}`)
+	if unknown.Error == nil || business.flushNotices(send) == nil {
+		t.Fatalf("an unconfirmed attach left the old subscription usable: %+v", unknown)
+	}
 }
 
 func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T) {
@@ -137,7 +152,7 @@ func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T
 	created := uint64(1720000000000)
 	raw := func(what string) json.RawMessage { return json.RawMessage(what) }
 	call := v4MobileCall{ID: "call", Name: "fixture", Input: raw(`{"query":"test"}`)}
-	textResult := v4MobileToolResult{CallID: "call", Content: raw(`"done"`), Structured: raw(`{"count":4}`)}
+	textResult := v4MobileToolResult{CallID: "call", Content: raw(`"1\tdim2446-fixture-tool-output"`), Structured: raw(`{"kind":"text","size":28}`)}
 	facts := []v4MobileFact{
 		{ID: "turn", Sequence: 1, Created: &created, Kind: "turn_start", TurnID: "turn"},
 		{ID: "plan", Sequence: 2, Created: &created, Kind: "tool_calls", RequestID: "request", Calls: []v4MobileCall{call}},
@@ -151,7 +166,7 @@ func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T
 		t.Fatalf("tool history is incomplete or contains duplicate calls: %+v, %v", rows, err)
 	}
 	toolID := rows[0].Parts[0].CallID
-	if part := rows[1].Parts[0]; toolID == "" || part.ToolUseID != toolID || string(part.Structured) != `{"count":4}` {
+	if part := rows[1].Parts[0]; toolID == "" || part.ToolUseID != toolID || string(part.Structured) != `{"kind":"text","size":28}` || string(part.Content) != `"1\tdim2446-fixture-tool-output"` {
 		t.Fatalf("tool result lost identity or structured output: %+v", part)
 	}
 	h := uint64(3)
@@ -169,7 +184,7 @@ func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T
 		notices[0].Method != "event/tool:started" || notices[1].Method != "event/tool:completed" {
 		t.Fatalf("wrong real start/terminal handoff: %+v, %v", notices, err)
 	}
-	if start, end := notices[0].Params.(mobileToolNotice), notices[1].Params.(mobileToolNotice); start.CallID != toolID || end.CallID != toolID || start.Input != `{"query":"test"}` || end.Result != `{"count":4}` {
+	if start, end := notices[0].Params.(mobileToolNotice), notices[1].Params.(mobileToolNotice); start.CallID != toolID || end.CallID != toolID || start.Input != `{"query":"test"}` || end.Result != "1	dim2446-fixture-tool-output" {
 		t.Fatalf("live tool identity or payload differs from history: %+v, %+v", start, end)
 	}
 	if rows, err := mobileHistoryRows(target, append(facts, v4MobileFact{Kind: "incomplete"})); err == nil || rows != nil {
