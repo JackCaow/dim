@@ -50,6 +50,7 @@ type mobileBusiness struct {
 var (
 	errMobileBackendRead          = errors.New("The session could not be read. Reconnect and try again.")
 	errMobileBackendInvalidParams = errors.New("The session could not be read. Refresh and try again.")
+	errMobileBackendRejected      = errors.New("The App Server rejected the read. Refresh and try again.")
 )
 
 func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage) error {
@@ -167,10 +168,13 @@ func (b *mobileBusiness) call(ctx context.Context, method string, params, result
 				var failure struct {
 					Code int `json:"code"`
 				}
-				if len(message.Result) == 0 && json.Unmarshal(message.Error, &failure) == nil && failure.Code == -32602 {
+				if len(message.Result) != 0 || json.Unmarshal(message.Error, &failure) != nil || failure.Code == 0 {
+					return errMobileBackendRead
+				}
+				if failure.Code == -32602 {
 					return errMobileBackendInvalidParams
 				}
-				return errMobileBackendRead
+				return errMobileBackendRejected
 			}
 			if len(message.Result) == 0 || string(message.Result) == "null" {
 				return errMobileBackendRead

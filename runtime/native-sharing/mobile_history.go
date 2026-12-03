@@ -68,18 +68,25 @@ type v4MobilePage struct {
 	NextBefore *uint64        `json:"nextBefore"`
 	Done       *bool          `json:"done"`
 	Source     string         `json:"historySource"`
+	Execution  string         `json:"execution"`
 }
 
 type v4MobileFact struct {
-	ID           string   `json:"id"`
-	Sequence     uint64   `json:"sequence"`
-	Created      *uint64  `json:"createAt"`
-	Kind         string   `json:"kind"`
-	Text         []string `json:"text"`
-	SubmissionID string   `json:"submissionId"`
-	RequestID    string   `json:"requestId"`
-	Delta        string   `json:"delta"`
-	TurnID       string   `json:"turnId"`
+	ID           string               `json:"id"`
+	Sequence     uint64               `json:"sequence"`
+	Created      *uint64              `json:"createAt"`
+	Kind         string               `json:"kind"`
+	Text         []string             `json:"text"`
+	SubmissionID string               `json:"submissionId"`
+	RequestID    string               `json:"requestId"`
+	Delta        string               `json:"delta"`
+	TurnID       string               `json:"turnId"`
+	Calls        []v4MobileCall       `json:"calls"`
+	CallID       string               `json:"callId"`
+	CallEventID  string               `json:"callEventId"`
+	Dispatched   bool                 `json:"dispatched"`
+	ToolResult   *v4MobileToolResult  `json:"result"`
+	Results      []v4MobileToolResult `json:"results"`
 }
 
 type v4MobileNotice struct {
@@ -88,9 +95,16 @@ type v4MobileNotice struct {
 }
 
 type mobilePart struct {
-	Type     string  `json:"type"`
-	Text     *string `json:"text,omitempty"`
-	Thinking *string `json:"thinking,omitempty"`
+	Type       string          `json:"type"`
+	Text       *string         `json:"text,omitempty"`
+	Thinking   *string         `json:"thinking,omitempty"`
+	CallID     string          `json:"id,omitempty"`
+	Name       string          `json:"name,omitempty"`
+	Input      json.RawMessage `json:"input,omitempty"`
+	ToolUseID  string          `json:"tool_use_id,omitempty"`
+	Content    json.RawMessage `json:"content,omitempty"`
+	Structured json.RawMessage `json:"structuredContent,omitempty"`
+	IsError    *bool           `json:"is_error,omitempty"`
 }
 
 type mobileMessage struct {
@@ -116,6 +130,7 @@ type mobileLoadReply struct {
 	BranchID        string             `json:"branchId,omitempty"`
 	Access          *mobileReadAccess  `json:"access,omitempty"`
 	Source          string             `json:"historySource,omitempty"`
+	execution       string
 }
 
 // A window cursor belongs to this attachment and is fixed at the first read's head.
@@ -135,6 +150,8 @@ type mobileSubscription struct {
 	history      mobileHistoryCursor
 	lastSequence uint64
 	lastID       string
+	tools        map[mobileToolKey]mobileToolProgress
+	toolBytes    int
 }
 
 func readMobileLoad(raw json.RawMessage, older bool) (mobileLoadParams, int, error) {
@@ -158,12 +175,12 @@ func readMobileLoad(raw json.RawMessage, older bool) (mobileLoadParams, int, err
 	return params, limit, nil
 }
 
-func mobileMessageID(target v4MobileTarget, kind string, identity string) string {
+func mobileMessageID(target v4MobileTarget, kind string, identity ...string) string {
 	// Neither JSON separators nor HTML escaping have meaning in a wire identity.
 	var buffer strings.Builder
 	encode := json.NewEncoder(&buffer)
 	encode.SetEscapeHTML(false)
-	_ = encode.Encode([]string{target.SessionID, target.BranchID, kind, identity})
+	_ = encode.Encode(append([]string{target.SessionID, target.BranchID, kind}, identity...))
 	return strings.TrimSuffix(buffer.String(), "\n")
 }
 
@@ -195,6 +212,16 @@ func (event v4MobileFact) user(target v4MobileTarget) (mobileMessage, error) {
 func mobileHistoryRows(target v4MobileTarget, events []v4MobileFact) ([]mobileMessage, error) {
 	rows := make([]mobileMessage, 0)
 	assistants := make(map[string]int)
+	calls := make(map[[2]string]bool)
+	assistant := func(event v4MobileFact) *mobileMessage {
+		index, exists := assistants[event.RequestID]
+		if !exists {
+			index = len(rows)
+			assistants[event.RequestID] = index
+			rows = append(rows, event.row(target, "assistant", event.RequestID, nil))
+		}
+		return &rows[index]
+	}
 	for _, event := range events {
 		switch event.Kind {
 		case "user":
@@ -207,13 +234,7 @@ func mobileHistoryRows(target v4MobileTarget, events []v4MobileFact) ([]mobileMe
 			if event.RequestID == "" {
 				return nil, errMobileHistoryIncomplete
 			}
-			index, exists := assistants[event.RequestID]
-			if !exists {
-				index = len(rows)
-				assistants[event.RequestID] = index
-				rows = append(rows, event.row(target, "assistant", event.RequestID, nil))
-			}
-			row := &rows[index]
+			row := assistant(event)
 			row.Updated = mobileDate(*event.Created)
 			parts := row.Parts
 			if len(parts) == 0 || parts[len(parts)-1].Type != event.Kind {
@@ -230,7 +251,38 @@ func mobileHistoryRows(target v4MobileTarget, events []v4MobileFact) ([]mobileMe
 			} else {
 				*parts[len(parts)-1].Thinking += event.Delta
 			}
-		case "turn_start", "turn_end":
+		case "tool_calls":
+			if event.RequestID == "" || len(event.Calls) == 0 {
+				return nil, errMobileHistoryIncomplete
+			}
+			for _, call := range event.Calls {
+				if !call.valid() {
+					return nil, errMobileHistoryIncomplete
+				}
+				key := [2]string{event.RequestID, call.ID}
+				if calls[key] {
+					continue
+				}
+				row := assistant(event)
+				row.Updated = mobileDate(*event.Created)
+				row.Parts = append(row.Parts, mobilePart{Type: "tool_use", CallID: mobileToolID(target, event.RequestID, call.ID), Name: call.Name, Input: call.Input})
+				calls[key] = true
+			}
+		case "tool_results":
+			if event.RequestID == "" || len(event.Results) == 0 {
+				return nil, errMobileHistoryIncomplete
+			}
+			parts := make([]mobilePart, 0, len(event.Results))
+			for _, result := range event.Results {
+				if !result.valid() {
+					return nil, errMobileHistoryIncomplete
+				}
+				parts = append(parts, mobilePart{Type: "tool_result", ToolUseID: mobileToolID(target, event.RequestID, result.CallID), Content: result.Content, Structured: result.Structured, IsError: result.IsError})
+			}
+			row := event.row(target, "tool_result", event.ID, parts)
+			row.ID = mobileMessageID(target, "result", event.ID)
+			rows = append(rows, row)
+		case "turn_start", "turn_end", "tool_start", "tool_completed":
 		default:
 			return nil, errMobileHistoryIncomplete
 		}
@@ -238,10 +290,10 @@ func mobileHistoryRows(target v4MobileTarget, events []v4MobileFact) ([]mobileMe
 	return rows, nil
 }
 
-func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget, cursor mobileHistoryCursor, limit int) (mobileLoadReply, mobileHistoryCursor, error) {
+func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget, cursor mobileHistoryCursor, limit int, seed *mobileSubscription) (mobileLoadReply, mobileHistoryCursor, error) {
 	var events []v4MobileFact
 	var rows []mobileMessage
-	var source string
+	var source, execution string
 	before := cursor.before
 	done := cursor.done
 	var size int
@@ -274,12 +326,29 @@ func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget,
 				size += len(text)
 			}
 			size += len(event.Delta) + 256
+			for _, call := range event.Calls {
+				size += len(call.Input) + len(call.Name)
+			}
+			for _, result := range event.Results {
+				size += len(result.Content) + len(result.Structured)
+			}
+			if event.ToolResult != nil {
+				size += len(event.ToolResult.Content) + len(event.ToolResult.Structured)
+			}
 		}
 		if size > mobileHistoryBytes {
 			return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
 		}
+		if cursor.through == nil {
+			if page.Execution != "idle" && page.Execution != "running" {
+				return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
+			}
+			execution = page.Execution
+			source = page.Source
+		} else if source != "" && source != page.Source {
+			return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
+		}
 		cursor.through = page.Through
-		source = page.Source
 		done = *page.Done
 		before = page.NextBefore
 		events = slices.Concat(page.Items, events)
@@ -299,6 +368,19 @@ func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget,
 		rows = projected
 		if !done {
 			cursor.before = &events[start].Sequence
+		}
+	}
+	if seed != nil {
+		for i := len(events) - 1; i >= 0; i-- {
+			if events[i].Kind != "turn_start" {
+				continue
+			}
+			for _, event := range events[i:] {
+				if err := seed.toolFacts(event, nil); err != nil {
+					return mobileLoadReply{}, cursor, err
+				}
+			}
+			break
 		}
 	}
 	rows = slices.Concat(rows, cursor.older)
@@ -321,7 +403,7 @@ func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget,
 	cursor.done = done
 	cursor.older = slices.Clone(rows[:start])
 	cursor.name = ""
-	reply := mobileLoadReply{Messages: rows[start:], HasMore: start > 0, Source: source}
+	reply := mobileLoadReply{Messages: rows[start:], HasMore: start > 0, Source: source, execution: execution}
 	if reply.HasMore {
 		cursor.name = reply.Messages[0].ID
 		reply.BeforeMessageID = cursor.name
@@ -383,6 +465,9 @@ func (b *mobileBusiness) load(ctx context.Context, raw json.RawMessage) (mobileL
 	defer func() { b.attaching = "" }()
 	var attached v4MobileAttached
 	if err := b.call(ctx, "session.attach", v4MobileAttach{SessionID: params.SessionID, Cwd: row.Cwd, Mobile: true}, &attached); err != nil {
+		if !errors.Is(err, errMobileBackendRejected) && !errors.Is(err, errMobileBackendInvalidParams) {
+			b.noticeErr = err
+		}
 		return mobileLoadReply{}, err
 	}
 	installed := false
@@ -393,16 +478,20 @@ func (b *mobileBusiness) load(ctx context.Context, raw json.RawMessage) (mobileL
 				b.active = nil
 				b.noticeErr = errMobileHistoryIncomplete
 			}
-			if err := b.detach(ctx, params.SessionID); err != nil {
-				b.noticeErr = err
+			if b.noticeErr == nil {
+				if err := b.detach(ctx, params.SessionID); err != nil {
+					b.noticeErr = err
+				}
 			}
 		}
 	}()
 	if attached.SessionID != params.SessionID || attached.Cwd != row.Cwd || attached.DefaultBranch.ID == "" || attached.DefaultBranch.Sequence == nil {
-		return mobileLoadReply{}, errMobileHistoryIncomplete
+		b.noticeErr = errMobileHistoryIncomplete
+		return mobileLoadReply{}, b.noticeErr
 	}
 	target := v4MobileTarget{SessionID: attached.SessionID, BranchID: attached.DefaultBranch.ID}
-	reply, cursor, err := b.historyPage(ctx, target, mobileHistoryCursor{}, limit)
+	candidate := &mobileSubscription{v4MobileTarget: target, endpointID: params.EndpointID, projectID: params.ProjectID}
+	reply, cursor, err := b.historyPage(ctx, target, mobileHistoryCursor{}, limit, candidate)
 	if err != nil {
 		return mobileLoadReply{}, err
 	}
@@ -415,9 +504,13 @@ func (b *mobileBusiness) load(ctx context.Context, raw json.RawMessage) (mobileL
 			return mobileLoadReply{}, err
 		}
 	}
-	b.active = &mobileSubscription{v4MobileTarget: target, endpointID: params.EndpointID,
-		projectID: params.ProjectID, history: cursor, lastSequence: *cursor.through}
+	candidate.history, candidate.lastSequence = cursor, *cursor.through
+	b.active = candidate
 	installed = true
+	// The directory can change during attach or describe another branch. Initial
+	// running state belongs to the established branch at the same head H.
+	summary.Execution = reply.execution
+	summary.PendingInteraction = false
 	reply.Session = &summary
 	if params.IncludeTarget {
 		reply.BranchID = target.BranchID
@@ -441,7 +534,7 @@ func (b *mobileBusiness) loadOlder(ctx context.Context, raw json.RawMessage) (mo
 		(params.ProjectID != "" && params.ProjectID != active.projectID) {
 		return mobileLoadReply{}, errMobileHistoryCursor
 	}
-	reply, cursor, err := b.historyPage(ctx, active.v4MobileTarget, active.history, limit)
+	reply, cursor, err := b.historyPage(ctx, active.v4MobileTarget, active.history, limit, nil)
 	if err != nil {
 		return mobileLoadReply{}, err
 	}
@@ -498,6 +591,9 @@ func (b *mobileBusiness) flushNotices(send func(mobileNotification) error) error
 		if event.Sequence <= active.lastSequence {
 			return errMobileHistoryIncomplete
 		}
+		if err := active.toolFacts(event, send); err != nil {
+			return err
+		}
 		notification, err := active.project(event)
 		if err != nil {
 			return err
@@ -542,6 +638,8 @@ func (active *mobileSubscription) project(event v4MobileFact) (*mobileNotificati
 			method = "event/run:ended"
 		}
 		params = mobileRunNotice{active.SessionID, mobileMessageID(active.v4MobileTarget, "run", event.TurnID)}
+	case "tool_calls", "tool_start", "tool_completed", "tool_results":
+		return nil, nil
 	default:
 		return nil, errMobileHistoryIncomplete
 	}

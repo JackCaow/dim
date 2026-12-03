@@ -464,22 +464,33 @@ impl Connection {
                 }
                 other => other,
             };
-            return reply.map(|page| {
-                if mobile {
-                    use crate::mobile_projection::{HistorySource, MobileHistory};
-                    Reply::HistoryMobile(MobileHistory {
-                        page: page.into(),
-                        history_source: if persisted {
-                            HistorySource::Persisted
-                        } else {
-                            HistorySource::LiveOwner
-                        },
-                    })
-                } else if display {
-                    Reply::HistoryDisplay(page.into())
+            let page = reply?;
+            if mobile {
+                use crate::mobile_projection::{HistorySource, MobileHistory};
+                let execution = if params.through.is_none() && params.before.is_none() {
+                    let state_read = if persisted {
+                        HistoryRead::Ended(&tree, self.protocol_version())
+                    } else {
+                        read
+                    };
+                    Some(mobile_execution_at(&state_read, branch, through).await?)
                 } else {
-                    Reply::History(page)
-                }
+                    None
+                };
+                return Ok(Reply::HistoryMobile(MobileHistory {
+                    page: page.into(),
+                    execution,
+                    history_source: if persisted {
+                        HistorySource::Persisted
+                    } else {
+                        HistorySource::LiveOwner
+                    },
+                }));
+            }
+            return Ok(if display {
+                Reply::HistoryDisplay(page.into())
+            } else {
+                Reply::History(page)
             });
         }
         let tree = session
@@ -1479,6 +1490,69 @@ async fn window_at(
     )
     .await?;
     history_window(read, branch, events, through, turn).await
+}
+
+// Use the exact history upper bound. Attach and the directory are both older
+// observations, and state notices have no durable sequence to compare to H.
+async fn mobile_execution_at(
+    read: &HistoryRead<'_>,
+    branch: &str,
+    through: u64,
+) -> Result<crate::mobile_projection::Execution, RpcError> {
+    use crate::mobile_projection::Execution;
+    let page = read
+        .read(
+            branch,
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: None,
+                through: Some(through),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec!["turn/start".into(), "turn/end".into()],
+                            },
+                            QueryFilter::Not {
+                                condition: Box::new(QueryFilter::Present {
+                                    value: QueryOperand::Field {
+                                        path: "parent_call_id".into(),
+                                    },
+                                }),
+                            },
+                        ],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["kind".into()],
+                    },
+                    group_by: vec![],
+                    pick: Some(QueryPick::Last),
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: std::num::NonZeroU64::MIN,
+                    after: None,
+                }),
+            },
+        )
+        .await
+        .map_err(history_error)?;
+    let QueryOutput::Rows { rows } = page.result else {
+        unreachable!("root turn state selects fields")
+    };
+    match rows.first().map(|row| row.values.as_slice()) {
+        Some([QueryValue::Value { value }]) if value == "turn/start" => Ok(Execution::Running),
+        Some([QueryValue::Value { value }]) if value == "turn/end" => Ok(Execution::Idle),
+        None => Ok(Execution::Idle),
+        _ => Err(RpcError::wire(
+            -32603,
+            "Could not read the root turn at the history position",
+        )),
+    }
 }
 
 async fn display_transcript(
