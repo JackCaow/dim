@@ -67,6 +67,33 @@ func (t accountTicket) receiver(device accountDevice) (accountReceiver, error) {
 	return 0, errors.New("authorization does not identify a compatible account receiver")
 }
 
+func (op accountOperation) validateTicket(t accountTicket) error {
+	if !validSegment(t.ID) || t.AccountID == "" || t.ComputerID != op.ComputerID || t.AuthorizedClientID == "" || op.AuthorizedClientID != "" && t.AuthorizedClientID != op.AuthorizedClientID || t.Generation != op.Generation || !time.Now().Before(t.ExpiresAt) || len(t.ClientPolicy) > 0 && string(t.ClientPolicy) != "null" {
+		return errors.New("invalid or expired connection ticket")
+	}
+	return nil
+}
+
+func (op accountOperation) hostReceiver(ctx context.Context, key *ecdh.PrivateKey, t accountTicket) (accountReceiver, error) {
+	if err := op.validateTicket(t); err != nil {
+		return 0, err
+	}
+	if !bytes.Equal(t.HostKey, key.PublicKey().Bytes()) {
+		return 0, errors.New("ticket belongs to another computer")
+	}
+	if _, err := t.relayAddress("daemon"); err != nil {
+		return 0, err
+	}
+	if _, err := accountTicketSecret(key, t.ClientKey); err != nil {
+		return 0, err
+	}
+	device, err := op.hostAuthorization(ctx, t)
+	if err != nil {
+		return 0, err
+	}
+	return t.receiver(device)
+}
+
 type accountComputer struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
@@ -128,6 +155,12 @@ func accountCredential(ctx context.Context, dir string, op accountOperation) (rc
 		if !bytes.Equal(ticket.HostKey, peer) || !bytes.Equal(ticket.ClientKey, own) || ticket.ClientDeviceID != clientID {
 			return empty, errors.New("ticket belongs to another computer")
 		}
+		if err := op.validateTicket(ticket); err != nil {
+			return empty, err
+		}
+		if _, err := accountTicketSecret(key, peer); err != nil {
+			return empty, err
+		}
 	case "host-credential":
 		role = "daemon"
 		if op.Ticket == nil {
@@ -135,14 +168,7 @@ func accountCredential(ctx context.Context, dir string, op accountOperation) (rc
 		}
 		ticket = *op.Ticket
 		peer = ticket.ClientKey
-		if len(peer) != 32 || !bytes.Equal(ticket.HostKey, own) {
-			return empty, errors.New("ticket belongs to another computer")
-		}
-		device, err := op.hostAuthorization(ctx, ticket)
-		if err != nil {
-			return empty, err
-		}
-		receiver, err := ticket.receiver(device)
+		receiver, err := op.hostReceiver(ctx, key, ticket)
 		if err != nil {
 			return empty, err
 		}
@@ -152,28 +178,41 @@ func accountCredential(ctx context.Context, dir string, op accountOperation) (rc
 	default:
 		return empty, errors.New("unknown credential role")
 	}
-	if !validSegment(ticket.ID) || ticket.AccountID == "" || ticket.ComputerID != op.ComputerID || ticket.AuthorizedClientID == "" || op.AuthorizedClientID != "" && ticket.AuthorizedClientID != op.AuthorizedClientID || ticket.Generation != op.Generation || !time.Now().Before(ticket.ExpiresAt) || len(ticket.ClientPolicy) > 0 && string(ticket.ClientPolicy) != "null" {
-		return empty, errors.New("invalid or expired connection ticket")
-	}
 	address, err := ticket.relayAddress(role)
 	if err != nil {
 		return empty, err
-	}
-	remote, err := ecdh.X25519().NewPublicKey(peer)
-	if err != nil {
-		return empty, errors.New("invalid remote device key")
-	}
-	if _, err = key.ECDH(remote); err != nil {
-		return empty, errors.New("invalid remote device key")
 	}
 	binding, _ := json.Marshal([]string{ticket.AccountID, ticket.ComputerID, ticket.AuthorizedClientID, ticket.Generation, ticket.ID})
 	digest := sha256.Sum256(binding)
 	return rcp.Credentials{Role: role, Address: address, GrantID: op.Generation, Binding: digest[:], PrivateKey: key.Bytes(), PeerKey: peer, ExpiresAt: ticket.ExpiresAt}, nil
 }
 
+func accountTicketSecret(key *ecdh.PrivateKey, peer []byte) ([]byte, error) {
+	remote, err := ecdh.X25519().NewPublicKey(peer)
+	if err != nil {
+		return nil, errors.New("invalid remote device key")
+	}
+	secret, err := key.ECDH(remote)
+	if err != nil {
+		return nil, errors.New("invalid remote device key")
+	}
+	return secret, nil
+}
+
 func (t accountTicket) relayAddress(role string) (string, error) {
 	base, err := url.Parse(t.Relay)
-	if err != nil || base.User != nil || base.Hostname() == "" || base.RawQuery != "" || base.Fragment != "" || !(base.Scheme == "wss" || base.Scheme == "ws" && net.ParseIP(base.Hostname()).IsLoopback()) {
+	if err != nil || base.User != nil || base.Hostname() == "" || base.ForceQuery || base.RawQuery != "" || base.Fragment != "" {
+		return "", errors.New("invalid ticket relay address")
+	}
+	switch base.Scheme {
+	case "https", "wss":
+		base.Scheme = "wss"
+	case "http", "ws":
+		if !net.ParseIP(base.Hostname()).IsLoopback() {
+			return "", errors.New("ticket relay requires TLS")
+		}
+		base.Scheme = "ws"
+	default:
 		return "", errors.New("invalid ticket relay address")
 	}
 	address := base.JoinPath("connect", t.ID)

@@ -33,38 +33,63 @@ const (
 )
 
 type accountPeers struct {
-	mu   sync.Mutex
-	rows map[string]accountPeer
+	mu      sync.Mutex
+	active  map[string]accountPeer
+	pending map[string]accountPeer
 }
 
-func (p *accountPeers) snapshot() map[string]accountPeer {
+func (p *accountPeers) snapshot() (active, pending map[string]accountPeer) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return maps.Clone(p.rows)
+	return maps.Clone(p.active), maps.Clone(p.pending)
 }
 
-func (p *accountPeers) replace(id string, next accountPeer) {
+func (p *accountPeers) replaceNative(id string, next accountPeer) {
 	p.mu.Lock()
-	old, exists := p.rows[id]
-	p.rows[id] = next
+	old, pending := p.active[id], p.pending[id]
+	p.active[id] = next
+	delete(p.pending, id)
 	p.mu.Unlock()
-	if exists {
-		old.close()
-	}
+	old.close()
+	pending.close()
 }
 
-func (p *accountPeers) retire(expired map[string]accountPeer) {
+func (p *accountPeers) stage(id string, next accountPeer) {
 	p.mu.Lock()
-	for id, peer := range expired {
-		if p.rows[id].link != peer.link {
-			delete(expired, id)
-			continue
+	old := p.pending[id]
+	p.pending[id] = next
+	p.mu.Unlock()
+	old.close()
+}
+
+func (p *accountPeers) promote(id string, next accountPeer) bool {
+	p.mu.Lock()
+	if p.pending[id].link != next.link {
+		p.mu.Unlock()
+		return false
+	}
+	old := p.active[id]
+	delete(p.pending, id)
+	p.active[id] = next
+	p.mu.Unlock()
+	old.close()
+	return true
+}
+
+func (p *accountPeers) retire(match func(string, accountPeer, bool) bool) {
+	p.mu.Lock()
+	var retired []accountPeer
+	for phase, rows := range [2]map[string]accountPeer{p.active, p.pending} {
+		for id, peer := range rows {
+			if match(id, peer, phase == 1) {
+				delete(rows, id)
+				peer.link.stop()
+				retired = append(retired, peer)
+			}
 		}
-		delete(p.rows, id)
-		peer.link.stop()
 	}
 	p.mu.Unlock()
-	for _, peer := range expired {
+	for _, peer := range retired {
 		peer.close()
 	}
 }
@@ -85,26 +110,26 @@ func (p *accountPeers) retireConfirmed(dir string) {
 		if !strings.HasPrefix(entry.Name(), revokedPrefix) {
 			continue
 		}
-		for id, peer := range p.snapshot() {
-			if entry.Name() == revokedNotice(peer.owner, peer.computer, id, peer.generation) {
-				p.retire(map[string]accountPeer{id: peer})
-			}
-		}
+		p.retire(func(id string, peer accountPeer, _ bool) bool {
+			return entry.Name() == revokedNotice(peer.owner, peer.computer, id, peer.generation)
+		})
 		os.Remove(filepath.Join(dir, entry.Name()))
 	}
 }
 
 func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, changed <-chan struct{}) {
-	peers := &accountPeers{rows: make(map[string]accountPeer)}
+	peers := &accountPeers{active: make(map[string]accountPeer), pending: make(map[string]accountPeer)}
 	var done chan struct{}
 	var stop context.CancelFunc
 	var connected *sharingHost
+	var mobileReady, connectedMobile bool
+	var mobileProbeAt time.Time
 	defer func() {
 		if done != nil {
 			stop()
 			<-done
 		}
-		peers.retire(peers.snapshot())
+		peers.retire(func(string, accountPeer, bool) bool { return true })
 	}()
 	tick := time.NewTicker(accountPoll)
 	defer tick.Stop()
@@ -113,7 +138,7 @@ func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, 
 	backoff := time.Second
 	for ctx.Err() == nil {
 		peers.retireConfirmed(dir)
-		rows := peers.snapshot()
+		active, pending := peers.snapshot()
 		var v hostView
 		var saved sharingHost
 		err := load(filepath.Join(dir, "rcp-host.json"), &saved)
@@ -127,30 +152,43 @@ func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, 
 		if err == nil {
 			lastOK = now
 		}
-		for key, p := range rows {
-			_, attachErr := os.Stat(filepath.Join(p.dir, "attached"))
-			allowed := temporary || v.control != nil && p.owner == v.Owner && p.computer == v.control.ComputerID && slices.ContainsFunc(v.grants, func(d accountDevice) bool {
-				return d.ID == key && d.Generation == p.generation && d.ClientDeviceID == p.clientID
-			})
-			if allowed && p.link.active(ctx) == nil && !(now.After(p.expires) && errors.Is(attachErr, os.ErrNotExist)) {
-				delete(rows, key)
+		if !saved.Enabled || !saved.MobileEnabled {
+			mobileReady, mobileProbeAt = false, time.Time{}
+		} else if v.control != nil && !now.Before(mobileProbeAt) {
+			mobileReady = probeMobileBackend(ctx, endpoint)
+			mobileProbeAt = now.Add(10 * time.Second)
+		}
+		for _, rows := range [2]map[string]accountPeer{active, pending} {
+			for key, p := range rows {
+				allowed := temporary || v.control != nil && p.owner == v.Owner && p.computer == v.control.ComputerID && slices.ContainsFunc(v.grants, func(d accountDevice) bool {
+					return d.ID == key && d.Generation == p.generation && d.ClientDeviceID == p.clientID
+				})
+				if allowed && (p.mobile == nil || saved.MobileEnabled) && p.link.active(ctx) == nil && (now.Before(p.expires) || p.attached()) {
+					delete(rows, key)
+				}
 			}
 		}
-		peers.retire(rows)
-		if done != nil && !temporary && (v.control == nil || v.Owner != connected.Owner || v.control.ComputerID != connected.ComputerID || v.control.Token.AccessToken != connected.Token.AccessToken) {
+		peers.retire(func(id string, peer accountPeer, staged bool) bool {
+			if staged {
+				return pending[id].link == peer.link
+			}
+			return active[id].link == peer.link
+		})
+		if done != nil && !temporary && (v.control == nil || v.Owner != connected.Owner || v.control.ComputerID != connected.ComputerID || v.control.Token.AccessToken != connected.Token.AccessToken || mobileReady != connectedMobile) {
 			stop()
 		}
 		if done == nil && v.control != nil && !now.Before(retryAt) {
 			control, cancel := context.WithCancel(ctx)
 			stop = cancel
 			connected = v.control
+			connectedMobile = mobileReady
 			started = now
 			done = make(chan struct{})
-			go func(finished chan struct{}) {
+			go func(finished chan struct{}, allowMobile bool) {
 				defer close(finished)
 				defer cancel()
-				_ = accountPresence(control, ctx, dir, runtimeDir, endpoint, v, peers)
-			}(done)
+				_ = accountPresence(control, ctx, dir, runtimeDir, endpoint, v, peers, allowMobile)
+			}(done, mobileReady)
 		}
 		select {
 		case <-ctx.Done():
@@ -174,7 +212,7 @@ func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, 
 	}
 }
 
-func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint string, v hostView, peers *accountPeers) error {
+func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint string, v hostView, peers *accountPeers, allowMobile bool) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	state := v.control
@@ -188,12 +226,16 @@ func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint
 		RootLabel    string   `json:"rootLabel"`
 		Capabilities []string `json:"capabilities"`
 	}{state.ComputerID, "Dim", "computer", id, "Dim", []string{"dim.app-server.v4"}}
-	var registered struct {
+	if allowMobile {
+		reg.Capabilities = append(reg.Capabilities, "rcp.v2")
+	}
+	type endpointRegistration struct {
 		Endpoint struct {
 			ID        string `json:"id"`
 			AccountID string `json:"accountId"`
 		} `json:"endpoint"`
 	}
+	var registered endpointRegistration
 	if err := op.call(ctx, http.MethodPut, []string{"endpoints", id}, nil, reg, &registered); err != nil {
 		return err
 	}
@@ -277,24 +319,18 @@ func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint
 				continue
 			}
 			t := e.Ticket
-			rows := peers.snapshot()
+			active, pending := peers.snapshot()
+			current, replacing := active[t.AuthorizedClientID]
+			staged, waiting := pending[t.AuthorizedClientID]
 			code := ""
 			if t.ComputerID != state.ComputerID || t.AccountID != registered.Endpoint.AccountID || !validSegment(t.ID) || !time.Now().Before(t.ExpiresAt) {
 				code = "host_not_ready"
-			} else if old, exists := rows[t.AuthorizedClientID]; exists && old.ticket == t.ID {
+			} else if current.ticket == t.ID || staged.ticket == t.ID {
 				continue
-			} else if !exists && len(rows) >= maxAccountPeers {
+			} else if !replacing && !waiting && len(active)+len(pending) >= maxAccountPeers {
 				code = "host_not_ready"
-			} else if err := hostTicket(ctx, dir, t, nil); err != nil {
+			} else if err := prepareHostTicket(lifetime, ctx, dir, runtimeDir, endpoint, wd, v.Owner, t, allowMobile, readHostLogin, peers); err != nil {
 				code = "host_not_ready"
-			} else {
-				p, err := mountHostTicket(lifetime, ctx, dir, runtimeDir, endpoint, wd, t)
-				if err != nil {
-					code = "host_not_ready"
-				} else {
-					p.owner, p.computer = v.Owner, state.ComputerID
-					peers.replace(t.AuthorizedClientID, p)
-				}
 			}
 			if e.AwaitHostReady {
 				result := "ready"
@@ -313,6 +349,33 @@ func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint
 			}
 		}
 	}
+}
+
+func currentHostReceiver(ctx context.Context, dir, owner string, t accountTicket, login accountOwner) (accountReceiver, error) {
+	op := accountOperation{ComputerID: t.ComputerID, AuthorizedClientID: t.AuthorizedClientID, Generation: t.Generation, Ticket: &t}
+	v, err := hostSession(ctx, dir, []string{"host-receiver", owner}, &op, nil, login)
+	return v.receiver, err
+}
+
+func prepareHostTicket(lifetime, startup context.Context, dir, runtimeDir, endpoint, wd, owner string, t accountTicket, allowMobile bool, login accountOwner, peers *accountPeers) error {
+	receiver, err := currentHostReceiver(startup, dir, owner, t, login)
+	if err != nil {
+		return err
+	}
+	switch receiver {
+	case accountReceiverNative:
+		p, err := mountHostTicket(lifetime, startup, dir, runtimeDir, endpoint, wd, t)
+		if err == nil {
+			p.owner, p.computer = owner, t.ComputerID
+			peers.replaceNative(t.AuthorizedClientID, p)
+		}
+		return err
+	case accountReceiverMobile:
+		if allowMobile {
+			return mountMobileHostTicket(lifetime, startup, dir, endpoint, owner, t, login, peers)
+		}
+	}
+	return errors.New("account receiver is not available")
 }
 
 func mountHostTicket(ctx, startup context.Context, dir, runtimeDir, endpoint, wd string, t accountTicket) (accountPeer, error) {

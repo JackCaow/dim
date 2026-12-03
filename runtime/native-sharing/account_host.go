@@ -61,6 +61,7 @@ type sharingHost struct {
 	Version                                               int `json:"version"`
 	Owner, Issuer, Subject, Manager, ClientID, ComputerID string
 	Enabled                                               bool
+	MobileEnabled                                         bool `json:"mobileEnabled,omitempty"`
 	Scopes                                                []string
 	Token                                                 oauth2.Token
 	Pending                                               *oauth2.Token `json:"pending,omitempty"`
@@ -71,16 +72,18 @@ type authorizedDevice struct {
 	Generation string `json:"generation"`
 }
 type hostView struct {
-	control    *sharingHost
-	grants     []accountDevice
-	Changed    bool               `json:"changed,omitempty"`
-	Available  bool               `json:"available"`
-	Account    string             `json:"account,omitempty"`
-	Owner      string             `json:"owner,omitempty"`
-	Enabled    bool               `json:"enabled"`
-	Authorized bool               `json:"authorized"`
-	Devices    []authorizedDevice `json:"devices,omitempty"`
-	Invitation *accountInvitation `json:"invitation,omitempty"`
+	control       *sharingHost
+	grants        []accountDevice
+	receiver      accountReceiver
+	Changed       bool               `json:"changed,omitempty"`
+	Available     bool               `json:"available"`
+	Account       string             `json:"account,omitempty"`
+	Owner         string             `json:"owner,omitempty"`
+	Enabled       bool               `json:"enabled"`
+	MobileEnabled bool               `json:"mobileEnabled,omitempty"`
+	Authorized    bool               `json:"authorized"`
+	Devices       []authorizedDevice `json:"devices,omitempty"`
+	Invitation    *accountInvitation `json:"invitation,omitempty"`
 }
 
 type accountOwner func(context.Context, string, delegationRequest) (hostLogin, error)
@@ -192,11 +195,15 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		if credential == nil {
 			return view, errors.New("missing connection ticket")
 		}
+	case "host-receiver":
+		if credential == nil || credential.Ticket == nil || len(args) != 2 {
+			return view, errors.New("missing owner or connection ticket")
+		}
 	case "status", "control":
 		if len(args) != 1 {
 			return view, errors.New("invalid status request")
 		}
-	case "enable", "authorize", "disable", "devices", "invite":
+	case "enable", "authorize", "disable", "devices", "invite", "mobile-enable", "mobile-disable":
 		if len(args) != 2 {
 			return view, errors.New("missing account selection")
 		}
@@ -241,6 +248,7 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		return view, err
 	}
 	view.Enabled, view.Authorized = st.Enabled, st.ComputerID != "" && st.Token.RefreshToken != ""
+	view.MobileEnabled = st.MobileEnabled
 	if action == "status" || action == "control" && !view.Enabled {
 		return view, nil
 	}
@@ -269,6 +277,9 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 	}
 	if credential != nil && (!st.Enabled || credential.ComputerID != st.ComputerID) {
 		return view, errors.New("account sharing is disabled or the computer changed")
+	}
+	if action == "host-receiver" && args[1] != login.Owner {
+		return view, errors.New("the signed-in Dim account changed")
 	}
 	if action == "invite" && !st.Enabled {
 		view.Changed = true
@@ -325,6 +336,19 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 			if err == nil {
 				result.control = &st
 			}
+		} else if action == "host-receiver" {
+			key, keyErr := deviceExchangeKey(dir)
+			if keyErr != nil {
+				return result, keyErr
+			}
+			op.AuthorizedClientID, op.Generation = credential.AuthorizedClientID, credential.Generation
+			result.receiver, err = op.hostReceiver(ctx, key, *credential.Ticket)
+			if err == nil && result.receiver == accountReceiverMobile && !st.MobileEnabled {
+				err = errors.New("mobile account receiver is disabled")
+			}
+			if err == nil {
+				err = checkOwner()
+			}
 		} else if credential != nil {
 			op.AuthorizedClientID, op.Generation, op.Ticket = credential.AuthorizedClientID, credential.Generation, credential.Ticket
 			grant, issueErr := accountCredential(ctx, dir, op)
@@ -356,6 +380,17 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 
 func (st *sharingHost) apply(ctx context.Context, dir string, args []string, view hostView, op accountOperation, revokeOperationID string, checkOwner func() error) (hostView, error) {
 	action := op.Action
+	if action == "mobile-enable" || action == "mobile-disable" {
+		if action == "mobile-enable" && !st.Enabled {
+			return view, errors.New("enable account sharing before enabling mobile sharing")
+		}
+		if err := checkOwner(); err != nil {
+			return hostView{}, err
+		}
+		st.MobileEnabled = action == "mobile-enable"
+		view.MobileEnabled = st.MobileEnabled
+		return view, writeJSON(filepath.Join(dir, "rcp-host.json"), st, replaceDurably)
+	}
 	if action == "authorize" || action == "enable" {
 		if st.ComputerID == "" {
 			registered, err := op.register(ctx, dir)

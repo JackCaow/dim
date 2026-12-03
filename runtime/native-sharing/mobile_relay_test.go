@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,8 +26,27 @@ const mobileFixtureKey = "a19dde73038ab80466273b48977b2dad48cb17b79e2b02c7500a17
 const mobileFixturePing = "0000000c000102030405060708090a0b583de33ae8025d8a06855837767ebf5d4e3e99c5108339fe409d80c955b58961cfa47f0c81146363010cf0cdec3b24eeb8a4a549d11e24d3d2e789ecf1a009fa666c0d1a8c4c3f20"
 const mobileFixturePair = `{"jsonrpc":"2.0","id":0,"method":"rcp.pair","params":{"publicKey":"D6poTtKIZ7l/Smot7l34zpdOdrcBjj8iocTPJnhXDyA=","capabilities":["input_accepted_v1","host_message_chunks_v1"]}}`
 
+func TestAccountRelayAddressUsesTicketScheme(t *testing.T) {
+	for _, test := range []struct {
+		address string
+		want    string
+	}{
+		{"https://relay.example.test/base", "wss://relay.example.test/base/connect/ticket?role=daemon&ticket=ticket"},
+		{"wss://relay.example.test", "wss://relay.example.test/connect/ticket?role=daemon&ticket=ticket"},
+		{"http://127.0.0.1:8080", "ws://127.0.0.1:8080/connect/ticket?role=daemon&ticket=ticket"},
+		{"http://relay.example.test", ""},
+		{"https://relay.example.test/base?query=1", ""},
+		{"https://user:password@relay.example.test", ""},
+	} {
+		got, err := (accountTicket{ID: "ticket", Relay: test.address}).relayAddress("daemon")
+		if got != test.want || (err == nil) != (test.want != "") {
+			t.Errorf("relay address %q: %q, %v", test.address, got, err)
+		}
+	}
+}
+
 func TestMobileRelayTicketHandshake(t *testing.T) {
-	for _, name := range []string{"paired", "other key", "invalid encryption", "revoked", "incompatible App Server"} {
+	for _, name := range []string{"paired", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -87,7 +107,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				}
 				return string(plaintext)
 			}
-			var checked, opened atomic.Int32
+			var checked, opened, promoted atomic.Int32
 			closed := make(chan error, 1)
 			backendClosed := make(chan error, 1)
 			go func() {
@@ -97,12 +117,15 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						return errors.New("grant no longer current")
 					}
 					return nil
-				}, func(context.Context) (net.Conn, error) {
+				}, func(context.Context) (io.ReadWriteCloser, error) {
 					opened.Add(1)
 					// Each mount starts its own local App Server connection.
 					local, app := net.Pipe()
 					go mobileFixtureBackend(t, app, name, backendClosed)
 					return local, nil
+				}, func() bool {
+					promoted.Add(1)
+					return true
 				})
 			}()
 
@@ -131,6 +154,10 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				ping := mobileHex(t, mobileFixturePing)
 				if name == "invalid encryption" {
 					ping[len(ping)-1] ^= 1
+				}
+				if name == "non-ping first request" {
+					prefix := []byte{0, 0, 0, 12, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 0, 0}
+					ping = key.Seal(prefix, prefix[4:], []byte(`{"jsonrpc":"2.0","id":3,"method":"session.send_input","params":{}}`), nil)
 				}
 				if err := ws.WriteMessage(websocket.BinaryMessage, ping); err != nil {
 					t.Fatal(err)
@@ -179,7 +206,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			case "revoked":
 				wantChecked = 1
 			}
-			if checked.Load() != wantChecked || opened.Load() != wantOpened {
+			if checked.Load() != wantChecked || opened.Load() != wantOpened || (promoted.Load() == 1) != (name == "paired") {
 				t.Fatal("unexpected grant or App Server access")
 			}
 			if wantOpened != 0 {

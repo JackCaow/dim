@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -40,6 +41,10 @@ func (f *accountFixture) manager() http.Handler {
 		json.NewEncoder(w).Encode(v)
 	}
 	mux.HandleFunc("PUT /v1/remote/endpoints/{endpoint}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("endpoint") != "native-host" {
+			http.Error(w, "only one computer endpoint may be registered", http.StatusBadRequest)
+			return
+		}
 		reply(w, map[string]any{"endpoint": map[string]string{"id": r.PathValue("endpoint"), "accountId": fixtureManagerAccount}})
 	})
 	mux.HandleFunc("GET /v1/remote/daemon/control", func(w http.ResponseWriter, r *http.Request) {
@@ -50,10 +55,11 @@ func (f *accountFixture) manager() http.Handler {
 		}
 		defer ws.Close()
 		var hello struct {
-			Type, DeviceID string
-			Endpoints      []string
+			Type, DeviceID          string
+			Endpoints               []string
+			SupportedClientPolicies []string
 		}
-		if ws.ReadJSON(&hello) != nil || hello.Type != "daemon.hello" || hello.DeviceID != f.host.ID || len(hello.Endpoints) != 1 {
+		if ws.ReadJSON(&hello) != nil || hello.Type != "daemon.hello" || hello.DeviceID != f.host.ID || !slices.Equal(hello.Endpoints, []string{"native-host"}) || len(hello.SupportedClientPolicies) != 0 {
 			return
 		}
 		f.mu.Lock()
@@ -106,6 +112,19 @@ func (f *accountFixture) manager() http.Handler {
 		defer f.mu.Unlock()
 		reply(w, map[string]any{"authorization": f.clients[r.URL.Query().Get("clientDeviceId")]})
 	})
+	mux.HandleFunc("POST /fixture/re-pair/{installation}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		installation := r.PathValue("installation")
+		client, ok := f.clients[installation]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		client.Generation = rand.Text()
+		f.clients[installation] = client
+		reply(w, client)
+	})
 	mux.HandleFunc("DELETE /v1/remote/devices/{id}/authorization", func(w http.ResponseWriter, r *http.Request) {
 		var req struct{ ClientDeviceID, ExpectedGeneration, OperationID string }
 		if json.NewDecoder(r.Body).Decode(&req) != nil || req.OperationID == "" {
@@ -130,8 +149,8 @@ func (f *accountFixture) manager() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/remote/connections", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			ComputerID, ClientDeviceID string
-			ClientPublicKey            []byte
+			ComputerID, ClientDeviceID, RequestedClientPolicy string
+			ClientPublicKey                                   []byte
 		}
 		if json.NewDecoder(r.Body).Decode(&req) != nil {
 			w.WriteHeader(400)
@@ -139,12 +158,15 @@ func (f *accountFixture) manager() http.Handler {
 		}
 		f.mu.Lock()
 		c, ok := f.clients[req.ClientDeviceID]
-		if !ok || req.ComputerID != f.host.ID || installationID(req.ClientPublicKey) != c.ClientDeviceID {
+		if !ok || req.ComputerID != f.host.ID {
 			f.mu.Unlock()
 			w.WriteHeader(403)
 			return
 		}
 		ticket := accountTicket{ID: rand.Text(), ComputerID: f.host.ID, AccountID: fixtureManagerAccount, AuthorizedClientID: c.ID, Generation: c.Generation, ClientDeviceID: c.ClientDeviceID, HostKey: f.host.HostKey, ClientKey: req.ClientPublicKey, ExpiresAt: time.Now().Add(8 * time.Second), Relay: f.relay}
+		if req.RequestedClientPolicy != "" {
+			ticket.ClientPolicy, _ = json.Marshal(map[string]string{"name": req.RequestedClientPolicy, "issuer": "https://example.test", "subject": fixtureManagerAccount})
+		}
 		if _, err := os.Stat(filepath.Join(f.root, "other-ticket-account")); err == nil {
 			ticket.AccountID = "other"
 		}
@@ -276,10 +298,11 @@ func TestAccountDeviceLifecycle(t *testing.T) {
 	die(os.WriteFile(filepath.Join(bin, "dimcode"), []byte("#!/bin/sh\nif [ \"$1\" = sharing-account-owner ]; then cat \"$2/fixture-login.json\"; else exec \"$(dirname \"$0\")/dim-ui\" \"$@\"; fi\n"), 0700))
 	relay := pairedRelay(root)
 	defer relay.Close()
-	f := accountFixture{root: root, clients: map[string]accountDevice{}, results: map[string]chan bool{}, relay: "ws" + strings.TrimPrefix(relay.URL, "http")}
-	manager := httptest.NewServer(f.manager())
+	f := accountFixture{root: root, clients: map[string]accountDevice{}, results: map[string]chan bool{}, relay: relay.URL}
+	manager := httptest.NewUnstartedServer(f.manager())
 	defer manager.Close()
-	login := hostLogin{Owner: "fixture/1", Display: "Fixture", Available: true, Issuer: manager.URL, Manager: manager.URL, Subject: "fixture", Host: &hostClient{"fixture", []string{"openid"}}}
+	managerURL := "http://" + manager.Listener.Addr().String()
+	login := hostLogin{Owner: "fixture/1", Display: "Fixture", Available: true, Issuer: managerURL, Manager: managerURL, Subject: "fixture", Host: &hostClient{"fixture", []string{"openid"}}}
 	token := oauth2.Token{AccessToken: "local-test", TokenType: "Bearer", RefreshToken: "local-test", Expiry: time.Now().Add(time.Hour)}
 	for _, name := range []string{"host", "first", "second", "third"} {
 		h := filepath.Join(root, name)
@@ -292,18 +315,22 @@ func TestAccountDeviceLifecycle(t *testing.T) {
 		die(err)
 		if name == "host" {
 			f.host = accountComputer{ID: "host", Name: name, HostKey: key.PublicKey().Bytes()}
-			die(save(filepath.Join(dir, "rcp-host.json"), sharingHost{Version: 1, Owner: login.Owner, Issuer: login.Issuer, Subject: login.Subject, Manager: manager.URL, ClientID: login.Host.ClientID, ComputerID: name, Enabled: true, Scopes: login.Host.Scopes, Token: token}))
+			die(save(filepath.Join(dir, "rcp-host.json"), sharingHost{Version: 1, Owner: login.Owner, Issuer: login.Issuer, Subject: login.Subject, Manager: managerURL, ClientID: login.Host.ClientID, ComputerID: name, Enabled: true, Scopes: login.Host.Scopes, Token: token}))
 		} else {
 			id := installationID(key.PublicKey().Bytes())
 			f.clients[id] = accountDevice{ID: name, DeviceID: "host", ClientDeviceID: id, ClientDeviceName: name, Generation: rand.Text()}
-			die(save(filepath.Join(dir, "rcp-controller.json"), controllerGrant{Scopes: []string{"read"}, Version: 1, Account: accountPrincipal{login.Issuer, login.Subject, "fixture", 1}, ClientID: "fixture", Manager: manager.URL, Token: token}))
+			die(save(filepath.Join(dir, "rcp-controller.json"), controllerGrant{Scopes: []string{"read"}, Version: 1, Account: accountPrincipal{login.Issuer, login.Subject, "fixture", 1}, ClientID: "fixture", Manager: managerURL, Token: token}))
 		}
 	}
+	for id, platform := range map[string]string{"android": "android", "ios": "ios", "no-platform": "", "unsupported": "web"} {
+		f.clients["installation-"+id] = accountDevice{ID: id, DeviceID: "host", ClientDeviceID: "installation-" + id, ClientDeviceName: id, Generation: rand.Text(), Platform: platform}
+	}
+	manager.Start()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "node", "--test", "--test-name-pattern=account device lifecycle", "scripts/native-sharing-flow.mjs")
 	cmd.Dir = "../.."
-	cmd.Env = append(os.Environ(), "DIM_TEST_RCP_HOMES="+root, "DIM_SHARING_TEST_CLI="+filepath.Join(bin, "dim-ui"))
+	cmd.Env = append(os.Environ(), "DIM_TEST_RCP_HOMES="+root, "DIM_SHARING_TEST_CLI="+filepath.Join(bin, "dim-ui"), "DIM_TEST_RCP_MANAGER="+manager.URL)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	die(cmd.Run())
 }

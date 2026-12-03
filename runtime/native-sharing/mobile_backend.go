@@ -5,19 +5,70 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
+	"io"
+	"os/exec"
+	"sync"
+	"time"
 )
 
 const mobileBackendVersion = 4
 
 type mobileBackend struct {
-	conn   net.Conn
+	conn   io.ReadWriteCloser
 	frames *bufio.Scanner
+}
+
+type mobileBackendPipe struct {
+	io.ReadCloser
+	io.WriteCloser
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (p *mobileBackendPipe) Close() error {
+	p.once.Do(func() {
+		p.cancel()
+		p.WriteCloser.Close()
+		p.ReadCloser.Close()
+		_ = p.cmd.Wait()
+	})
+	return nil
+}
+
+func mobileBackendDialer(lifetime context.Context, endpoint string) func(context.Context) (io.ReadWriteCloser, error) {
+	return func(ctx context.Context) (io.ReadWriteCloser, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		run, cancel := context.WithCancel(lifetime)
+		cmd := exec.CommandContext(run, sibling("dim-terminal-transport"), "mobile-app-server", endpoint)
+		input, err := cmd.StdinPipe()
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		output, err := cmd.StdoutPipe()
+		if err != nil {
+			cancel()
+			input.Close()
+			return nil, err
+		}
+		cmd.Cancel = input.Close
+		cmd.WaitDelay = time.Second
+		if err := cmd.Start(); err != nil {
+			cancel()
+			input.Close()
+			output.Close()
+			return nil, err
+		}
+		return &mobileBackendPipe{ReadCloser: output, WriteCloser: input, cmd: cmd, cancel: cancel}, nil
+	}
 }
 
 // openMobileBackend opens one local NDJSON connection for this authenticated RCP peer.
 // Only a host-created hello is sent here. Mobile requests never enter the local connection.
-func openMobileBackend(ctx context.Context, dial func(context.Context) (net.Conn, error)) (*mobileBackend, error) {
+func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadWriteCloser, error)) (*mobileBackend, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

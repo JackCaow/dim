@@ -14,7 +14,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"net"
+	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -27,9 +28,10 @@ const (
 )
 
 type mobileRelay struct {
-	ticket accountTicket
-	socket *websocket.Conn
-	key    cipher.AEAD
+	ticket   accountTicket
+	socket   *websocket.Conn
+	key      cipher.AEAD
+	attached atomic.Bool
 }
 
 // The relay dial precedes Manager readiness. Mounting the relay does not attach a business connection.
@@ -40,13 +42,9 @@ func mountMobileRelay(ctx context.Context, ticket accountTicket, key *ecdh.Priva
 	if !bytes.Equal(ticket.HostKey, key.PublicKey().Bytes()) {
 		return nil, errors.New("ticket belongs to another computer")
 	}
-	peer, err := ecdh.X25519().NewPublicKey(ticket.ClientKey)
+	secret, err := accountTicketSecret(key, ticket.ClientKey)
 	if err != nil {
-		return nil, errors.New("invalid mobile ticket public key")
-	}
-	secret, err := key.ECDH(peer)
-	if err != nil {
-		return nil, errors.New("invalid mobile ticket public key")
+		return nil, err
 	}
 	material, err := hkdf.Key(sha256.New, secret, []byte(ticket.ID), "dim-rcp-v1", 32)
 	clear(secret)
@@ -134,7 +132,7 @@ func (r *mobileRelay) pair(data []byte) error {
 
 // The backend connection stays live until the relay closes. It opens only after the ticket's
 // peer proves key possession and the host rechecks the current grant.
-func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context) error, dialBackend func(context.Context) (net.Conn, error)) error {
+func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context) error, dialBackend func(context.Context) (io.ReadWriteCloser, error), promote func() bool) error {
 	defer r.socket.Close()
 	stop := context.AfterFunc(ctx, func() { r.socket.Close() })
 	defer stop()
@@ -171,7 +169,11 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		if err != nil {
 			return err
 		}
-		if backend == nil {
+		firstPing := backend == nil
+		if firstPing {
+			if request.Method != "rcp.ping" {
+				return errors.New("expected an authenticated mobile ping before business requests")
+			}
 			deadline := time.Now().Add(accountCheckTimeout)
 			if deadline.After(r.ticket.ExpiresAt) {
 				deadline = r.ticket.ExpiresAt
@@ -215,6 +217,12 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		if err := r.write(reply); err != nil {
 			return err
 		}
+		if firstPing {
+			r.attached.Store(true)
+			if !promote() {
+				return errors.New("mobile ticket was replaced before becoming active")
+			}
+		}
 	}
 }
 
@@ -238,7 +246,11 @@ func (r *mobileRelay) write(response mobileResponse) error {
 		return err
 	}
 	frame = r.key.Seal(frame, nonce, plaintext, nil)
-	if err := r.socket.SetWriteDeadline(time.Now().Add(mobileWriteWait)); err != nil {
+	deadline := time.Now().Add(mobileWriteWait)
+	if !r.attached.Load() && r.ticket.ExpiresAt.Before(deadline) {
+		deadline = r.ticket.ExpiresAt
+	}
+	if err := r.socket.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
 	return r.socket.WriteMessage(websocket.BinaryMessage, frame)
