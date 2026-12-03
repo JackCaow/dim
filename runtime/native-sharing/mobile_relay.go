@@ -42,7 +42,7 @@ type mobileRelay struct {
 	paired         bool
 	pairedInput    bool
 	historyTokens  mobileHistoryTokens
-	pairedHistory  bool
+	pairedReads    mobileReadCapabilities
 }
 
 // The relay dial precedes Manager readiness. Mounting the relay does not attach a business connection.
@@ -147,7 +147,11 @@ func (r *mobileRelay) pair(data []byte) error {
 		r.paired = true
 		r.pairedInput = r.input != nil && slices.Contains(params.Capabilities, mobileInputCapability) &&
 			(r.ticket.ClientPolicy == nil || slices.Contains(params.Capabilities, mobileIOSExecutionCapability))
-		r.pairedHistory = r.inputAuthorize != nil && slices.Contains(params.Capabilities, mobileHistoryResumeCapability)
+		r.pairedReads = mobileReadCapabilities{
+			history:        r.inputAuthorize != nil && slices.Contains(params.Capabilities, mobileHistoryResumeCapability),
+			groupWorktrees: slices.Contains(params.Capabilities, mobileWorktreeGroupCapability),
+			mergeCatalog:   slices.Contains(params.Capabilities, mobileCatalogMergeCapability),
+		}
 	}
 	result := struct {
 		OK           bool     `json:"ok"`
@@ -159,9 +163,7 @@ func (r *mobileRelay) pair(data []byte) error {
 			result.Capabilities = append(result.Capabilities, mobileIOSExecutionCapability)
 		}
 	}
-	if r.pairedHistory {
-		result.Capabilities = append(result.Capabilities, mobileHistoryResumeCapability)
-	}
+	result.Capabilities = r.pairedReads.appendTo(result.Capabilities)
 	return r.write(mobileResponse{Version: "2.0", ID: request.ID, Result: result}, r.ticket.ExpiresAt)
 }
 
@@ -253,8 +255,12 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		if r.pairedInput && backend.mobileInput && (checkPolicy == nil || backend.iosInput) {
 			input = r.input
 		}
-		history := r.pairedHistory && backend.mobileHistoryForward
-		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil, history)}
+		reads := mobileReadCapabilities{
+			history:        r.pairedReads.history && backend.mobileHistoryForward,
+			groupWorktrees: r.pairedReads.groupWorktrees && backend.mobileWorktreeCatalog,
+			mergeCatalog:   r.pairedReads.mergeCatalog && backend.mobileRead,
+		}
+		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil, reads)}
 		if err := confirm(func() error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -280,7 +286,7 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		}); err != nil {
 			return err
 		}
-		return r.serveBusiness(ctx, backend, backendFrames, backendClosed, checkPolicy, eligibility, input, history)
+		return r.serveBusiness(ctx, backend, backendFrames, backendClosed, checkPolicy, eligibility, input, reads)
 	}
 }
 

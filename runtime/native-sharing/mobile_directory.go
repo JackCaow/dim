@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -23,10 +24,13 @@ const (
 type mobileReadRPC func(ctx context.Context, method string, params, result any) error
 
 type mobileDirectory struct {
-	call        mobileReadRPC
-	workspace   map[string]string
-	cursors     map[string]mobileCatalogCursor
-	cursorOrder []string
+	call           mobileReadRPC
+	workspace      map[string]string
+	cursors        map[string]mobileCatalogCursor
+	cursorOrder    []string
+	groupWorktrees bool
+	mergeCatalog   bool
+	worktrees      *mobileWorktreeIndex
 }
 
 // Native catalog cursors can encode paths and other owner-only state. A token
@@ -40,20 +44,23 @@ type mobileCatalogScope struct {
 }
 
 type mobileCatalogCursor struct {
-	native  string
-	scope   mobileCatalogScope
-	expires time.Time
+	native        string
+	scope         mobileCatalogScope
+	expires       time.Time
+	worktrees     *mobileWorktreeIndex
+	workspaceRows []mobileWorkspaceItem
 }
 
-func (d *mobileDirectory) nativeCursor(token string, scope mobileCatalogScope) (string, error) {
+func (d *mobileDirectory) cursor(token string, scope mobileCatalogScope) (mobileCatalogCursor, error) {
 	if token == "" {
-		return "", nil
+		return mobileCatalogCursor{}, nil
 	}
 	cursor, known := d.cursors[token]
-	if !known || cursor.scope != scope || !time.Now().Before(cursor.expires) {
-		return "", errMobileDirectoryParams
+	if !known || cursor.scope != scope || !time.Now().Before(cursor.expires) ||
+		(cursor.worktrees != nil && cursor.worktrees != d.worktrees) {
+		return mobileCatalogCursor{}, errMobileDirectoryParams
 	}
-	return cursor.native, nil
+	return cursor, nil
 }
 
 func (d *mobileDirectory) continuationError(token string, err error) error {
@@ -65,8 +72,8 @@ func (d *mobileDirectory) continuationError(token string, err error) error {
 	return errMobileDirectoryParams
 }
 
-func (d *mobileDirectory) mobileCursor(native string, scope mobileCatalogScope) string {
-	if native == "" {
+func (d *mobileDirectory) mobileCursor(cursor mobileCatalogCursor) string {
+	if cursor.native == "" && len(cursor.workspaceRows) == 0 {
 		return ""
 	}
 	if d.cursors == nil {
@@ -77,7 +84,8 @@ func (d *mobileDirectory) mobileCursor(native string, scope mobileCatalogScope) 
 		d.cursorOrder = d.cursorOrder[1:]
 	}
 	token := rand.Text()
-	d.cursors[token] = mobileCatalogCursor{native: native, scope: scope, expires: time.Now().Add(mobileCatalogCursorTTL)}
+	cursor.expires = time.Now().Add(mobileCatalogCursorTTL)
+	d.cursors[token] = cursor
 	d.cursorOrder = append(d.cursorOrder, token)
 	return token
 }
@@ -130,10 +138,19 @@ type mobileSessionListParams struct {
 
 type v4CatalogParams struct {
 	mobileCatalogWindow
-	Cwd             string   `json:"cwd,omitempty"`
-	SessionIDs      []string `json:"sessionIds,omitempty"`
-	WithACPSessions bool     `json:"withAcpSessions"`
-	WithAutomation  bool     `json:"withAutomationSessions"`
+	Cwd             v4CatalogCwds `json:"cwd,omitempty"`
+	SessionIDs      []string      `json:"sessionIds,omitempty"`
+	WithACPSessions bool          `json:"withAcpSessions"`
+	WithAutomation  bool          `json:"withAutomationSessions"`
+}
+
+type v4CatalogCwds []string
+
+func (cwd v4CatalogCwds) MarshalJSON() ([]byte, error) {
+	if len(cwd) == 1 {
+		return json.Marshal(cwd[0])
+	}
+	return json.Marshal([]string(cwd))
 }
 
 type v4CatalogPage struct {
@@ -144,6 +161,7 @@ type v4CatalogPage struct {
 type v4CatalogRow struct {
 	ID        string  `json:"sessionId"`
 	Cwd       string  `json:"cwd"`
+	SourceCwd string  `json:"sourceCwd"`
 	Title     string  `json:"title"`
 	Created   *uint64 `json:"createdAt"`
 	Updated   *uint64 `json:"updatedAt"`
@@ -162,18 +180,20 @@ type mobileSessionList struct {
 }
 
 type mobileSessionItem struct {
-	ID                 string `json:"id"`
-	Title              string `json:"title"`
-	Created            string `json:"createdAt"`
-	Updated            string `json:"updatedAt"`
-	Activity           string `json:"activityAt"`
-	Lifecycle          string `json:"lifecycle"`
-	Execution          string `json:"executionStatus"`
-	PendingInteraction bool   `json:"pendingInteraction,omitempty"`
-	RootHash           string `json:"workspaceRootHash"`
-	RootLabel          string `json:"rootLabel"`
-	Source             string `json:"source,omitempty"`
-	Preview            string `json:"preview,omitempty"`
+	ID                 string                 `json:"id"`
+	Title              string                 `json:"title"`
+	Created            string                 `json:"createdAt"`
+	Updated            string                 `json:"updatedAt"`
+	Activity           string                 `json:"activityAt"`
+	Lifecycle          string                 `json:"lifecycle"`
+	Execution          string                 `json:"executionStatus"`
+	PendingInteraction bool                   `json:"pendingInteraction,omitempty"`
+	RootHash           string                 `json:"workspaceRootHash"`
+	RootLabel          string                 `json:"rootLabel"`
+	ProjectLabel       string                 `json:"projectLabel,omitempty"`
+	Worktree           *mobileSessionWorktree `json:"worktree,omitempty"`
+	Source             string                 `json:"source,omitempty"`
+	Preview            string                 `json:"preview,omitempty"`
 }
 
 func (d *mobileDirectory) workspaceList(ctx context.Context, raw json.RawMessage) (mobileWorkspaceList, error) {
@@ -186,19 +206,26 @@ func (d *mobileDirectory) workspaceList(ctx context.Context, raw json.RawMessage
 		return mobileWorkspaceList{}, err
 	}
 	scope := mobileCatalogScope{workspace: true, excludeACP: params.ExcludeACP, includeACPVisibility: params.IncludeACPVisibility, limit: window.Limit}
-	window.Cursor, err = d.nativeCursor(params.Cursor, scope)
+	cursor, err := d.cursor(params.Cursor, scope)
 	if err != nil {
 		return mobileWorkspaceList{}, err
 	}
+	paged := params.Limit != nil || params.Cursor != "" || d.mergeCatalog
+	if d.groupWorktrees {
+		return d.groupedWorkspaceList(ctx, params, scope, cursor, paged)
+	}
+	window.Cursor = cursor.native
 	page, err := d.workspaces(ctx, window)
 	if err != nil {
 		return mobileWorkspaceList{}, d.continuationError(params.Cursor, err)
 	}
-	paged := params.Limit != nil || params.Cursor != ""
 	if page.NextCursor != "" && !paged {
 		return mobileWorkspaceList{}, errMobileDirectoryIncomplete
 	}
-	output := mobileWorkspaceList{Workspaces: make([]mobileWorkspaceItem, 0, len(page.Workspaces)), NextCursor: d.mobileCursor(page.NextCursor, scope)}
+	output := mobileWorkspaceList{
+		Workspaces: make([]mobileWorkspaceItem, 0, len(page.Workspaces)),
+		NextCursor: d.mobileCursor(mobileCatalogCursor{native: page.NextCursor, scope: scope}),
+	}
 	if paged {
 		hasMore := page.NextCursor != ""
 		output.HasMore = &hasMore
@@ -219,6 +246,21 @@ func (d *mobileDirectory) workspaceList(ctx context.Context, raw json.RawMessage
 }
 
 func (d *mobileDirectory) workspaces(ctx context.Context, window mobileCatalogWindow) (v4WorkspacePage, error) {
+	page, err := d.readWorkspaces(ctx, window)
+	if err != nil {
+		return v4WorkspacePage{}, err
+	}
+	if d.workspace == nil || (window.Cursor == "" && page.NextCursor == "" && !d.groupWorktrees) {
+		d.workspace = make(map[string]string, len(page.Workspaces))
+	}
+	for _, item := range page.Workspaces {
+		key, _ := mobileWorkspaceIdentity(item.Cwd)
+		d.workspace[key] = item.Cwd
+	}
+	return page, nil
+}
+
+func (d *mobileDirectory) readWorkspaces(ctx context.Context, window mobileCatalogWindow) (v4WorkspacePage, error) {
 	var page v4WorkspacePage
 	if err := d.call(ctx, "session.workspace.summaries", window, &page); err != nil {
 		return v4WorkspacePage{}, err
@@ -226,23 +268,15 @@ func (d *mobileDirectory) workspaces(ctx context.Context, window mobileCatalogWi
 	if page.Workspaces == nil || page.NextCursor != "" && window.Cursor == page.NextCursor {
 		return v4WorkspacePage{}, errMobileDirectoryIncomplete
 	}
-	nextKnown := make(map[string]string, len(page.Workspaces))
+	seen := make(map[string]bool, len(page.Workspaces))
 	for _, item := range page.Workspaces {
 		if item.NonACPSessionCount == nil || *item.NonACPSessionCount < 0 || !filepath.IsAbs(item.Cwd) || strings.IndexByte(item.Cwd, 0) >= 0 {
 			return v4WorkspacePage{}, errMobileDirectoryIncomplete
 		}
-		key, _ := mobileWorkspaceIdentity(item.Cwd)
-		if _, duplicate := nextKnown[key]; duplicate {
+		if seen[item.Cwd] {
 			return v4WorkspacePage{}, errMobileDirectoryIncomplete
 		}
-		nextKnown[key] = item.Cwd
-	}
-	if window.Cursor == "" || d.workspace == nil {
-		d.workspace = nextKnown
-	} else {
-		for key, cwd := range nextKnown {
-			d.workspace[key] = cwd
-		}
+		seen[item.Cwd] = true
 	}
 	return page, nil
 }
@@ -261,32 +295,40 @@ func (d *mobileDirectory) sessionList(ctx context.Context, raw json.RawMessage) 
 		if err := json.Unmarshal(params.RootHash, &rootHash); err != nil {
 			return mobileSessionList{}, errMobileDirectoryParams
 		}
-		if decoded, err := hex.DecodeString(rootHash); err != nil || len(decoded) != sha256.Size || strings.ToLower(rootHash) != rootHash {
+		if !validMobileWorkspaceHash(rootHash) {
 			return mobileSessionList{}, errMobileDirectoryParams
 		}
 	}
 	excludeACP := params.ExcludeACP != nil && *params.ExcludeACP
 	scope := mobileCatalogScope{rootHash: rootHash, excludeACP: excludeACP, limit: window.Limit}
-	window.Cursor, err = d.nativeCursor(params.Cursor, scope)
+	cursor, err := d.cursor(params.Cursor, scope)
+	if err != nil {
+		return mobileSessionList{}, err
+	}
+	window.Cursor = cursor.native
+	worktrees, err := d.worktreeView(ctx)
 	if err != nil {
 		return mobileSessionList{}, err
 	}
 	var cwd string
+	var directories v4CatalogCwds
 	if rootHash != "" {
 		cwd = d.workspace[rootHash]
 		if cwd == "" {
 			return mobileSessionList{}, errMobileWorkspaceRefresh
 		}
+		directories = worktrees.catalogDirectories(cwd)
 	}
 	query := v4CatalogParams{
-		mobileCatalogWindow: window, Cwd: cwd, WithACPSessions: !excludeACP, WithAutomation: true,
+		mobileCatalogWindow: window, Cwd: directories, WithACPSessions: !excludeACP, WithAutomation: true,
 	}
 	page, err := d.sessions(ctx, query)
 	if err != nil {
 		return mobileSessionList{}, d.continuationError(params.Cursor, err)
 	}
-	paged := params.ExcludeACP != nil || rootHash != "" || params.Cursor != "" || params.Limit != nil
-	if page.NextCursor != "" && !paged {
+	explicitPage := params.Cursor != "" || params.Limit != nil
+	paged := d.mergeCatalog || explicitPage || params.ExcludeACP != nil || rootHash != ""
+	if page.NextCursor != "" && !d.mergeCatalog && !explicitPage {
 		return mobileSessionList{}, errMobileDirectoryIncomplete
 	}
 	output := mobileSessionList{Sessions: make([]mobileSessionItem, 0, len(page.Sessions))}
@@ -295,13 +337,16 @@ func (d *mobileDirectory) sessionList(ctx context.Context, raw json.RawMessage) 
 		output.HasMore = &hasMore
 	}
 	for _, row := range page.Sessions {
-		item, err := row.mobile()
+		item, err := row.mobile(worktrees)
 		if err != nil {
 			return mobileSessionList{}, err
 		}
+		if cwd != "" && row.Cwd != cwd && (item.Worktree == nil || item.Worktree.ParentWorkspaceRootHash != rootHash) {
+			return mobileSessionList{}, errMobileDirectoryIncomplete
+		}
 		output.Sessions = append(output.Sessions, item)
 	}
-	output.NextCursor = d.mobileCursor(page.NextCursor, scope)
+	output.NextCursor = d.mobileCursor(mobileCatalogCursor{native: page.NextCursor, scope: scope, worktrees: worktrees})
 	return output, nil
 }
 
@@ -316,7 +361,7 @@ func (d *mobileDirectory) sessions(ctx context.Context, query v4CatalogParams) (
 	return page, nil
 }
 
-func (row v4CatalogRow) mobile() (mobileSessionItem, error) {
+func (row v4CatalogRow) mobile(worktrees *mobileWorktreeIndex) (mobileSessionItem, error) {
 	if row.ID == "" || !filepath.IsAbs(row.Cwd) || strings.IndexByte(row.Cwd, 0) >= 0 || row.Closed == nil || *row.Closed || row.Running == nil ||
 		row.Created == nil || row.Updated == nil || *row.Created > 253402300799999 || *row.Updated > 253402300799999 ||
 		row.Approvals == nil || row.Questions == nil || *row.Approvals < 0 || *row.Questions < 0 {
@@ -344,11 +389,20 @@ func (row v4CatalogRow) mobile() (mobileSessionItem, error) {
 	}
 	hash, label := mobileWorkspaceIdentity(row.Cwd)
 	updated := mobileDate(*row.Updated)
-	return mobileSessionItem{
+	item := mobileSessionItem{
 		ID: row.ID, Title: title, Created: mobileDate(*row.Created), Updated: updated, Activity: updated,
 		Lifecycle: "active", Execution: execution, PendingInteraction: execution == "waiting_permission" || execution == "waiting_user",
 		RootHash: hash, RootLabel: label, Source: source, Preview: row.Preview,
-	}, nil
+	}
+	if worktrees != nil {
+		if tree, found := worktrees.byRoot[row.Cwd]; found &&
+			(row.SourceCwd == tree.source || (row.SourceCwd == "" && slices.Contains(tree.sessions, row.ID))) {
+			parent, label := mobileWorkspaceIdentity(tree.parent)
+			item.Worktree = &mobileSessionWorktree{ParentWorkspaceRootHash: parent, Branch: tree.branch, WorkspaceID: hash}
+			item.ProjectLabel = label
+		}
+	}
+	return item, nil
 }
 
 var (
@@ -397,6 +451,11 @@ func mobileWorkspaceIdentity(cwd string) (string, string) {
 		}
 	}
 	return fmt.Sprintf("%x", hash), label
+}
+
+func validMobileWorkspaceHash(hash string) bool {
+	decoded, err := hex.DecodeString(hash)
+	return err == nil && len(decoded) == sha256.Size && strings.ToLower(hash) == hash
 }
 
 func mobileDate(ms uint64) string {

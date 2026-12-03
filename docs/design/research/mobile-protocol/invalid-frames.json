@@ -781,6 +781,23 @@
     }
   },
   {
+    "case": "scoped-legacy-directory-must-not-replace-from-partial-page",
+    "wire": "mobile",
+    "schema": "ListReply",
+    "request": {
+      "wire": "mobile",
+      "schema": "ListRequest",
+      "frame": {
+        "jsonrpc": "2.0", "id": 4, "method": "session.list",
+        "params": {"workspaceRootHash": "ee307a5502b0f76e760dff0b900390306c8a040b08c6fffbf86d84555a9ae214"}
+      }
+    },
+    "frame": {
+      "jsonrpc": "2.0", "id": 4,
+      "result": {"sessions": [], "hasMore": true, "nextCursor": "mobile-c"}
+    }
+  },
+  {
     "case": "worktree-missing-parent",
     "wire": "mobile",
     "schema": "ListReply",

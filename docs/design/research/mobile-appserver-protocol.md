@@ -164,6 +164,10 @@ Nano 和 Store 的写入需要 App Server 支持按输入限制执行目标，�
 | `model_preference_target_v1`（提案） | 手机与插件协商成功，且 App Server 明确支持下述原子条件时，才启用单独写推理档位或服务档位。两种请求都须在现有 `modelId` 旁携带原页面的 `providerId`。缺少协商、原子条件支持或原目标身份时，在发出 App Server 更新前返回不可用。 |
 | `worktree_group_read_v1` / `catalog_merge_v1` | 前者按经核实的父项目归组，`session.catalog.cwd` 可带多个实际目录。手机 Session 可带 `workspaceRootHash/rootLabel/projectLabel`，worktree 带 `parentWorkspaceRootHash/branch/workspaceId`。打开路由保留原工作区。后者允许按 ID 合并局部页；局部缺行不能移除缓存。整表替换的旧端在视图可变且有续页时收到读取错误。根 fork 成功后用 `sessionIds` 精确查询新会话，再交接订阅。 |
 
+**目录归组。** 宿主根据本机 `worktree.list` 的 [来源工作区和会话归属](../worktree-management.md#41-来源工作区sourcecwd) 建立只读目录。会话自己的来源与索引一致时可归组，来源缺失时使用索引中的会话关联。嵌套托管 worktree 沿已核实的来源链归到顶层项目。父项目没有直接会话时仍可展示，父项目的可见性包含已核实工作区的会话。项目与工作区使用规范路径的摘要区分同名目录。分页令牌绑定已建立的归组视图。打开会话按 ID 查当前目录行，并用实际工作区作为 `session.attach.expectedCwd`。
+
+**目录合并。** `catalog_merge_v1` 与归组分别协商。带续页的首批和使用游标取得的后续批次都是局部结果，最后一批仍按 ID 合并。只有无入参游标且没有续页的完整结果才能用于判定缺行。旧端通过 `limit` 或 `cursor` 显式分页，目录过滤参数仅限定范围。整表读取超出一页且未协商合并时，宿主会返回读取错误。
+
 **模型偏好目标（供本 PR 评审的提案）。** 手机在编辑偏好时保留实际展示的 `selectedProviderId/selectedModelId`，提交时发送原配对。适配器须能从原视图的路由绑定确定 S/B。显示、适配器预检和所有者的原子比较使用同一逻辑身份，即 `catalogProviderId` 存在时用它，否则使用 `model.providerId`，模型 ID 取 `model.modelId`。预检发现 A/M 已变成 B/M 时，适配器报目标变更，发出零次更新。预检通过时，适配器把手机提交的原配对原样传给拟议的 `session.model.update.params.expectedTarget`，只在 `modelPreferences` 中设置本次修改的一项。档位请求未传 `serviceTier` 表示清除覆盖，发 `{"action":"clear"}`。原生 `providerId/modelId` 选模参数留空。
 
 App Server 目前没有 `expectedTarget` 支持。提案要求模型所有者在采用配置的同一个原子步骤比较目标，并在匹配时合并所请求的一项偏好，保留另一项。若切换发生在预检后，已经发出的一次更新返回拟议的 `model_target_changed`，该请求产生零次偏好提交。两种目标冲突都由手机重读当前选择。[所有者提案](https://github.com/arcships/dim/issues/2438#issuecomment-7336375260) · [交付范围](https://github.com/arcships/dim/issues/2446)

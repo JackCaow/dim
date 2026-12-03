@@ -600,7 +600,7 @@
               "jsonrpc": "2.0",
               "id": 24,
               "method": "session.catalog",
-              "params": {"cwd": ["/example/p", "/example/w"], "withAcpSessions": true, "limit": 1}
+              "params": {"cwd": ["/example/p", "/example/w"], "withAcpSessions": true, "withAutomationSessions": true, "limit": 1}
             }
           }
         ]
@@ -659,15 +659,16 @@
                     "executionStatus": "idle",
                     "workspaceRootHash": "e95e29160c4633a9fee15ebfa04acc399a487300eea9b479f5ea6198dc6ede67",
                     "rootLabel": "w",
+                    "projectLabel": "p",
                     "worktree": {
-                      "workspaceId": "worktree-b",
+                      "workspaceId": "e95e29160c4633a9fee15ebfa04acc399a487300eea9b479f5ea6198dc6ede67",
                       "parentWorkspaceRootHash": "ee307a5502b0f76e760dff0b900390306c8a040b08c6fffbf86d84555a9ae214",
                       "branch": "fixture"
                     }
                   }
                 ],
                 "hasMore": true,
-                "nextCursor": "c"
+                "nextCursor": "mobile-c"
               }
             }
           }
@@ -675,6 +676,76 @@
       }
     ],
     "mobileCapabilities": ["worktree_group_read_v1"]
+  },
+  {
+    "case": "merge-capability-allows-partial-scoped-directory",
+    "mobileCapabilities": ["catalog_merge_v1"],
+    "steps": [
+      {
+        "when": "read a project scope without an explicit page limit",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "ListRequest",
+            "frame": {
+              "jsonrpc": "2.0", "id": 4, "method": "session.list",
+              "params": {"workspaceRootHash": "ee307a5502b0f76e760dff0b900390306c8a040b08c6fffbf86d84555a9ae214"}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "CatalogRequest",
+            "frame": {
+              "jsonrpc": "2.0", "id": 24, "method": "session.catalog",
+              "params": {"cwd": "/example/p", "withAcpSessions": true, "withAutomationSessions": true, "limit": 200}
+            }
+          }
+        ]
+      },
+      {
+        "when": "the owner reports a partial page",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "CatalogReply",
+            "frame": {
+              "jsonrpc": "2.0", "id": 24,
+              "result": {
+                "sessions": [{
+                  "sessionId": "s", "cwd": "/example/p", "title": "Example",
+                  "model": {"providerId": "demo", "modelId": "sample"},
+                  "createdAt": 1000, "updatedAt": 2000, "running": false, "sequence": 8,
+                  "attachedClients": 0, "titleSource": "manual", "titleRevision": 1, "closed": false,
+                  "pendingApprovalCount": 0, "pendingQuestionCount": 0, "origin": "client"
+                }],
+                "nextCursor": "owner-c"
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "ListReply",
+            "frame": {
+              "jsonrpc": "2.0", "id": 4,
+              "result": {
+                "sessions": [{
+                  "id": "s", "title": "Example", "createdAt": "1970-01-01T00:00:01.000Z",
+                  "updatedAt": "1970-01-01T00:00:02.000Z", "activityAt": "1970-01-01T00:00:02.000Z",
+                  "lifecycle": "active", "executionStatus": "idle", "rootLabel": "p",
+                  "workspaceRootHash": "ee307a5502b0f76e760dff0b900390306c8a040b08c6fffbf86d84555a9ae214"
+                }],
+                "hasMore": true,
+                "nextCursor": "mobile-c"
+              }
+            }
+          }
+        ]
+      }
+    ]
   },
   {
     "case": "unpaged-replacement-moving-row",

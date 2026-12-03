@@ -187,7 +187,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 
 			pair := mobileFixturePair
 			if updated {
-				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1","history_resume_v1"`, 1)
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1"`, 1)
 			}
 			if name == "other key" {
 				pair = strings.Replace(pair, "D6po", "A6po", 1)
@@ -198,7 +198,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			if name != "other key" {
 				want := `{"jsonrpc":"2.0","id":0,"result":{"ok":true}}`
 				if updated {
-					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","ios_execution_policy_v1","history_resume_v1"]}}`
+					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1"]}}`
 				}
 				if reply := read(); reply != want {
 					t.Fatalf("unexpected pair reply %s", reply)
@@ -254,7 +254,8 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						Capabilities    []string
 					}
 				}
-				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(restricted, writable, restricted, name == "updated Nano").Capabilities) {
+				wantReads := mobileReadCapabilities{history: name == "updated Nano", groupWorktrees: name == "updated Nano", mergeCatalog: updated}
+				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(restricted, writable, restricted, wantReads).Capabilities) {
 					t.Fatalf("unexpected authenticated ping: %+v %v", ping, err)
 				}
 				prefix := []byte{0, 0, 0, 12, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 0, 0}
@@ -450,7 +451,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, iosRead, ios
 		reply = strings.Replace(reply, `"session.input_lookup"]`, `"session.input_lookup","session.submit.ios"]`, 1)
 	}
 	if name == "updated Nano" {
-		reply = strings.Replace(reply, `"session.submit.ios"]`, `"session.submit.ios","session.history.mobile.forward"]`, 1)
+		reply = strings.Replace(reply, `"session.submit.ios"]`, `"session.submit.ios","session.history.mobile.forward","worktree.list","session.catalog.workspaces"]`, 1)
 	}
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
@@ -465,6 +466,10 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, iosRead, ios
 		return
 	}
 	paired := name == "paired" || iosRead
+	directoryOffset := 0
+	if name == "updated Nano" {
+		directoryOffset = 1
+	}
 	for {
 		var request struct {
 			ID     int
@@ -482,14 +487,16 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, iosRead, ios
 		}
 		var result string
 		switch {
-		case paired && request.Method == "session.workspace.summaries" && request.ID == 2:
+		case name == "updated Nano" && request.Method == "worktree.list" && request.ID == 2:
+			result = `{"worktrees":[]}`
+		case paired && request.Method == "session.workspace.summaries" && request.ID == 2+directoryOffset:
 			result = fmt.Sprintf(`{"workspaces":[{"cwd":%q,"nonAcpSessionCount":1}]}`, workspace)
-		case paired && request.Method == "session.catalog" && request.ID == 3 && request.Params.Cwd == workspace:
+		case paired && request.Method == "session.catalog" && request.ID == 3+directoryOffset && request.Params.Cwd == workspace:
 			duringCatalog()
 			result = fmt.Sprintf(`{"sessions":[{"sessionId":"session-fixture","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
-		case paired && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 4 && request.Params.After == nil:
+		case paired && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 4+directoryOffset && request.Params.After == nil:
 			result = `{"models":[{"providerId":"dimcode-api-oauth","providerName":"Fixture","model":{"id":"m1","name":"Model 1","config":{"internal":"owner-only"}}}],"next":{"providerId":"dimcode-api-oauth","modelId":"m1"}}`
-		case paired && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 5 &&
+		case paired && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 5+directoryOffset &&
 			request.Params.After != nil && *request.Params.After == (mobileModelTarget{"dimcode-api-oauth", "m1"}):
 			result = `{"models":[{"providerId":"dimcode-api-oauth","providerName":"Fixture","model":{"id":"m2","name":"Model 2"}},{"providerId":"other","providerName":"Other","model":{"id":"m1","name":"Other 1"}}],"next":null}`
 		default:
@@ -508,13 +515,13 @@ func TestMobileReadCapabilitiesRequireTheFullNativeReadContract(t *testing.T) {
 	for i, missing := range features {
 		t.Run(missing, func(t *testing.T) {
 			partial := append(append([]string{}, features[:i]...), features[i+1:]...)
-			ping := mobileBusinessPing(mobileBackendCanRead(partial), false, false, false)
+			ping := mobileBusinessPing(mobileBackendCanRead(partial), false, false, mobileReadCapabilities{})
 			if len(ping.Capabilities) != 1 || ping.Capabilities[0] != "dim.app-server.v4" {
 				t.Fatalf("missing %s, but ping enabled reads: %v", missing, ping.Capabilities)
 			}
 		})
 	}
-	ping := mobileBusinessPing(mobileBackendCanRead(features), false, false, false)
+	ping := mobileBusinessPing(mobileBackendCanRead(features), false, false, mobileReadCapabilities{})
 	if strings.Join(ping.Capabilities, ",") != "dim.app-server.v4,workspace_catalog_v1,workspace_catalog_page_v1,workspace_terminal_sessions_v1,session_catalog_page_v1,session_load_summary_v1" {
 		t.Fatalf("unexpected capabilities for a ready read-only host: %v", ping.Capabilities)
 	}

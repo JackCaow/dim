@@ -37,10 +37,13 @@ def check_reply(wire, kind, result, params, capabilities):
                 raise ValueError("negotiated session summary missing")
             if "session" in result and result["session"]["id"] != params["sessionId"]:
                 raise ValueError("load returned another session")
-        if kind == "ListReply" and params and "hasMore" not in result:
-            raise ValueError("paged list requires hasMore")
-        if kind == "ListReply" and not params and result.get("hasMore"):
-            raise ValueError("unpaged list must return the complete collection")
+        if kind == "ListReply":
+            merge = "catalog_merge_v1" in capabilities
+            paged = "limit" in params or bool(params.get("cursor"))
+            if (params or merge) and "hasMore" not in result:
+                raise ValueError("paged or scoped list requires hasMore")
+            if result.get("hasMore") and not (paged or merge):
+                raise ValueError("unpaged list must return the complete collection")
         if kind in ("SendReply", "StatusReply"):
             if "input_accepted_v1" not in capabilities:
                 raise ValueError("input receipts require input_accepted_v1")

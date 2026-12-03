@@ -480,17 +480,23 @@ func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParam
 		return mobileLoadReply{}, errMobileHistoryIncomplete
 	}
 	row := page.Sessions[0]
-	summary, err := row.mobile()
+	worktrees, err := b.directory.worktreeView(ctx)
 	if err != nil {
 		return mobileLoadReply{}, err
 	}
-	if workspace := b.directory.workspace[params.ProjectID]; workspace != "" && workspace != row.Cwd {
-		return mobileLoadReply{}, errMobileDirectoryParams
+	summary, err := row.mobile(worktrees)
+	if err != nil {
+		return mobileLoadReply{}, err
 	}
+	projectHash := params.ProjectID
 	if params.EndpointID != "" {
-		if workspace := b.directory.workspace[strings.TrimPrefix(params.ProjectID, params.EndpointID+":")]; workspace != "" && workspace != row.Cwd {
-			return mobileLoadReply{}, errMobileDirectoryParams
-		}
+		projectHash = strings.TrimPrefix(projectHash, params.EndpointID+":")
+	}
+	catalogRoute := b.directory.workspace[projectHash] != "" ||
+		(b.directory.groupWorktrees && validMobileWorkspaceHash(projectHash))
+	if catalogRoute && projectHash != summary.RootHash &&
+		(summary.Worktree == nil || summary.Worktree.ParentWorkspaceRootHash != projectHash) {
+		return mobileLoadReply{}, errMobileDirectoryParams
 	}
 	b.attaching = params.SessionID
 	defer func() { b.attaching = "" }()

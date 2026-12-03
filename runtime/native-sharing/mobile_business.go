@@ -76,7 +76,7 @@ func (e *mobileBackendError) Unwrap() error {
 	return errMobileBackendRejected
 }
 
-func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage, backendClosed <-chan struct{}, checkPolicy mobilePolicyCheck, eligibility accountIOSEligibility, input *mobileInputStore, history bool) error {
+func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage, backendClosed <-chan struct{}, checkPolicy mobilePolicyCheck, eligibility accountIOSEligibility, input *mobileInputStore, reads mobileReadCapabilities) error {
 	if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
 		return err
 	}
@@ -112,7 +112,7 @@ func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend,
 						return
 					default:
 					}
-					reply := mobileResponse{Version: "2.0", ID: frame.request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil, history)}
+					reply := mobileResponse{Version: "2.0", ID: frame.request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil, reads)}
 					if err := r.write(reply, time.Time{}); err != nil {
 						return
 					}
@@ -134,10 +134,12 @@ func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend,
 		mobileRead: backend.mobileRead, modelQuery: backend.modelQuery, endpointID: "native-" + r.ticket.ComputerID,
 		input: input, inputAuthorize: r.inputAuthorize,
 	}
-	if history {
+	if reads.history {
 		business.historyTokens = &r.historyTokens
 	}
 	business.directory.call = business.call
+	business.directory.groupWorktrees = reads.groupWorktrees
+	business.directory.mergeCatalog = reads.mergeCatalog
 	var refresh <-chan time.Time
 	var policyTimer *time.Timer
 	if checkPolicy != nil {
@@ -313,7 +315,26 @@ type mobilePing struct {
 	Capabilities    []string `json:"capabilities"`
 }
 
-func mobileBusinessPing(read, input, restricted, history bool) mobilePing {
+type mobileReadCapabilities struct {
+	history        bool
+	groupWorktrees bool
+	mergeCatalog   bool
+}
+
+func (reads mobileReadCapabilities) appendTo(capabilities []string) []string {
+	if reads.history {
+		capabilities = append(capabilities, mobileHistoryResumeCapability)
+	}
+	if reads.groupWorktrees {
+		capabilities = append(capabilities, mobileWorktreeGroupCapability)
+	}
+	if reads.mergeCatalog {
+		capabilities = append(capabilities, mobileCatalogMergeCapability)
+	}
+	return capabilities
+}
+
+func mobileBusinessPing(read, input, restricted bool, reads mobileReadCapabilities) mobilePing {
 	capabilities := []string{"dim.app-server.v4"}
 	if read {
 		capabilities = append(capabilities,
@@ -328,8 +349,5 @@ func mobileBusinessPing(read, input, restricted, history bool) mobilePing {
 			capabilities = append(capabilities, mobileIOSExecutionCapability)
 		}
 	}
-	if history {
-		capabilities = append(capabilities, mobileHistoryResumeCapability)
-	}
-	return mobilePing{true, time.Now().UnixMilli(), mobileRCPVersion, capabilities}
+	return mobilePing{true, time.Now().UnixMilli(), mobileRCPVersion, reads.appendTo(capabilities)}
 }
