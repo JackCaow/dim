@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -283,6 +284,10 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		}
 		return nil
 	}
+	var revokeOperationID string
+	if action == "revoke" {
+		revokeOperationID = rand.Text()
+	}
 	for attempt := 0; ; attempt++ {
 		if st.Pending != nil || !st.Token.Valid() {
 			token, err := hostToken(ctx, dir, login, &st, owner, save)
@@ -334,7 +339,7 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 			}
 			err = issueErr
 		} else {
-			result, err = st.apply(ctx, dir, args, view, op, checkOwner)
+			result, err = st.apply(ctx, dir, args, view, op, revokeOperationID, checkOwner)
 			if err == nil {
 				if err := checkOwner(); err != nil {
 					return hostView{}, err
@@ -349,7 +354,7 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 	}
 }
 
-func (st *sharingHost) apply(ctx context.Context, dir string, args []string, view hostView, op accountOperation, checkOwner func() error) (hostView, error) {
+func (st *sharingHost) apply(ctx context.Context, dir string, args []string, view hostView, op accountOperation, revokeOperationID string, checkOwner func() error) (hostView, error) {
 	action := op.Action
 	if action == "authorize" || action == "enable" {
 		if st.ComputerID == "" {
@@ -376,7 +381,7 @@ func (st *sharingHost) apply(ctx context.Context, dir string, args []string, vie
 		if err = checkOwner(); err != nil {
 			return hostView{}, err
 		}
-		if err = op.revoke(ctx, args[2]); err != nil {
+		if err = op.revoke(ctx, clients[idx], revokeOperationID); err != nil {
 			return view, err
 		}
 		clients = slices.Delete(clients, idx, idx+1)

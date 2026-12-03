@@ -162,14 +162,24 @@ func validSegment(id string) bool {
 	return id != "" && id != "." && id != ".." && !strings.ContainsAny(id, "/%\\?#") && strings.IndexFunc(id, unicode.IsControl) < 0
 }
 
-func (op accountOperation) revoke(ctx context.Context, id string) error {
+func (op accountOperation) revoke(ctx context.Context, client accountDevice, operationID string) error {
+	request := struct {
+		ClientDeviceID     string `json:"clientDeviceId"`
+		ExpectedGeneration string `json:"expectedGeneration"`
+		OperationID        string `json:"operationId"`
+	}{client.ClientDeviceID, client.Generation, operationID}
 	var reply struct {
-		OK bool `json:"ok"`
+		OK          bool   `json:"ok"`
+		OperationID string `json:"operationId"`
 	}
-	if err := op.call(ctx, http.MethodDelete, []string{"devices", op.ComputerID, "authorized-clients", id}, nil, nil, &reply); err != nil {
+	if err := op.call(ctx, http.MethodDelete, []string{"devices", op.ComputerID, "authorization"}, nil, request, &reply); err != nil {
+		var refused managerRefusal
+		if errors.As(err, &refused) && refused.status == http.StatusConflict {
+			return errors.New("this device authorization changed")
+		}
 		return err
 	}
-	if !reply.OK {
+	if !reply.OK || reply.OperationID != operationID {
 		return errors.New("device was not revoked")
 	}
 	return nil

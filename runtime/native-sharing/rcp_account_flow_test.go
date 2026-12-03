@@ -106,22 +106,27 @@ func (f *accountFixture) manager() http.Handler {
 		defer f.mu.Unlock()
 		reply(w, map[string]any{"authorization": f.clients[r.URL.Query().Get("clientDeviceId")]})
 	})
-	mux.HandleFunc("DELETE /v1/remote/devices/{id}/authorized-clients/{grant}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("DELETE /v1/remote/devices/{id}/authorization", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ ClientDeviceID, ExpectedGeneration, OperationID string }
+		if json.NewDecoder(r.Body).Decode(&req) != nil || req.OperationID == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		for k, c := range f.clients {
-			if c.ID == r.PathValue("grant") {
-				delete(f.clients, k)
-				if c.ID == "first" {
-					if err := os.WriteFile(filepath.Join(f.root, "manager-outage"), nil, 0600); err != nil {
-						panic(err)
-					}
-				}
-				reply(w, map[string]bool{"ok": true})
+		if c, ok := f.clients[req.ClientDeviceID]; ok {
+			if c.Generation != req.ExpectedGeneration {
+				w.WriteHeader(http.StatusConflict)
 				return
 			}
+			delete(f.clients, req.ClientDeviceID)
+			if c.ID == "first" {
+				if err := os.WriteFile(filepath.Join(f.root, "manager-outage"), nil, 0600); err != nil {
+					panic(err)
+				}
+			}
 		}
-		w.WriteHeader(404)
+		reply(w, map[string]any{"ok": true, "operationId": req.OperationID})
 	})
 	mux.HandleFunc("POST /v1/remote/connections", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -393,6 +394,9 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	var grants, requests, refreshes atomic.Int32
 	var rejectCached, logoutDuringList, logoutAfterInvite, loggedOut, failHostInfo atomic.Bool
 	var invitations atomic.Int32
+	var clientsMu sync.Mutex
+	var rePairBeforeRevoke, legacyManager atomic.Bool
+	var legacyRevokes atomic.Int32
 	host, err := deviceExchangeKey(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -447,6 +451,8 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 		if logoutDuringList.Load() {
 			loggedOut.Store(true)
 		}
+		clientsMu.Lock()
+		defer clientsMu.Unlock()
 		respond(w, map[string]any{"authorizedClients": clients})
 	})
 	mux.HandleFunc("POST /v1/remote/devices/fixture/pair-intents", func(w http.ResponseWriter, _ *http.Request) {
@@ -457,8 +463,30 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 		respond(w, map[string]any{"pairIntent": accountInvitation{DeviceID: "fixture", PairCode: "test-code", QRPayload: "test-qr", ExpiresAt: time.Now().Add(time.Minute)}})
 	})
 	mux.HandleFunc("DELETE /v1/remote/devices/fixture/authorized-clients/b", func(w http.ResponseWriter, _ *http.Request) {
-		clients = clients[:1]
+		legacyRevokes.Add(1)
 		respond(w, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("DELETE /v1/remote/devices/fixture/authorization", func(w http.ResponseWriter, r *http.Request) {
+		if legacyManager.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		var req struct{ ClientDeviceID, ExpectedGeneration, OperationID string }
+		if json.NewDecoder(r.Body).Decode(&req) != nil || req.ClientDeviceID != "second" || req.OperationID == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		clientsMu.Lock()
+		defer clientsMu.Unlock()
+		if rePairBeforeRevoke.Swap(false) {
+			clients[1].Generation = "replacement"
+		}
+		if clients[1].Generation != req.ExpectedGeneration {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		clients = clients[:1]
+		respond(w, map[string]any{"ok": true, "operationId": req.OperationID})
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -503,7 +531,7 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	for _, args := range [][]string{{"invite", login.Owner}, {"revoke", login.Owner, "b", "two"}} {
 		loggedOut.Store(false)
 		v, err := hostSession(t.Context(), dir, args, nil, nil, owner)
-		if err == nil || v.Invitation != nil || len(v.Devices) != 0 || invitations.Load() != 1 || len(clients) != 2 {
+		if err == nil || v.Invitation != nil || len(v.Devices) != 0 || invitations.Load() != 1 || legacyRevokes.Load() != 0 {
 			t.Fatal("a device management operation crossed a login change")
 		}
 	}
@@ -530,7 +558,22 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	if _, err = hostSession(t.Context(), dir, []string{"revoke", login.Owner, "b", "old-generation"}, nil, nil, owner); err == nil {
 		t.Fatal("revoked a replacement authorization")
 	}
-	if v := action("revoke", login.Owner, "b", "two"); len(v.Devices) != 1 || v.Devices[0].ID != "a" {
+	legacyManager.Store(true)
+	if _, err = hostSession(t.Context(), dir, []string{"revoke", login.Owner, "b", "two"}, nil, nil, owner); err == nil || legacyRevokes.Load() != 0 {
+		t.Fatal("used an unfenced revoke when the Manager rejected the fenced route")
+	}
+	legacyManager.Store(false)
+	rePairBeforeRevoke.Store(true)
+	if _, err = hostSession(t.Context(), dir, []string{"revoke", login.Owner, "b", "two"}, nil, nil, owner); err == nil || err.Error() != "this device authorization changed" {
+		t.Fatalf("did not detect a re-pair between list and revoke: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, revokedNotice(login.Owner, "fixture", "b", "two"))); !os.IsNotExist(err) {
+		t.Fatalf("reported a stale revoke as confirmed: %v", err)
+	}
+	if current := action("devices", login.Owner).Devices; len(current) != 2 || current[1].ID != "b" || current[1].Generation != "replacement" {
+		t.Fatalf("the replacement grant did not survive: %+v", current)
+	}
+	if v := action("revoke", login.Owner, "b", "replacement"); len(v.Devices) != 1 || v.Devices[0].ID != "a" {
 		t.Fatal("revoke affected the other device")
 	}
 	if !action("enable", login.Owner).Enabled || grants.Load() != 1 {
