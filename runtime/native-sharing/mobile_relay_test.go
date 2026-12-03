@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,7 +49,7 @@ func TestAccountRelayAddressUsesTicketScheme(t *testing.T) {
 }
 
 func TestMobileRelayTicketHandshake(t *testing.T) {
-	for _, name := range []string{"paired", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server", "re-paired during hello", "cancelled during final authorization"} {
+	for _, name := range []string{"paired", iosNanoPolicy, iosStorePolicy, "ineligible after hello", "incomplete restricted App Server", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server", "re-paired during hello", "cancelled during final authorization"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -77,6 +78,23 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				t.Fatal(err)
 			}
 			ticket := accountTicket{ID: "fixed-mobile-ticket", AccountID: "owner", ComputerID: "computer", AuthorizedClientID: "grant", ClientDeviceID: "installation", Generation: "g2", ClientKey: phone.PublicKey().Bytes(), HostKey: host.PublicKey().Bytes(), Relay: "ws" + strings.TrimPrefix(server.URL, "http") + "/relay", ExpiresAt: time.Now().Add(5 * time.Second)}
+			restricted := knownIOSPolicy(name) || name == "ineligible after hello" || name == "incomplete restricted App Server"
+			var checkPolicy mobilePolicyCheck
+			var policyRevoked atomic.Bool
+			if restricted {
+				policy := name
+				if !knownIOSPolicy(policy) {
+					policy = iosStorePolicy
+				}
+				ticket.ClientPolicy = &accountIOSPolicy{Name: policy, Issuer: "https://accounts.example.test", Subject: "owner"}
+				checkPolicy = func(context.Context) (accountIOSEligibility, error) {
+					if name == "ineligible after hello" || policyRevoked.Load() {
+						return accountIOSEligibility{}, errIOSMobilePolicy
+					}
+					return accountIOSEligibility{ProviderID: "dimcode-api-oauth", AllowedModels: []string{"m1"}}, nil
+				}
+			}
+			paired := name == "paired" || knownIOSPolicy(name)
 			receiver, err := mountMobileRelay(ctx, ticket, host)
 			if err != nil {
 				t.Fatal(err)
@@ -127,7 +145,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						<-check.Done()
 					}
 					return nil
-				}, func(context.Context) (io.ReadWriteCloser, error) {
+				}, checkPolicy, func(context.Context) (io.ReadWriteCloser, error) {
 					opened.Add(1)
 					// Each mount starts its own local App Server connection.
 					local, app := net.Pipe()
@@ -207,7 +225,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				}
 				cancel()
 			}
-			if name == "paired" {
+			if paired {
 				var ping struct {
 					ID     int
 					Result struct {
@@ -217,7 +235,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						Capabilities    []string
 					}
 				}
-				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || len(ping.Result.Capabilities) != 1 || ping.Result.Capabilities[0] != "dim.app-server.v4" {
+				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(restricted).Capabilities) {
 					t.Fatalf("unexpected authenticated ping: %+v %v", ping, err)
 				}
 				prefix := []byte{0, 0, 0, 12, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 0, 0}
@@ -278,9 +296,16 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					ID     int
 					Result mobileModelList
 				}
-				if err := json.Unmarshal(modelWire, &models); err != nil || models.ID != 11 || len(models.Result.Providers) != 1 ||
-					len(models.Result.Providers[0].EnabledModelIDs) != 2 || bytes.Contains(modelWire, []byte("owner-only")) {
+				if err := json.Unmarshal(modelWire, &models); err != nil || models.ID != 11 || bytes.Contains(modelWire, []byte("owner-only")) {
 					t.Fatalf("encrypted model catalog: %+v %v", models, err)
+				}
+				if restricted {
+					if len(models.Result.Providers) != 1 || models.Result.Providers[0].ID != "dimcode-api-oauth" ||
+						!slices.Equal(models.Result.Providers[0].EnabledModelIDs, []string{"m1"}) {
+						t.Fatalf("restricted catalog exposed an unentitled model or provider: %+v", models)
+					}
+				} else if len(models.Result.Providers) != 2 || !slices.Equal(models.Result.Providers[0].EnabledModelIDs, []string{"m1", "m2"}) {
+					t.Fatalf("unrestricted catalog lost provider or model rows: %+v", models)
 				}
 				var wrongWorkspace mobileResponse
 				if err := json.Unmarshal(call(12, "model.list", `{"workspaceRoot":"/owner-only"}`), &wrongWorkspace); err != nil ||
@@ -301,8 +326,14 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						t.Fatalf("%s response did not confirm a pre-write rejection: %+v %v", method, rejection, err)
 					}
 				}
-				cancel()
-			} else {
+				if restricted {
+					policyRevoked.Store(true)
+					send(15, "workspace.list", `{}`)
+				} else {
+					cancel()
+				}
+			}
+			if !paired || restricted {
 				ws.SetReadDeadline(time.Now().Add(time.Second))
 				_, _, err := ws.ReadMessage()
 				var timeout net.Error
@@ -317,7 +348,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			}
 			wantChecked, wantOpened := int32(0), int32(0)
 			switch name {
-			case "paired", "re-paired during hello", "cancelled during final authorization":
+			case "paired", iosNanoPolicy, iosStorePolicy, "ineligible after hello", "incomplete restricted App Server", "re-paired during hello", "cancelled during final authorization":
 				wantOpened = 1
 				wantChecked = 2
 			case "incompatible App Server":
@@ -326,7 +357,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			case "revoked":
 				wantChecked = 1
 			}
-			if checked.Load() != wantChecked || opened.Load() != wantOpened || (promoted.Load() == 1) != (name == "paired") {
+			if checked.Load() != wantChecked || opened.Load() != wantOpened || (promoted.Load() == 1) != paired {
 				t.Fatal("unexpected grant or App Server access")
 			}
 			if wantOpened != 0 {
@@ -370,6 +401,9 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 	}
 	duringHello()
 	reply := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"local","features":["provider.models.query"]}}`
+	if knownIOSPolicy(name) || name == "ineligible after hello" {
+		reply = strings.Replace(reply, `["provider.models.query"]`, `["provider.models.query","session.history.mobile","session.catalog","session.catalog.sessionIds","session.workspace.summaries","session.attach.expectedCwd"]`, 1)
+	}
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
 	}
@@ -382,6 +416,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		closed <- err
 		return
 	}
+	paired := name == "paired" || knownIOSPolicy(name)
 	for {
 		var request struct {
 			ID     int
@@ -399,16 +434,16 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		}
 		var result string
 		switch {
-		case name == "paired" && request.Method == "session.workspace.summaries" && request.ID == 2:
+		case paired && request.Method == "session.workspace.summaries" && request.ID == 2:
 			result = fmt.Sprintf(`{"workspaces":[{"cwd":%q,"nonAcpSessionCount":1}]}`, workspace)
-		case name == "paired" && request.Method == "session.catalog" && request.ID == 3 && request.Params.Cwd == workspace:
+		case paired && request.Method == "session.catalog" && request.ID == 3 && request.Params.Cwd == workspace:
 			duringCatalog()
 			result = fmt.Sprintf(`{"sessions":[{"sessionId":"session-fixture","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
-		case name == "paired" && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 4 && request.Params.After == nil:
-			result = `{"models":[{"providerId":"fixture","providerName":"Fixture","model":{"id":"m1","name":"Model 1","config":{"internal":"owner-only"}}}],"next":{"providerId":"fixture","modelId":"m1"},"empty":[]}`
-		case name == "paired" && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 5 &&
-			request.Params.After != nil && *request.Params.After == (mobileModelTarget{"fixture", "m1"}):
-			result = `{"models":[{"providerId":"fixture","providerName":"Fixture","model":{"id":"m2","name":"Model 2"}}],"next":null,"empty":[]}`
+		case paired && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 4 && request.Params.After == nil:
+			result = `{"models":[{"providerId":"dimcode-api-oauth","providerName":"Fixture","model":{"id":"m1","name":"Model 1","config":{"internal":"owner-only"}}}],"next":{"providerId":"dimcode-api-oauth","modelId":"m1"}}`
+		case paired && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 5 &&
+			request.Params.After != nil && *request.Params.After == (mobileModelTarget{"dimcode-api-oauth", "m1"}):
+			result = `{"models":[{"providerId":"dimcode-api-oauth","providerName":"Fixture","model":{"id":"m2","name":"Model 2"}},{"providerId":"other","providerName":"Other","model":{"id":"m1","name":"Other 1"}}],"next":null}`
 		default:
 			closed <- errors.New("unexpected method reached the private App Server")
 			return

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -622,6 +623,53 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	issue(true)
 	if grants.Load() != 1 || refreshes.Load() != 2 {
 		t.Fatal("host access did not survive expiry and a manager rejection with one delegation")
+	}
+	clientsMu.Lock()
+	clients = append(clients,
+		accountDevice{ID: "ios", DeviceID: "fixture", ClientDeviceID: "ios-installation", ClientDeviceName: "iOS", Generation: "ios-g1", Platform: "ios"},
+		accountDevice{ID: "android", DeviceID: "fixture", ClientDeviceID: "android-installation", ClientDeviceName: "Android", Generation: "android-g1", Platform: "android"},
+	)
+	clientsMu.Unlock()
+	if _, err := hostSession(t.Context(), dir, []string{"mobile-enable", login.Owner, iosNanoPolicy}, nil, nil, owner); !errors.Is(err, errIOSMobilePolicy) {
+		t.Fatalf("enabled a restricted policy without the OAuth owner: %v", err)
+	}
+	login.IOSEligibilityAvailable = true
+	action("mobile-enable", login.Owner, iosNanoPolicy)
+	restricted := ticket
+	restricted.AccountID, restricted.AuthorizedClientID, restricted.ClientDeviceID, restricted.Generation = login.Subject, "ios", "ios-installation", "ios-g1"
+	restricted.ClientPolicy = &accountIOSPolicy{Name: iosNanoPolicy, Issuer: issuer, Subject: login.Subject}
+	route := func(ticket accountTicket) (accountReceiver, error) {
+		return currentHostReceiver(t.Context(), dir, login.Owner, ticket, owner)
+	}
+	if receiver, err := route(restricted); err != nil || receiver != accountReceiverMobile {
+		t.Fatalf("Nano did not reach the mobile receiver: %v", err)
+	}
+	store := restricted
+	store.ClientPolicy = &accountIOSPolicy{Name: iosStorePolicy, Issuer: issuer, Subject: login.Subject}
+	if _, err := route(store); !errors.Is(err, errIOSMobilePolicy) {
+		t.Fatalf("Nano activation also admitted Store: %v", err)
+	}
+	action("mobile-enable", login.Owner, iosStorePolicy)
+	if receiver, err := route(store); err != nil || receiver != accountReceiverMobile {
+		t.Fatalf("Store did not reach the mobile receiver: %v", err)
+	}
+	android := store
+	android.AuthorizedClientID, android.ClientDeviceID, android.Generation = "android", "android-installation", "android-g1"
+	if _, err := route(android); !errors.Is(err, errIOSMobilePolicy) {
+		t.Fatalf("an iOS policy reached Android: %v", err)
+	}
+	wrongIssuer := store
+	wrongIssuer.ClientPolicy = &accountIOSPolicy{Name: iosStorePolicy, Issuer: "https://other.example.test", Subject: login.Subject}
+	if _, err := route(wrongIssuer); !errors.Is(err, errIOSMobilePolicy) {
+		t.Fatalf("admitted a policy issued for another account service: %v", err)
+	}
+	action("mobile-enable", login.Owner)
+	if _, err := route(store); !errors.Is(err, errIOSMobilePolicy) {
+		t.Fatalf("enabled Store without explicitly selecting that channel: %v", err)
+	}
+	android.ClientPolicy = nil
+	if receiver, err := route(android); err != nil || receiver != accountReceiverMobile {
+		t.Fatalf("iOS policy selection affected an unrestricted Android: %v", err)
 	}
 	logoutDuringList.Store(true)
 	issue(false)

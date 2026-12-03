@@ -53,6 +53,7 @@ struct Status {
     manager: Option<String>,
     host: Option<HostClient>,
     delegation_code: Option<String>,
+    ios_eligibility_available: bool,
 }
 
 #[derive(Serialize)]
@@ -251,6 +252,8 @@ async fn operation(
             break;
         }
     }
+    status.ios_eligibility_available =
+        ios::eligibility_issuer(&identity.issuer, Some(&host)).is_ok();
     status.host = Some(host);
     status.manager = Some(manager);
     Ok(status)

@@ -74,7 +74,10 @@ impl Fixture {
                 get(|State(s): State<Arc<Service>>, request: HttpRequest| async move {
                     let query = request.uri().query();
                     let authorization = request.headers()[header::AUTHORIZATION].to_str().unwrap();
-                    s.requests.lock().unwrap().push((query.map(str::to_owned), authorization.into()));
+                    s.requests
+                        .lock()
+                        .unwrap()
+                        .push((query.map(str::to_owned), authorization.into()));
                     if s.hold.swap(false, Ordering::SeqCst) {
                         s.received.notify_one();
                         s.release.notified().await;
@@ -203,6 +206,8 @@ fn reject(result: Result<Value, Error>, expected: ios::Error) {
 async fn private_eligibility_returns_only_the_current_provider_and_models() {
     let fixture = Fixture::start().await;
     let issuer = &fixture.service.issuer;
+    let signed_out = fixture.invoke(json!({})).await.unwrap();
+    assert_eq!(signed_out["iosEligibilityAvailable"], false);
     let owner = fixture
         .login(
             "person",
@@ -210,6 +215,9 @@ async fn private_eligibility_returns_only_the_current_provider_and_models() {
             now() + 3_600_000,
         )
         .await;
+    let status = fixture.invoke(json!({})).await.unwrap();
+    assert_eq!(status["iosEligibilityAvailable"], true);
+    assert_eq!(status["owner"], owner);
     fixture.service.reject_once.store(true, Ordering::SeqCst);
     for name in ["ios_nano_v1", "ios_store_v1"] {
         let input = fixture.request(&owner, name);

@@ -106,6 +106,9 @@ func (b *mobileBusiness) modelList(ctx context.Context, raw json.RawMessage) (mo
 				return mobileModelList{}, errMobileModelCatalog
 			}
 			seen[key] = true
+			if b.eligibility != nil && !b.eligibility.allowsModel(key.ProviderID, key.ModelID) {
+				continue
+			}
 			index, found := positions[row.ProviderID]
 			if !found {
 				index = len(list.Providers)

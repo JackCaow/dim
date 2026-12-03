@@ -165,7 +165,7 @@ func (f *accountFixture) manager() http.Handler {
 		}
 		ticket := accountTicket{ID: rand.Text(), ComputerID: f.host.ID, AccountID: fixtureManagerAccount, AuthorizedClientID: c.ID, Generation: c.Generation, ClientDeviceID: c.ClientDeviceID, HostKey: f.host.HostKey, ClientKey: req.ClientPublicKey, ExpiresAt: time.Now().Add(8 * time.Second), Relay: f.relay}
 		if req.RequestedClientPolicy != "" {
-			ticket.ClientPolicy, _ = json.Marshal(map[string]string{"name": req.RequestedClientPolicy, "issuer": "https://example.test", "subject": fixtureManagerAccount})
+			ticket.ClientPolicy = &accountIOSPolicy{Name: req.RequestedClientPolicy, Issuer: "https://example.test", Subject: fixtureManagerAccount}
 		}
 		if _, err := os.Stat(filepath.Join(f.root, "other-ticket-account")); err == nil {
 			ticket.AccountID = "other"

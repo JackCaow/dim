@@ -44,6 +44,8 @@ The public host contract (`ManagedProvider`, its DTOs, leases, quiesce and error
 
 `sharing-account-owner` accepts an `owner` and `iosEligibility` on its private pipes. The owner is the current sharing account's epoch and generation. `iosEligibility.accountId` and `iosEligibility.clientPolicy` come from a Manager-authenticated ticket. The policy carries `name`, `issuer` and `subject`. The owner requires the personal account ID to equal the subject and binds the lookup to the signed-in account and its configured host profile. The credential comes from `dimcode-api-oauth` and stays in Rust, including through one refresh after a `401`. A changed account or a credential that points its relay or token endpoint at another origin stops the lookup.
 
+Account status reports `iosEligibilityAvailable` for a signed-in issuer with a valid official host profile and the `remote:daemon` scope. This field describes lookup availability. The per-ticket query determines current eligibility.
+
 The lookup reads `/api/me/apple-iap/eligibility` on the verified issuer. `ios_nano_v1` uses the original URL. `ios_store_v1` sends `client_policy=ios_store_v1` and requires the same policy in the reply. A successful reply on the private pipe contains `owner`, `providerId`, `clientPolicy` and a nonempty `allowedModels` list. The sharing and model owners use this result alongside their own connection and execution authorization checks.
 
 ## Account billing and referrals

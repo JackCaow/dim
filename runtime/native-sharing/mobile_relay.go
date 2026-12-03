@@ -40,7 +40,7 @@ type mobileRelay struct {
 
 // The relay dial precedes Manager readiness. Mounting the relay does not attach a business connection.
 func mountMobileRelay(ctx context.Context, ticket accountTicket, key *ecdh.PrivateKey) (*mobileRelay, error) {
-	if key == nil || !validSegment(ticket.ID) || ticket.AccountID == "" || ticket.ComputerID == "" || ticket.AuthorizedClientID == "" || ticket.Generation == "" || ticket.ClientDeviceID == "" || !time.Now().Before(ticket.ExpiresAt) || len(ticket.ClientPolicy) > 0 && string(ticket.ClientPolicy) != "null" {
+	if key == nil || !validSegment(ticket.ID) || ticket.AccountID == "" || ticket.ComputerID == "" || ticket.AuthorizedClientID == "" || ticket.Generation == "" || ticket.ClientDeviceID == "" || !time.Now().Before(ticket.ExpiresAt) {
 		return nil, errors.New("invalid mobile connection ticket")
 	}
 	if !bytes.Equal(ticket.HostKey, key.PublicKey().Bytes()) {
@@ -139,8 +139,11 @@ func (r *mobileRelay) pair(data []byte) error {
 
 // The backend connection stays live until the relay closes. It opens only after the ticket's
 // peer proves key possession and the host rechecks the current grant.
-func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context) error, dialBackend func(context.Context) (io.ReadWriteCloser, error), confirm func(func() error) error) error {
+func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context) error, checkPolicy mobilePolicyCheck, dialBackend func(context.Context) (io.ReadWriteCloser, error), confirm func(func() error) error) error {
 	defer r.socket.Close()
+	if (r.ticket.ClientPolicy != nil) != (checkPolicy != nil) {
+		return errIOSMobilePolicy
+	}
 	stop := context.AfterFunc(ctx, func() { r.socket.Close() })
 	defer stop()
 	keepalive, endKeepalive := context.WithCancel(ctx)
@@ -203,6 +206,14 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		if err == nil {
 			err = authorize(attach)
 		}
+		var eligibility accountIOSEligibility
+		if err == nil && checkPolicy != nil {
+			if !backend.mobileRead || !backend.modelQuery {
+				err = errIOSMobilePolicy
+			} else {
+				eligibility, err = checkPolicy(attach)
+			}
+		}
 		if err == nil {
 			err = attach.Err()
 		}
@@ -236,7 +247,7 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		}); err != nil {
 			return err
 		}
-		return r.serveBusiness(ctx, backend, backendFrames, backendClosed)
+		return r.serveBusiness(ctx, backend, backendFrames, backendClosed, checkPolicy, eligibility)
 	}
 }
 

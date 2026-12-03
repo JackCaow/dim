@@ -5,18 +5,27 @@ import (
 	"errors"
 )
 
-func probeMobileBackend(ctx context.Context, endpoint string) bool {
+func probeMobileBackend(ctx context.Context, endpoint string) (bool, bool) {
 	probe, cancel := context.WithTimeout(ctx, accountCheckTimeout)
 	defer cancel()
 	backend, err := openMobileBackend(probe, mobileBackendDialer(probe, endpoint))
 	if err != nil {
-		return false
+		return false, false
 	}
 	backend.conn.Close()
-	return true
+	return true, backend.mobileRead && backend.modelQuery
 }
 
 func mountMobileHostTicket(lifetime, startup context.Context, dir, endpoint, owner string, t accountTicket, login accountOwner, peers *accountPeers) error {
+	var checkPolicy mobilePolicyCheck
+	if t.ClientPolicy != nil {
+		checkPolicy = func(ctx context.Context) (accountIOSEligibility, error) {
+			return readIOSMobileEligibility(ctx, dir, owner, t)
+		}
+		if _, err := checkPolicy(startup); err != nil {
+			return err
+		}
+	}
 	key, err := deviceExchangeKey(dir)
 	if err != nil {
 		return err
@@ -45,7 +54,7 @@ func mountMobileHostTicket(lifetime, startup context.Context, dir, endpoint, own
 				return errors.New("mobile ticket receiver changed")
 			}
 			return nil
-		}, mobileBackendDialer(ctx, endpoint), func(firstPing func() error) error {
+		}, checkPolicy, mobileBackendDialer(ctx, endpoint), func(firstPing func() error) error {
 			return peers.promote(t.AuthorizedClientID, peer, firstPing)
 		})
 	}()

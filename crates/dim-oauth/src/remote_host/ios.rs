@@ -1,4 +1,4 @@
-use super::{Registration, account_owner};
+use super::{HostClient, Registration, account_owner};
 use crate::{PROVIDER_ID, store::Store};
 use dim_app_server::managed_provider::{AccountSnapshot, ManagedError};
 use reqwest::{Client, Response, StatusCode};
@@ -137,6 +137,17 @@ async fn read_eligibility(mut response: Response) -> Result<Envelope, Error> {
     serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)
 }
 
+pub(super) fn eligibility_issuer(issuer: &str, host: Option<&HostClient>) -> Result<Url, Error> {
+    let issuer = trusted_issuer(issuer)?;
+    if !host.is_some_and(|host| {
+        !host.client_id.trim().is_empty()
+            && host.scopes.iter().any(|scope| scope == "remote:daemon")
+    }) {
+        return Err(Error::OfficialProviderRequired);
+    }
+    Ok(issuer)
+}
+
 pub(super) async fn check(
     store: &Store,
     client: &Client,
@@ -151,15 +162,10 @@ pub(super) async fn check(
     if policy.subject.trim().is_empty() || request.account_id != policy.subject {
         return Err(Error::InvalidRequest);
     }
-    let issuer = trusted_issuer(&policy.issuer)?;
-    if !profiles.get(&policy.issuer).is_some_and(|profile| {
-        profile.host.as_ref().is_some_and(|host| {
-            !host.client_id.trim().is_empty()
-                && host.scopes.iter().any(|scope| scope == "remote:daemon")
-        })
-    }) {
-        return Err(Error::OfficialProviderRequired);
-    }
+    let host = profiles
+        .get(&policy.issuer)
+        .and_then(|profile| profile.host.as_ref());
+    let issuer = eligibility_issuer(&policy.issuer, host)?;
     let mut endpoint = issuer
         .join("/api/me/apple-iap/eligibility")
         .map_err(|_| Error::InvalidRequest)?;

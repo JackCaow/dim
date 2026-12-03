@@ -11,6 +11,7 @@ import (
 )
 
 const mobileBusinessWait = 12 * time.Second
+const mobilePolicyRefresh = 15 * time.Second
 
 type mobileBackendMessage struct {
 	Version string          `json:"jsonrpc"`
@@ -41,6 +42,7 @@ type mobileBusiness struct {
 	directory   mobileDirectory
 	mobileRead  bool
 	modelQuery  bool
+	eligibility *accountIOSEligibility
 	endpointID  string
 	active      *mobileSubscription
 	attaching   string
@@ -55,7 +57,7 @@ var (
 	errMobileBackendRejected      = errors.New("The App Server rejected the read. Refresh and try again.")
 )
 
-func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage, backendClosed <-chan struct{}) error {
+func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage, backendClosed <-chan struct{}, checkPolicy mobilePolicyCheck, eligibility accountIOSEligibility) error {
 	if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
 		return err
 	}
@@ -113,11 +115,41 @@ func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend,
 		mobileRead: backend.mobileRead, modelQuery: backend.modelQuery, endpointID: "native-" + r.ticket.ComputerID,
 	}
 	business.directory.call = business.call
-	send := func(notice mobileNotification) error { return r.write(notice, time.Time{}) }
+	var refresh <-chan time.Time
+	var policyTimer *time.Timer
+	if checkPolicy != nil {
+		business.eligibility = &eligibility
+		policyTimer = time.NewTimer(mobilePolicyRefresh)
+		defer policyTimer.Stop()
+		refresh = policyTimer.C
+	}
+	recheck := func() error {
+		current, err := checkPolicy(ctx)
+		if err != nil {
+			return err
+		}
+		eligibility = current
+		policyTimer.Reset(mobilePolicyRefresh)
+		return nil
+	}
+	send := func(notice mobileNotification) error {
+		select {
+		case <-refresh:
+			if err := recheck(); err != nil {
+				return err
+			}
+		default:
+		}
+		return r.write(notice, time.Time{})
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-refresh:
+			if err := recheck(); err != nil {
+				return err
+			}
 		case serverFrame, open := <-serverFrames:
 			if !open || serverFrame.ID != nil || serverFrame.Method == "" {
 				return errMobileBackendRead
@@ -137,6 +169,11 @@ func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend,
 					return err
 				}
 				continue
+			}
+			if checkPolicy != nil {
+				if err := recheck(); err != nil {
+					return err
+				}
 			}
 			if err := r.write(business.respond(ctx, phoneFrame.request), time.Time{}); err != nil {
 				return err
