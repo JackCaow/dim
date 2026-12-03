@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,13 +14,63 @@ import (
 	"time"
 )
 
-const mobileCatalogLimit = 200
+const (
+	mobileCatalogLimit       = 200
+	mobileCatalogCursorLimit = 64
+	mobileCatalogCursorTTL   = 10 * time.Minute
+)
 
 type mobileReadRPC func(ctx context.Context, method string, params, result any) error
 
 type mobileDirectory struct {
-	call      mobileReadRPC
-	workspace map[string]string
+	call        mobileReadRPC
+	workspace   map[string]string
+	cursors     map[string]mobileCatalogCursor
+	cursorOrder []string
+}
+
+// Native catalog cursors can encode paths and other owner-only state. A token
+// identifies an entry on this authenticated connection and in this query only.
+type mobileCatalogScope struct {
+	workspace            bool
+	rootHash             string
+	excludeACP           bool
+	includeACPVisibility bool
+	limit                int
+}
+
+type mobileCatalogCursor struct {
+	native  string
+	scope   mobileCatalogScope
+	expires time.Time
+}
+
+func (d *mobileDirectory) nativeCursor(token string, scope mobileCatalogScope) (string, error) {
+	if token == "" {
+		return "", nil
+	}
+	cursor, known := d.cursors[token]
+	if !known || cursor.scope != scope || !time.Now().Before(cursor.expires) {
+		return "", errMobileDirectoryParams
+	}
+	return cursor.native, nil
+}
+
+func (d *mobileDirectory) mobileCursor(native string, scope mobileCatalogScope) string {
+	if native == "" {
+		return ""
+	}
+	if d.cursors == nil {
+		d.cursors = make(map[string]mobileCatalogCursor)
+	}
+	if len(d.cursorOrder) == mobileCatalogCursorLimit {
+		delete(d.cursors, d.cursorOrder[0])
+		d.cursorOrder = d.cursorOrder[1:]
+	}
+	token := rand.Text()
+	d.cursors[token] = mobileCatalogCursor{native: native, scope: scope, expires: time.Now().Add(mobileCatalogCursorTTL)}
+	d.cursorOrder = append(d.cursorOrder, token)
+	return token
 }
 
 type mobileWorkspaceListParams struct {
@@ -62,10 +113,10 @@ type mobileWorkspaceList struct {
 }
 
 type mobileSessionListParams struct {
-	ExcludeACP *bool  `json:"excludeAcp"`
-	RootHash   string `json:"workspaceRootHash"`
-	Cursor     string `json:"cursor"`
-	Limit      *int   `json:"limit"`
+	ExcludeACP *bool           `json:"excludeAcp"`
+	RootHash   json.RawMessage `json:"workspaceRootHash"`
+	Cursor     string          `json:"cursor"`
+	Limit      *int            `json:"limit"`
 }
 
 type v4CatalogParams struct {
@@ -125,6 +176,11 @@ func (d *mobileDirectory) workspaceList(ctx context.Context, raw json.RawMessage
 	if err != nil {
 		return mobileWorkspaceList{}, err
 	}
+	scope := mobileCatalogScope{workspace: true, excludeACP: params.ExcludeACP, includeACPVisibility: params.IncludeACPVisibility, limit: window.Limit}
+	window.Cursor, err = d.nativeCursor(params.Cursor, scope)
+	if err != nil {
+		return mobileWorkspaceList{}, err
+	}
 	page, err := d.workspaces(ctx, window)
 	if err != nil {
 		return mobileWorkspaceList{}, err
@@ -133,7 +189,7 @@ func (d *mobileDirectory) workspaceList(ctx context.Context, raw json.RawMessage
 	if page.NextCursor != "" && !paged {
 		return mobileWorkspaceList{}, errMobileDirectoryIncomplete
 	}
-	output := mobileWorkspaceList{Workspaces: make([]mobileWorkspaceItem, 0, len(page.Workspaces)), NextCursor: page.NextCursor}
+	output := mobileWorkspaceList{Workspaces: make([]mobileWorkspaceItem, 0, len(page.Workspaces)), NextCursor: d.mobileCursor(page.NextCursor, scope)}
 	if paged {
 		hasMore := page.NextCursor != ""
 		output.HasMore = &hasMore
@@ -191,28 +247,40 @@ func (d *mobileDirectory) sessionList(ctx context.Context, raw json.RawMessage) 
 	if err != nil {
 		return mobileSessionList{}, err
 	}
-	var cwd string
-	if params.RootHash != "" {
-		if decoded, err := hex.DecodeString(params.RootHash); err != nil || len(decoded) != sha256.Size || strings.ToLower(params.RootHash) != params.RootHash {
+	var rootHash string
+	if len(params.RootHash) != 0 {
+		if err := json.Unmarshal(params.RootHash, &rootHash); err != nil {
 			return mobileSessionList{}, errMobileDirectoryParams
 		}
-		cwd = d.workspace[params.RootHash]
+		if decoded, err := hex.DecodeString(rootHash); err != nil || len(decoded) != sha256.Size || strings.ToLower(rootHash) != rootHash {
+			return mobileSessionList{}, errMobileDirectoryParams
+		}
+	}
+	excludeACP := params.ExcludeACP != nil && *params.ExcludeACP
+	scope := mobileCatalogScope{rootHash: rootHash, excludeACP: excludeACP, limit: window.Limit}
+	window.Cursor, err = d.nativeCursor(params.Cursor, scope)
+	if err != nil {
+		return mobileSessionList{}, err
+	}
+	var cwd string
+	if rootHash != "" {
+		cwd = d.workspace[rootHash]
 		if cwd == "" {
 			return mobileSessionList{}, errMobileWorkspaceRefresh
 		}
 	}
 	query := v4CatalogParams{
-		mobileCatalogWindow: window, Cwd: cwd, WithACPSessions: params.ExcludeACP == nil || !*params.ExcludeACP, WithAutomation: true,
+		mobileCatalogWindow: window, Cwd: cwd, WithACPSessions: !excludeACP, WithAutomation: true,
 	}
 	page, err := d.sessions(ctx, query)
 	if err != nil {
 		return mobileSessionList{}, err
 	}
-	paged := params.ExcludeACP != nil || params.RootHash != "" || params.Cursor != "" || params.Limit != nil
+	paged := params.ExcludeACP != nil || rootHash != "" || params.Cursor != "" || params.Limit != nil
 	if page.NextCursor != "" && !paged {
 		return mobileSessionList{}, errMobileDirectoryIncomplete
 	}
-	output := mobileSessionList{Sessions: make([]mobileSessionItem, 0, len(page.Sessions)), NextCursor: page.NextCursor}
+	output := mobileSessionList{Sessions: make([]mobileSessionItem, 0, len(page.Sessions))}
 	if paged {
 		hasMore := page.NextCursor != ""
 		output.HasMore = &hasMore
@@ -224,6 +292,7 @@ func (d *mobileDirectory) sessionList(ctx context.Context, raw json.RawMessage) 
 		}
 		output.Sessions = append(output.Sessions, item)
 	}
+	output.NextCursor = d.mobileCursor(page.NextCursor, scope)
 	return output, nil
 }
 

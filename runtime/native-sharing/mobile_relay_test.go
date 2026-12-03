@@ -247,6 +247,13 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					sessions.Result.Sessions[0].ID != "session-fixture" || sessions.Result.Sessions[0].RootHash != root.RootHash {
 					t.Fatalf("encrypted scoped session list: %+v %v", sessions, err)
 				}
+				for i, params := range []string{`{"cursor":"owner-native-cursor"}`, `{"workspaceRootHash":null}`, `{"workspaceRootHash":""}`} {
+					var rejection mobileResponse
+					if err := json.Unmarshal(call(byte(8+i), "session.list", params), &rejection); err != nil ||
+						rejection.Error == nil || rejection.Error.Code != -32602 || rejection.Result != nil {
+						t.Fatalf("invalid scope reached the encrypted directory: %+v %v", rejection, err)
+					}
+				}
 				for i, method := range []string{"submit", "session.create_and_submit"} {
 					var rejection mobileResponse
 					if err := json.Unmarshal(call(byte(6+i), method, `{"message":"keep this draft"}`), &rejection); err != nil ||
