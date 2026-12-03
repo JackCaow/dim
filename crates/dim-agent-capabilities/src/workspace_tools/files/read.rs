@@ -169,6 +169,44 @@ pub(super) async fn run(
     Ok(result)
 }
 
+/// The portable display fields of an inline text read. The native result also
+/// carries a file binding for the workspace owner; no client can open it as a
+/// mobile resource. Image and offloaded results are outside this view.
+pub fn inline_text_read_display_fields(fields: &JsonObject) -> Option<JsonObject> {
+    if !fields.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "kind" | "path" | "size" | "revision" | "encoding" | "encodingSource" | "bom" | "eol"
+        )
+    }) || !matches!(fields.get("kind"), None | Some(Value::String(_)))
+        || fields.get("kind").is_some_and(|kind| kind != "text")
+        || fields
+            .get("path")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        || !fields
+            .get("revision")
+            .and_then(Value::as_str)
+            .is_some_and(|revision| {
+                revision.len() == 64 && revision.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        || fields.get("encoding").and_then(Value::as_object).is_none()
+        || fields
+            .get("encodingSource")
+            .and_then(Value::as_str)
+            .is_none()
+        || fields.get("bom").and_then(Value::as_str).is_none()
+        || fields.get("eol").and_then(Value::as_str).is_none()
+    {
+        return None;
+    }
+    let size = fields.get("size")?.as_u64()?;
+    Some(JsonObject::from_iter([
+        ("kind".to_owned(), Value::String("text".to_owned())),
+        ("size".to_owned(), Value::from(size)),
+    ]))
+}
+
 /// TS `offloadReadResultIfNeeded`: a successful text result longer than
 /// `READ_INLINE_MAX_CHARS` is written to the Session output directory and
 /// replaced by its path and a preview. Rust has no blob store; the file sits

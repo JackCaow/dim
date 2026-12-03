@@ -70,7 +70,7 @@ detail 只读本分支已发布且身份、sequence 同时匹配的完成压缩�
 
 拥有会话存储的本机 v4 连接通过 `hello` 的 `session.history.mobile` 能力识别此接口。移动适配器先 `session.attach` 并显式传 `mobile:true`，按返回的默认分支读取 `session.history.mobile`。读取参数沿用 transcript 的排他 `before` 和固定 `through`。首读省略 `through`，翻页沿用首读上界。响应包含实际 `historySource`，分支读取由活动 owner 或结束后的持久化树提供。
 
-历史和 `session.mobile.event` 复用同一套根会话事实投影。用户行使用 `dim_agent_types::markup::runtime_context` 判断注入内容。原生文件引用和未能安全转换的显示事实给出 `incomplete`；适配器遇到它应报告读取不完整。手机帧转换、历史与实时的交接及会话切换见 [移动协议 §2–3](../research/mobile-appserver-protocol.md#2-列表首次打开和翻页)。
+历史和 `session.mobile.event` 复用同一套根会话事实投影。用户行使用 `dim_agent_types::markup::runtime_context` 判断注入内容。内联文件读取保留可显示正文和经过文件工具确认的元信息。原生文件引用和无法端到端表达的可见内容以 `incomplete` 报告；适配器收到该事实时报告读取不完整。手机帧转换、历史与实时的交接及会话切换见 [移动协议 §2–3](../research/mobile-appserver-protocol.md#2-列表首次打开和翻页)。
 
 ## 3. 窗口与数据读取
 

@@ -1,10 +1,12 @@
 //! The local mobile adapter sees display facts, without ambient runtime input,
 //! native resource handles, or arbitrary event payloads.
+use dim_agent_capabilities::workspace_tools::files::inline_text_read_display_fields;
 use dim_agent_types::{
     AgentEvent, ContentBlock, EventKind, JsonObject, MessagePart, ToolCall, ToolContent,
     ToolResult, TurnOutcome, markup::runtime_context,
 };
 use serde::Serialize;
+use serde_json::Value;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,16 +88,28 @@ impl MobileToolResult {
                 |block| matches!(block, ContentBlock::Text { text } if portable_tool_text(text)),
             ),
         };
-        (content_supported
-            && result.blob_refs.as_ref().is_none_or(Vec::is_empty)
-            && result
-                .structured_content
+        if !content_supported
+            || result
+                .blob_refs
                 .as_ref()
-                .is_none_or(portable_tool_object))
-        .then(|| Self {
+                .is_some_and(|blobs| !blobs.is_empty())
+        {
+            return None;
+        }
+        let structured_content = match result.structured_content.as_ref() {
+            Some(fields) if portable_tool_fields(fields, &[]) => Some(fields.clone()),
+            Some(fields)
+                if result.is_error == Some(true) && portable_tool_fields(fields, &["code"]) =>
+            {
+                Some(fields.clone())
+            }
+            Some(fields) => Some(inline_text_read_display_fields(fields)?),
+            None => None,
+        };
+        Some(Self {
             call_id: call_id.to_owned(),
             content: result.content.clone(),
-            structured_content: result.structured_content.clone(),
+            structured_content,
             is_error: result.is_error,
         })
     }
@@ -108,36 +122,62 @@ fn portable_tool_text(text: &str) -> bool {
         let bytes = word.as_bytes();
         !word.starts_with('/')
             && !word.starts_with("\\\\")
-            && !word.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+            && !["file:", "blob:", "resource:", "img:"].into_iter().any(|scheme| {
+                word.get(..scheme.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            })
             && !matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
     })
 }
 
-fn portable_tool_object(object: &JsonObject) -> bool {
+// Unowned JSON is limited to scalar display values. Text-bearing fields use
+// the owning tool's known shape. A string inside an arbitrary object may be
+// a native handle even when it does not look like a filesystem path.
+fn portable_tool_fields(object: &JsonObject, text_fields: &[&str]) -> bool {
     object.iter().all(|(key, value)| {
-        if !portable_tool_text(key)
-            || matches!(
-                key.as_str(),
-                "fileId" | "blobId" | "absolutePath" | "outputPath"
-            )
-        {
-            return false;
-        }
-        portable_tool_value(value)
+        let field = key.replace('_', "").to_ascii_lowercase();
+        !matches!(
+            field.as_str(),
+            "fileid"
+                | "blobid"
+                | "resourceid"
+                | "resourceuri"
+                | "imageid"
+                | "attachmentid"
+                | "absolutepath"
+                | "outputpath"
+        ) && !key.is_empty()
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && match value {
+                Value::String(text) => {
+                    text_fields.contains(&key.as_str()) && portable_tool_text(text)
+                }
+                Value::Array(values) => values.iter().all(portable_tool_value),
+                Value::Object(object) => portable_tool_fields(object, &[]),
+                _ => true,
+            }
     })
 }
 
-fn portable_tool_value(value: &serde_json::Value) -> bool {
+fn portable_tool_value(value: &Value) -> bool {
     match value {
-        serde_json::Value::String(text) => portable_tool_text(text),
-        serde_json::Value::Array(values) => values.iter().all(portable_tool_value),
-        serde_json::Value::Object(object) => portable_tool_object(object),
+        Value::String(_) => false,
+        Value::Array(values) => values.iter().all(portable_tool_value),
+        Value::Object(object) => portable_tool_fields(object, &[]),
         _ => true,
     }
 }
 
 fn portable_tool_calls(request_id: &str, calls: &[ToolCall], dispatched: bool) -> MobileFact {
-    if calls.iter().all(|call| portable_tool_object(&call.input)) {
+    if calls.iter().all(|call| {
+        let fields: &[_] = match call.name.as_str() {
+            "read" => &["path", "encoding"],
+            "exec" => &["command", "title", "cwd"],
+            "write" => &["path", "content"],
+            "glob" | "grep" => &["pattern", "path", "glob"],
+            _ => &[],
+        };
+        portable_tool_text(&call.name) && portable_tool_fields(&call.input, fields)
+    }) {
         MobileFact::ToolCalls {
             request_id: request_id.to_owned(),
             calls: calls.to_vec(),
@@ -324,12 +364,35 @@ mod tests {
         assert_eq!(wire["callEventId"], "batch");
         assert_eq!(wire["results"][0]["structuredContent"]["count"], 4);
         assert_eq!(wire["results"][0]["content"], "done");
+        let read = event_with(
+            fields(json!({
+                "path":"/private/native/path", "kind":"text", "size":27,
+                "revision": "f".repeat(64), "encoding":{"kind":"utf8"},
+                "encodingSource":"utf8-policy", "bom":"none", "eol":"none"
+            })),
+            "1\tdim2446-fixture-tool-output",
+        );
+        let wire = serde_json::to_value(MobileEvent::new(&read).unwrap()).unwrap();
+        assert_eq!(
+            wire["results"][0]["content"],
+            "1\tdim2446-fixture-tool-output"
+        );
+        assert_eq!(
+            wire["results"][0]["structuredContent"],
+            json!({"kind":"text","size":27})
+        );
+        assert!(!wire.to_string().contains("/private/native/path"));
         for native in [
             event_with(
                 fields(json!({ "nested": [{ "path": "/private/native" }] })),
                 "done",
             ),
             event_with(fields(json!({ "fileId": "native-file" })), "done"),
+            event_with(
+                fields(json!({ "unfamiliar": { "handle": "opaque" } })),
+                "done",
+            ),
+            event_with(fields(json!({ "nested": { "resource_id": 123 } })), "done"),
             event_with(fields(json!({})), r"Generated (`C:\private\native`)"),
             event_with(fields(json!({})), "Generated file:///private/native"),
         ] {
