@@ -110,7 +110,7 @@ pub enum Call {
     WorkspaceSummaries(WorkspaceSummaries),
     Attach(Attach),
     Detach(SessionId),
-    Submit(Submit),
+    Submit(Submit, Option<dim_agent_types::IosExecutionPolicy>),
     InputLookup(InputLookup),
     History(History),
     HistoryDisplay(History, bool, bool, bool),
@@ -180,7 +180,7 @@ impl Call {
     /// Methods that act on the line the Session's conversation is on when the
     /// caller names none (design §9, §15).
     pub(crate) fn defaults_to_the_default_branch(&self) -> bool {
-        matches!(self, Self::Submit(_) | Self::Stop(_) | Self::Idle(_))
+        matches!(self, Self::Submit(..) | Self::Stop(_) | Self::Idle(_))
     }
     /// Methods of the UI registry (Tui design §3.6); local transport only.
     pub(crate) fn is_ui_host(&self) -> bool {
@@ -849,6 +849,19 @@ pub struct Submit {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub mode: Option<InputMode>,
 }
+pub(crate) const IOS_SUBMIT_METHOD: &str = "session.submit.ios";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SubmitIos {
+    session_id: String,
+    branch_id: String,
+    #[serde(deserialize_with = "submission_id")]
+    submission_id: String,
+    text: String,
+    policy: dim_agent_types::IosExecutionPolicy,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputLookup {
@@ -972,7 +985,7 @@ pub struct BranchCreate {
 /// Methods still decoded by the built-in protocol cannot be shadowed by
 /// runtime contributions. Session-looking names not listed here remain valid
 /// contributed names (for example `session.shell`).
-const BUILTIN_METHODS: [&str; 48] = [
+const BUILTIN_METHODS: [&str; 49] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1000,6 +1013,7 @@ const BUILTIN_METHODS: [&str; 48] = [
     "session.attach",
     "session.detach",
     "session.submit",
+    IOS_SUBMIT_METHOD,
     "session.input_lookup",
     "session.history",
     "session.history.display",
@@ -1092,7 +1106,21 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.workspace.summaries" => Call::WorkspaceSummaries(params(raw_params)?),
             "session.attach" => Call::Attach(params(raw_params)?),
             "session.detach" => Call::Detach(params(raw_params)?),
-            "session.submit" => Call::Submit(params(raw_params)?),
+            "session.submit" => Call::Submit(params(raw_params)?, None),
+            IOS_SUBMIT_METHOD => {
+                let input: SubmitIos = params(raw_params)?;
+                Call::Submit(
+                    Submit {
+                        session_id: input.session_id,
+                        submission_id: Some(input.submission_id),
+                        branch_id: Some(input.branch_id),
+                        text: Some(input.text),
+                        user: None,
+                        mode: Some(InputMode::Queue),
+                    },
+                    Some(input.policy),
+                )
+            }
             "session.input_lookup" => Call::InputLookup(params(raw_params)?),
             "session.history" => Call::History(params(raw_params)?),
             "session.history.display" => {
@@ -1624,6 +1652,11 @@ pub struct SubmitResult {
 pub enum InputLookupResult {
     Accepted {
         event: Arc<AgentEvent>,
+        #[serde(
+            rename = "executionAuthorized",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        execution_authorized: bool,
         #[serde(rename = "executionRejection", skip_serializing_if = "Option::is_none")]
         execution_rejection: Option<dim_agent_types::InputDeletionReason>,
     },

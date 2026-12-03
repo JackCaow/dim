@@ -488,6 +488,7 @@ async fn web_entry_admits_token_holders_to_sessions_and_safe_management() {
         "modality.task.submit",
         "modality.task.export",
         "schedule.unreviewed",
+        "session.submit.ios",
     ] {
         assert!(!features.contains(&json!(method)), "{method}");
     }
@@ -510,6 +511,37 @@ async fn web_entry_admits_token_holders_to_sessions_and_safe_management() {
         .await;
     assert_ok(&created);
     let session_id = created["result"]["sessionId"].as_str().unwrap();
+    let submission = uuid::Uuid::new_v4();
+    let restricted = json!({
+        "sessionId":session_id, "branchId":"main", "submissionId":submission,
+        "text":"restricted input", "policy":{
+            "owner":"fixture/1",
+            "clientPolicy":{"name":"ios_nano_v1","issuer":"fixture","subject":"account"}
+        }
+    });
+    assert_eq!(
+        web.rpc("session.submit.ios", restricted.clone()).await["error"]["data"]["appError"],
+        "unknown_method"
+    );
+    assert!(
+        !local
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.submit.ios"))
+    );
+    assert_eq!(
+        local.rpc("session.submit.ios", restricted).await["error"]["data"]["appError"],
+        "unknown_method"
+    );
+    assert_eq!(
+        web.rpc(
+            "session.input_lookup",
+            json!({"sessionId":session_id,"branchId":"main","submissionId":submission})
+        )
+        .await["result"]["status"],
+        "unknown"
+    );
     let client = reqwest::Client::new();
     let upload_url = format!("http://{address}/api/sessions/{session_id}/files");
     let content = "x".repeat(16 * 1024 * 1024);

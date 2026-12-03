@@ -2665,6 +2665,12 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
     let account = login(&providers, &fixture.base).await;
     let mut native = client_for(&server).await;
     let mut observer = client_for(&server).await;
+    assert!(
+        observer
+            .features()
+            .iter()
+            .any(|feature| feature == "session.submit.ios")
+    );
     native
         .rpc("provider.refresh", json!({"providerId":PROVIDER}))
         .await
@@ -2678,24 +2684,29 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
         .await
         .unwrap();
     let id = created["sessionId"].as_str().unwrap();
-    let line = server
-        .agent()
-        .unwrap()
-        .routed_session(id)
-        .unwrap()
-        .line("main")
-        .unwrap();
     let select = |model: &str| json!({"sessionId":id,"branchId":"main","providerId":PROVIDER,"modelId":model});
+    let policy = |channel| IosExecutionPolicy {
+        owner: format!("{}/{}", account.credential_epoch, account.generation),
+        client_policy: IosClientPolicy {
+            name: channel,
+            issuer: fixture.base.clone(),
+            subject: "fixture-subject".into(),
+        },
+    };
+    let input_target = |submission: &str| {
+        json!({
+            "sessionId":id, "branchId":"main", "submissionId":submission,
+        })
+    };
+    let protected_request = |submission: &str, channel, text: &str| {
+        let mut request = input_target(submission);
+        request["text"] = json!(text);
+        request["policy"] = json!(policy(channel));
+        request
+    };
     let protected_input = |channel, text| InputMessageData {
         submission_id: Some(uuid::Uuid::new_v4().to_string()),
-        ios_execution_policy: Some(IosExecutionPolicy {
-            owner: format!("{}/{}", account.credential_epoch, account.generation),
-            client_policy: IosClientPolicy {
-                name: channel,
-                issuer: fixture.base.clone(),
-                subject: "fixture-subject".into(),
-            },
-        }),
+        ios_execution_policy: Some(policy(channel)),
         ..InputMessageData::text(text, None)
     };
     native
@@ -2710,9 +2721,33 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
         .unwrap()
         .unwrap();
     assert_eq!(first.model_id, "fixture-model");
-    let rejected = protected_input(IosPolicyName::Store, "protected and rejected");
-    let submission = rejected.submission_id.clone().unwrap();
-    let saved = line.context().input(rejected).await.unwrap();
+    let submission = uuid::Uuid::new_v4().to_string();
+    let rejected = protected_request(&submission, IosPolicyName::Store, "protected and rejected");
+    assert!(
+        observer
+            .rpc("session.submit", rejected.clone())
+            .await
+            .is_err(),
+        "ordinary submission cannot carry a policy"
+    );
+    assert_eq!(
+        observer
+            .rpc("session.input_lookup", input_target(&submission))
+            .await
+            .unwrap()["status"],
+        "unknown"
+    );
+    let saved = observer
+        .rpc("session.submit.ios", rejected.clone())
+        .await
+        .unwrap();
+    let pending = observer
+        .rpc("session.input_lookup", input_target(&submission))
+        .await
+        .unwrap();
+    assert_eq!(pending["event"]["id"], saved["event"]["id"]);
+    assert!(pending.get("executionAuthorized").is_none(), "{pending}");
+    assert!(pending.get("executionRejection").is_none(), "{pending}");
     native
         .rpc("session.model.update", select("fixture-claude"))
         .await
@@ -2721,15 +2756,11 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
     tokio::time::timeout(HANG, async {
         loop {
             let found = observer
-                .rpc(
-                    "session.input_lookup",
-                    json!({
-                        "sessionId":id,"branchId":"main","submissionId":submission,
-                    }),
-                )
+                .rpc("session.input_lookup", input_target(&submission))
                 .await
                 .unwrap();
-            assert_eq!(found["event"]["id"], saved.event.id);
+            assert_eq!(found["event"]["id"], saved["event"]["id"]);
+            assert!(found.get("executionAuthorized").is_none(), "{found}");
             if let Some(reason) = found.get("executionRejection") {
                 assert_eq!(reason, "execution_authorization_denied");
                 break;
@@ -2740,17 +2771,20 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
     .await
     .unwrap();
     assert!(requests.try_recv().is_err());
+    let repeated = observer.rpc("session.submit.ios", rejected).await.unwrap();
+    assert_eq!(repeated["event"]["id"], saved["event"]["id"]);
 
     native
         .rpc("session.model.update", select("fixture-model"))
         .await
         .unwrap();
     fixture.service.ios_wait.store(true, Ordering::SeqCst);
-    line.context()
-        .input(protected_input(
-            IosPolicyName::Nano,
-            "protected and authorized",
-        ))
+    let submission = uuid::Uuid::new_v4().to_string();
+    let allowed_receipt = observer
+        .rpc(
+            "session.submit.ios",
+            protected_request(&submission, IosPolicyName::Nano, "protected and authorized"),
+        )
         .await
         .unwrap();
     tokio::time::timeout(HANG, fixture.service.ios_started.notified())
@@ -2766,6 +2800,13 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
         .unwrap()
         .unwrap();
     assert_eq!(allowed.model_id, "fixture-model");
+    let found = observer
+        .rpc("session.input_lookup", input_target(&submission))
+        .await
+        .unwrap();
+    assert_eq!(found["event"]["id"], allowed_receipt["event"]["id"]);
+    assert_eq!(found["executionAuthorized"], true);
+    assert!(found.get("executionRejection").is_none(), "{found}");
     let policies = &allowed.metadata.as_ref().unwrap().ios_execution_policies;
     assert_eq!(policies.len(), 1);
     assert_eq!(policies[0].client_policy.name, IosPolicyName::Nano);
@@ -2798,7 +2839,6 @@ async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuratio
     );
     drop(observer);
     drop(native);
-    drop(line);
     server.shutdown();
     server.join().await.unwrap();
 

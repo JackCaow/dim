@@ -13,7 +13,9 @@ use dim_agent_runtime::{
     QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue,
     TimelineQuery,
 };
-use dim_agent_types::{BranchSource, EventKind, InputBlock, InputMode, TimelinePosition};
+use dim_agent_types::{
+    BranchSource, EventKind, InputBlock, InputMode, IosExecutionPolicy, TimelinePosition,
+};
 
 fn publication_unknown() -> RpcError {
     RpcError::app(
@@ -41,7 +43,12 @@ impl Connection {
             .map_err(|CheckInterrupted| RpcError::reloading())
     }
 
-    pub(super) async fn submit(&self, rpc: &RpcService, params: Submit) -> Result<Reply, RpcError> {
+    pub(super) async fn submit(
+        &self,
+        rpc: &RpcService,
+        params: Submit,
+        ios_execution_policy: Option<IosExecutionPolicy>,
+    ) -> Result<Reply, RpcError> {
         if params.text.is_some() && params.user.is_some() {
             return Err(RpcError::invalid("text and user are mutually exclusive"));
         }
@@ -87,6 +94,7 @@ impl Connection {
             submission_id: params.submission_id,
             user,
             mode: params.mode,
+            ios_execution_policy,
             ..InputMessageData::default()
         };
         // The checks' contexts are appended to the operator's own content, so
@@ -284,15 +292,8 @@ impl Connection {
         let Some(event) = line.context().lookup(params.submission_id).await? else {
             return Ok(Reply::InputLookup(InputLookupResult::Unknown));
         };
-        let execution_rejection = if matches!(&event.kind, EventKind::InputMessage(input) if input.ios_execution_policy.is_some())
+        let (execution_authorized, execution_rejection) = if matches!(&event.kind, EventKind::InputMessage(input) if input.ios_execution_policy.is_some())
         {
-            let matched = |path: &str, value: String| QueryFilter::Compare {
-                left: QueryOperand::Field { path: path.into() },
-                comparison: QueryComparison::Eq,
-                right: QueryOperand::Value {
-                    value: value.into(),
-                },
-            };
             let receipt = line
                 .query(TimelineQuery {
                     scope: dim_agent_runtime::TimelineQueryScope::Branch,
@@ -302,8 +303,21 @@ impl Connection {
                     query: QuerySpec {
                         filter: Some(QueryFilter::And {
                             conditions: vec![
-                                matched("kind", "input/deleted".into()),
-                                matched("data.input_id", event.id.clone()),
+                                QueryFilter::In {
+                                    value: QueryOperand::Field {
+                                        path: "kind".into(),
+                                    },
+                                    values: vec!["input/applied".into(), "input/deleted".into()],
+                                },
+                                QueryFilter::Compare {
+                                    left: QueryOperand::Field {
+                                        path: "data.input_id".into(),
+                                    },
+                                    comparison: QueryComparison::Eq,
+                                    right: QueryOperand::Value {
+                                        value: event.id.clone().into(),
+                                    },
+                                },
                             ],
                         }),
                         select: QuerySelect::Events,
@@ -318,17 +332,19 @@ impl Connection {
                 })
                 .await?;
             let QueryOutput::Events { events } = receipt.result else {
-                unreachable!("input deletion query returns events")
+                unreachable!("execution decision query returns events")
             };
-            events.first().and_then(|row| match &row.event.kind {
-                EventKind::InputDeleted(data) => data.reason,
-                _ => unreachable!("input deletion query selects deletions"),
-            })
+            match events.first().map(|row| &row.event.kind) {
+                Some(EventKind::InputApplied(data)) => (data.ios_execution.is_some(), None),
+                Some(EventKind::InputDeleted(data)) => (false, data.reason),
+                _ => (false, None),
+            }
         } else {
-            None
+            (false, None)
         };
         Ok(Reply::InputLookup(InputLookupResult::Accepted {
             event,
+            execution_authorized,
             execution_rejection,
         }))
     }

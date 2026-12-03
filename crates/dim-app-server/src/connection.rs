@@ -837,7 +837,18 @@ impl Connection {
             ));
         }
         let (session_id, branch) = match call {
-            Call::Submit(p) => {
+            Call::Submit(p, policy) => {
+                if policy.is_some()
+                    && (self.entry != Entry::Local
+                        || self.protocol_version() != 4
+                        || rpc.config.product_home.is_none())
+                {
+                    return Err(RpcError::app(
+                        -32601,
+                        "unknown_method",
+                        "Restricted submission requires a local v4 product connection",
+                    ));
+                }
                 if p.submission_id.is_some() && self.protocol_version() < 3 {
                     return Err(RpcError::invalid("submissionId requires protocol v3"));
                 }
@@ -1097,7 +1108,7 @@ impl Connection {
             return Some(self.ui(call).await);
         }
         let session_id = match &call {
-            Call::Submit(p) => Some(&p.session_id),
+            Call::Submit(p, _) => Some(&p.session_id),
             Call::InputLookup(p) => Some(&p.session_id),
             Call::History(p) | Call::HistoryDisplay(p, ..) => Some(&p.session_id),
             Call::HistoryDetail(p) => Some(&p.session_id),
@@ -1472,7 +1483,7 @@ impl Connection {
                 }
                 Ok(Reply::empty())
             }
-            Call::Submit(params) => self.submit(rpc, params).await,
+            Call::Submit(params, policy) => self.submit(rpc, params, policy).await,
             Call::InputLookup(params) => self.input_lookup(rpc, params).await,
             Call::History(params) => self.history(rpc, params, false, false, false, false).await,
             Call::HistoryDisplay(params, tail, transcript, mobile) => {
