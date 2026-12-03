@@ -73,10 +73,11 @@ func (b *mobileBusiness) modelList(ctx context.Context, raw json.RawMessage) (mo
 	}
 	workspace := params.WorkspaceRootHash
 	if params.ProjectID != "" {
-		if workspace != "" && workspace != params.ProjectID {
+		project := strings.TrimPrefix(params.ProjectID, b.endpointID+":")
+		if project == "" || workspace != "" && workspace != project {
 			return mobileModelList{}, errMobileDirectoryParams
 		}
-		workspace = params.ProjectID
+		workspace = project
 	}
 	if workspace != "" && b.directory.workspace[workspace] == "" {
 		if _, err := b.directory.workspaces(ctx, mobileCatalogWindow{Limit: mobileCatalogLimit}); err != nil {

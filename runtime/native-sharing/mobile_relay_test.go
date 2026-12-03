@@ -272,7 +272,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					sessions.Result.Sessions[0].ID != "session-fixture" || sessions.Result.Sessions[0].RootHash != root.RootHash {
 					t.Fatalf("encrypted scoped session list: %+v %v", sessions, err)
 				}
-				modelParams := fmt.Sprintf(`{"projectId":%q,"workspaceRootHash":%q,"endpointId":"native-computer","refresh":true}`, root.ID, root.RootHash)
+				modelParams := fmt.Sprintf(`{"projectId":%q,"workspaceRootHash":%q,"endpointId":"native-computer","refresh":true}`, "native-computer:"+root.ID, root.RootHash)
 				modelWire := call(11, "model.list", modelParams)
 				var models struct {
 					ID     int
