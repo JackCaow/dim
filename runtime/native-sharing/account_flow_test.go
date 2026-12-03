@@ -272,8 +272,8 @@ func TestNativeConnectionCredentialsFollowTheDeviceAuthorization(t *testing.T) {
 	}
 	paired := accountDevice{ID: "pair", DeviceID: "host", ClientDeviceID: installationID(client.PublicKey().Bytes()), Generation: "first"}
 	baseTicket := accountTicket{AccountID: "fixture", ComputerID: paired.DeviceID, AuthorizedClientID: paired.ID, Generation: paired.Generation, ClientDeviceID: paired.ClientDeviceID, HostKey: host.PublicKey().Bytes(), ClientKey: client.PublicKey().Bytes(), ExpiresAt: time.Now().Add(time.Minute), Relay: "ws://127.0.0.1:12345"}
-	var authorized atomic.Bool
-	authorized.Store(true)
+	var currentGrant atomic.Pointer[accountDevice]
+	currentGrant.Store(&paired)
 	requests := make(chan accountTicket, 2)
 	var attempts atomic.Int32
 	mux := http.NewServeMux()
@@ -282,7 +282,7 @@ func TestNativeConnectionCredentialsFollowTheDeviceAuthorization(t *testing.T) {
 			t.Error("wrong installation")
 		}
 		hosts := []accountComputer{}
-		if authorized.Load() {
+		if currentGrant.Load() != nil {
 			hosts = append(hosts, accountComputer{ID: paired.DeviceID, Name: "Desk", HostKey: host.PublicKey().Bytes()})
 		}
 		json.NewEncoder(w).Encode(map[string]any{"devices": hosts})
@@ -292,8 +292,8 @@ func TestNativeConnectionCredentialsFollowTheDeviceAuthorization(t *testing.T) {
 	})
 	mux.HandleFunc("GET /v1/remote/devices/host/authorized-clients", func(w http.ResponseWriter, r *http.Request) {
 		list := []accountDevice{}
-		if authorized.Load() {
-			list = append(list, paired)
+		if grant := currentGrant.Load(); grant != nil {
+			list = append(list, *grant)
 		}
 		json.NewEncoder(w).Encode(map[string]any{"authorizedClients": list})
 	})
@@ -347,6 +347,27 @@ func TestNativeConnectionCredentialsFollowTheDeviceAuthorization(t *testing.T) {
 	changed := inbound
 	changed.Ticket = &replaced
 	denied(changed)
+	for _, platform := range []string{"android", "ios", "web"} {
+		conflicting := paired
+		conflicting.Platform = platform
+		currentGrant.Store(&conflicting)
+		denied(inbound)
+	}
+	mobile := paired
+	mobile.ClientDeviceID = "mobile-installation"
+	mobile.Platform = "android"
+	currentGrant.Store(&mobile)
+	mobileTicket := *inbound.Ticket
+	mobileTicket.ClientDeviceID = mobile.ClientDeviceID
+	changed.Ticket = &mobileTicket
+	denied(changed)
+	currentGrant.Store(&paired)
+	denied(changed)
+	repaired := paired
+	repaired.Generation = "second"
+	currentGrant.Store(&repaired)
+	denied(inbound)
+	currentGrant.Store(&paired)
 	expired := *inbound.Ticket
 	expired.ExpiresAt = time.Now()
 	changed.Ticket = &expired
@@ -356,7 +377,7 @@ func TestNativeConnectionCredentialsFollowTheDeviceAuthorization(t *testing.T) {
 	if _, err := accountCredential(t.Context(), clientHome, old); err == nil || attempts.Load() != 2 {
 		t.Fatal("a retired authorization requested a new ticket")
 	}
-	authorized.Store(false)
+	currentGrant.Store(nil)
 	denied(inbound)
 	if _, err := accountCredential(t.Context(), clientHome, op); err == nil {
 		t.Fatal("revoked controller could still obtain a credential")

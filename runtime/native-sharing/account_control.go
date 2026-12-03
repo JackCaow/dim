@@ -189,13 +189,16 @@ func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint
 		Capabilities []string `json:"capabilities"`
 	}{state.ComputerID, "Dim", "computer", id, "Dim", []string{"dim.app-server.v4"}}
 	var registered struct {
-		Endpoint registeredDevice `json:"endpoint"`
+		Endpoint struct {
+			ID        string `json:"id"`
+			AccountID string `json:"accountId"`
+		} `json:"endpoint"`
 	}
 	if err := op.call(ctx, http.MethodPut, []string{"endpoints", id}, nil, reg, &registered); err != nil {
 		return err
 	}
-	if registered.Endpoint.ID != id {
-		return errors.New("manager registered a different endpoint")
+	if registered.Endpoint.ID != id || registered.Endpoint.AccountID == "" {
+		return errors.New("manager did not confirm the account endpoint")
 	}
 	base, err := url.Parse(state.Manager)
 	if err != nil {
@@ -276,7 +279,7 @@ func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint
 			t := e.Ticket
 			rows := peers.snapshot()
 			code := ""
-			if t.ComputerID != state.ComputerID || t.AccountID == "" || !validSegment(t.ID) || !time.Now().Before(t.ExpiresAt) {
+			if t.ComputerID != state.ComputerID || t.AccountID != registered.Endpoint.AccountID || !validSegment(t.ID) || !time.Now().Before(t.ExpiresAt) {
 				code = "host_not_ready"
 			} else if old, exists := rows[t.AuthorizedClientID]; exists && old.ticket == t.ID {
 				continue

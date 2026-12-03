@@ -56,6 +56,7 @@ type accountDevice struct {
 	ClientDeviceID   string `json:"clientDeviceId"`
 	ClientDeviceName string `json:"clientDeviceName"`
 	Generation       string `json:"generation"`
+	Platform         string `json:"platform,omitempty"`
 }
 
 func deviceExchangeKey(dir string) (*ecdh.PrivateKey, error) {

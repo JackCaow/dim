@@ -1060,6 +1060,13 @@ test('account device lifecycle isolates two active computers', {
     assert.notEqual((await connect(selected.label)).code, 0);
     const command = await connect(selector);
     assert.equal(command.code, 0, command.err);
+    const otherAccount = path.join(root, 'other-ticket-account');
+    await writeFile(otherAccount, '');
+    try {
+      assert.notEqual((await connect(selector)).code, 0, 'a ticket for another account must not reach the shared terminal');
+    } finally {
+      await rm(otherAccount);
+    }
     first = await tunnel('first');
     second = await tunnel('second');
     assert.equal(first.hello.instanceId, direct.hello.instanceId);

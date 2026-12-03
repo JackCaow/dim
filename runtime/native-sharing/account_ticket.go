@@ -29,6 +29,44 @@ type accountTicket struct {
 	ClientPolicy       json.RawMessage `json:"clientPolicy"`
 }
 
+type accountReceiver uint8
+
+const (
+	accountReceiverNative accountReceiver = iota + 1
+	accountReceiverMobile
+)
+
+func (op accountOperation) hostAuthorization(ctx context.Context, ticket accountTicket) (accountDevice, error) {
+	if ticket.ComputerID != op.ComputerID || ticket.AuthorizedClientID != op.AuthorizedClientID || ticket.Generation != op.Generation || ticket.ClientDeviceID == "" {
+		return accountDevice{}, errors.New("connection ticket does not match the requested authorization")
+	}
+	devices, err := op.authorizedClients(ctx)
+	if err != nil {
+		return accountDevice{}, err
+	}
+	for _, device := range devices {
+		if device.ID == ticket.AuthorizedClientID && device.Generation == ticket.Generation && device.ClientDeviceID == ticket.ClientDeviceID {
+			return device, nil
+		}
+	}
+	return accountDevice{}, errors.New("connecting device is no longer authorized")
+}
+
+func (t accountTicket) receiver(device accountDevice) (accountReceiver, error) {
+	stableKey := installationID(t.ClientKey) == device.ClientDeviceID
+	switch device.Platform {
+	case "":
+		if stableKey {
+			return accountReceiverNative, nil
+		}
+	case "android", "ios":
+		if !stableKey {
+			return accountReceiverMobile, nil
+		}
+	}
+	return 0, errors.New("authorization does not identify a compatible account receiver")
+}
+
 type accountComputer struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
@@ -97,22 +135,19 @@ func accountCredential(ctx context.Context, dir string, op accountOperation) (rc
 		}
 		ticket = *op.Ticket
 		peer = ticket.ClientKey
-		if len(peer) != 32 || installationID(peer) != ticket.ClientDeviceID || !bytes.Equal(ticket.HostKey, own) {
+		if len(peer) != 32 || !bytes.Equal(ticket.HostKey, own) {
 			return empty, errors.New("ticket belongs to another computer")
 		}
-		devices, err := op.authorizedClients(ctx)
+		device, err := op.hostAuthorization(ctx, ticket)
 		if err != nil {
 			return empty, err
 		}
-		allowed := false
-		for _, device := range devices {
-			if device.ID == op.AuthorizedClientID && device.Generation == op.Generation && device.ClientDeviceID == ticket.ClientDeviceID {
-				allowed = true
-				break
-			}
+		receiver, err := ticket.receiver(device)
+		if err != nil {
+			return empty, err
 		}
-		if !allowed {
-			return empty, errors.New("connecting device is no longer authorized")
+		if receiver != accountReceiverNative {
+			return empty, errors.New("mobile account receiver is unavailable")
 		}
 	default:
 		return empty, errors.New("unknown credential role")

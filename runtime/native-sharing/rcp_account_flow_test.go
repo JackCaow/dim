@@ -21,6 +21,8 @@ import (
 	"golang.org/x/oauth2"
 )
 
+const fixtureManagerAccount = "manager-fixture"
+
 type accountFixture struct {
 	root    string
 	mu      sync.Mutex
@@ -38,7 +40,7 @@ func (f *accountFixture) manager() http.Handler {
 		json.NewEncoder(w).Encode(v)
 	}
 	mux.HandleFunc("PUT /v1/remote/endpoints/{endpoint}", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, map[string]any{"endpoint": registeredDevice{r.PathValue("endpoint")}})
+		reply(w, map[string]any{"endpoint": map[string]string{"id": r.PathValue("endpoint"), "accountId": fixtureManagerAccount}})
 	})
 	mux.HandleFunc("GET /v1/remote/daemon/control", func(w http.ResponseWriter, r *http.Request) {
 		up := websocket.Upgrader{}
@@ -137,7 +139,10 @@ func (f *accountFixture) manager() http.Handler {
 			w.WriteHeader(403)
 			return
 		}
-		ticket := accountTicket{ID: rand.Text(), ComputerID: f.host.ID, AccountID: "fixture", AuthorizedClientID: c.ID, Generation: c.Generation, ClientDeviceID: c.ClientDeviceID, HostKey: f.host.HostKey, ClientKey: req.ClientPublicKey, ExpiresAt: time.Now().Add(8 * time.Second), Relay: f.relay}
+		ticket := accountTicket{ID: rand.Text(), ComputerID: f.host.ID, AccountID: fixtureManagerAccount, AuthorizedClientID: c.ID, Generation: c.Generation, ClientDeviceID: c.ClientDeviceID, HostKey: f.host.HostKey, ClientKey: req.ClientPublicKey, ExpiresAt: time.Now().Add(8 * time.Second), Relay: f.relay}
+		if _, err := os.Stat(filepath.Join(f.root, "other-ticket-account")); err == nil {
+			ticket.AccountID = "other"
+		}
 		done := make(chan bool, 1)
 		f.results[ticket.ID] = done
 		var sent bool
