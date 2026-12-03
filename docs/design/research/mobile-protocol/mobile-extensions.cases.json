@@ -1,4 +1,8 @@
 [
+  {"shape": "ForkErrorData", "valid": true, "value": {"kind": "fork_created", "sessionId": "copy"}},
+  {"shape": "ForkErrorData", "valid": true, "value": {"kind": "fork_unknown"}},
+  {"shape": "ForkErrorData", "valid": false, "value": {"kind": "fork_created"}},
+  {"shape": "ForkErrorData", "valid": false, "value": {"kind": "fork_unknown", "sessionId": "guess"}},
   {
     "shape": "ExistingTarget",
     "valid": true,

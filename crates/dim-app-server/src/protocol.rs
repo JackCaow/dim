@@ -121,6 +121,7 @@ pub enum Call {
     Close(SessionId),
     Delete(Delete),
     Fork(Fork),
+    ForkPoint(ForkPoint),
     ApprovalRespond(ApprovalRespond),
     BranchCreate(BranchCreate),
     BranchEnd(BranchEnd),
@@ -821,6 +822,23 @@ pub struct Fork {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub expected_config: Option<dim_agent_types::SessionConfigExpectation>,
 }
+/// `session.fork.resolve`: resolve a displayed root message to a checked fork cut.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForkPoint {
+    pub session_id: String,
+    pub branch_id: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub anchor: Option<ForkAnchor>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ForkAnchor {
+    User { id: String },
+    Assistant { id: String },
+    Result { id: String },
+}
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Attach {
@@ -985,7 +1003,7 @@ pub struct BranchCreate {
 /// Methods still decoded by the built-in protocol cannot be shadowed by
 /// runtime contributions. Session-looking names not listed here remain valid
 /// contributed names (for example `session.shell`).
-const BUILTIN_METHODS: [&str; 49] = [
+const BUILTIN_METHODS: [&str; 50] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1025,6 +1043,7 @@ const BUILTIN_METHODS: [&str; 49] = [
     "session.close",
     "session.delete",
     "session.fork",
+    "session.fork.resolve",
     "approval.respond",
     "session.branch_create",
     "session.branch_end",
@@ -1147,6 +1166,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.close" => Call::Close(params(raw_params)?),
             "session.delete" => Call::Delete(params(raw_params)?),
             "session.fork" => Call::Fork(params(raw_params)?),
+            "session.fork.resolve" => Call::ForkPoint(params(raw_params)?),
             "approval.respond" => Call::ApprovalRespond(params(raw_params)?),
             "session.branch_create" => Call::BranchCreate(params(raw_params)?),
             "session.branch_end" => Call::BranchEnd(params(raw_params)?),
@@ -1425,6 +1445,11 @@ pub struct ForkResult {
     pub session_id: String,
     pub sequence: u64,
 }
+
+#[derive(Debug, Serialize)]
+pub struct ForkPointResult {
+    pub at: u64,
+}
 /// The `session.delete` reply (S5c §3.1): `deleted` is true when this call
 /// removed the Session's stored rows, or, in a daemon without a native
 /// store, a loaded Session.
@@ -1672,6 +1697,7 @@ pub enum Reply {
     ModelPreview(ModelPreviewResult),
     AccountExpiration(AccountExpiration),
     Fork(ForkResult),
+    ForkPoint(ForkPointResult),
     /// The `session.delete` reply: whether this call removed the Session.
     Deleted(DeleteResult),
     /// The attached Session's directory record, with `model` and

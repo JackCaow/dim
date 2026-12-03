@@ -4,6 +4,17 @@
   "title": "Mobile session conversion profile: negotiated extensions",
   "description": "Payloads of the capabilities negotiated after hello. The base mobile and App Server schemas keep describing the existing wire; these definitions add negotiated fields and the mobile methods that carry them.",
   "$defs": {
+    "ForkErrorData": {
+      "type": "object",
+      "properties": {
+        "kind": {"enum": ["fork_unknown", "fork_created"]},
+        "sessionId": {"type": "string", "minLength": 1}
+      },
+      "required": ["kind"], "additionalProperties": false,
+      "if": {"properties": {"kind": {"const": "fork_created"}}},
+      "then": {"required": ["sessionId"]},
+      "else": {"not": {"required": ["sessionId"]}}
+    },
     "ExistingTarget": {
       "type": "object",
       "properties": {

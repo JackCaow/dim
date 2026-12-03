@@ -202,7 +202,7 @@
           {
             "wire": "mobile",
             "schema": "ErrorReply",
-            "frame": {"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "Unknown fork boundary"}}
+            "frame": {"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "This message cannot be used as a copy point for the current conversation."}}
           }
         ]
       }
@@ -465,155 +465,65 @@
   },
   {
     "case": "fork-root-success",
+    "mobileCapabilities": ["input_accepted_v1", "session_fork_v1", "session_fork_anchor_v1"],
     "steps": [
       {
-        "when": "already attached to the root, cut 8 is inheritable",
-        "given": [
-          {
-            "wire": "mobile",
-            "schema": "ForkRequest",
-            "frame": {"jsonrpc": "2.0", "id": 3, "method": "session.fork", "params": {"sessionId": "s"}}
-          }
-        ],
-        "expect": [
-          {
-            "wire": "appserver",
-            "schema": "ForkRequest",
-            "frame": {"jsonrpc": "2.0", "id": 13, "method": "session.fork", "params": {"sessionId": "s", "at": 8}}
-          }
-        ]
+        "when": "a displayed assistant row identifies its model request on the attached root",
+        "given": [{
+          "wire": "mobile", "schema": "ForkRequest",
+          "frame": {"jsonrpc": "2.0", "id": 3, "method": "session.fork", "params": {"sessionId": "s", "messageId": "[\"s\",\"main\",\"assistant\",\"r1\"]"}}
+        }],
+        "expect": [{
+          "wire": "appserver", "schema": "ForkPointRequest",
+          "frame": {"jsonrpc": "2.0", "id": 12, "method": "session.fork.resolve", "params": {"sessionId": "s", "branchId": "main", "anchor": {"kind": "assistant", "id": "r1"}}}
+        }]
       },
       {
-        "when": "new identity; capability supports an exact targeted catalog read",
-        "given": [
-          {
-            "wire": "appserver",
-            "schema": "ForkReply",
-            "frame": {"jsonrpc": "2.0", "id": 13, "result": {"sessionId": "f", "sequence": 8}}
-          }
-        ],
-        "expect": [
-          {
-            "wire": "appserver",
-            "schema": "CatalogRequest",
-            "frame": {
-              "jsonrpc": "2.0",
-              "id": 14,
-              "method": "session.catalog",
-              "params": {"sessionIds": ["f"], "limit": 1}
-            }
-          }
-        ]
+        "when": "the owner has proved the fixed cut at 8",
+        "given": [{
+          "wire": "appserver", "schema": "ForkPointReply",
+          "frame": {"jsonrpc": "2.0", "id": 12, "result": {"at": 8}}
+        }],
+        "expect": [{
+          "wire": "appserver", "schema": "ForkRequest",
+          "frame": {"jsonrpc": "2.0", "id": 13, "method": "session.fork", "params": {"sessionId": "s", "at": 8}}
+        }]
       },
       {
-        "when": "row known open and idle; install subscription for fork",
-        "given": [
-          {
-            "wire": "appserver",
-            "schema": "CatalogReply",
-            "frame": {
-              "jsonrpc": "2.0",
-              "id": 14,
-              "result": {
-                "sessions": [
-                  {
-                    "sessionId": "f",
-                    "cwd": "/example",
-                    "model": {"providerId": "demo", "modelId": "sample"},
-                    "createdAt": 1000,
-                    "running": false,
-                    "sequence": 8,
-                    "attachedClients": 0,
-                    "title": "Example",
-                    "titleSource": "manual",
-                    "titleRevision": 1,
-                    "updatedAt": 2000,
-                    "closed": false,
-                    "pendingApprovalCount": 0,
-                    "pendingQuestionCount": 0,
-                    "origin": "client"
-                  }
-                ]
-              }
-            }
-          }
-        ],
-        "expect": [
-          {
-            "wire": "appserver",
-            "schema": "AttachRequest",
-            "frame": {
-              "jsonrpc": "2.0",
-              "id": 15,
-              "method": "session.attach",
-              "params": {"sessionId": "f", "display": true}
-            }
-          }
-        ]
+        "when": "the returned identity scopes the new catalog row",
+        "given": [{
+          "wire": "appserver", "schema": "ForkReply",
+          "frame": {"jsonrpc": "2.0", "id": 13, "result": {"sessionId": "f", "sequence": 10}}
+        }],
+        "expect": [{
+          "wire": "appserver", "schema": "CatalogRequest",
+          "frame": {"jsonrpc": "2.0", "id": 14, "method": "session.catalog", "params": {"sessionIds": ["f"], "limit": 1, "withAcpSessions": true, "withAutomationSessions": true}}
+        }]
       },
       {
-        "when": "new attachment active; unsubscribe only the prior session",
-        "given": [
-          {
-            "wire": "appserver",
-            "schema": "AttachReply",
-            "frame": {
-              "jsonrpc": "2.0",
-              "id": 15,
-              "result": {
-                "sessionId": "f",
-                "cwd": "/example",
-                "model": {"providerId": "demo", "modelId": "sample"},
-                "createdAt": 1000,
-                "running": false,
-                "sequence": 8,
-                "attachedClients": 1,
-                "title": "Example",
-                "titleSource": "manual",
-                "titleRevision": 1,
-                "defaultBranch": {"branchId": "main", "sequence": 8}
-              }
-            }
+        "when": "return the copy while the phone still displays its source",
+        "given": [{
+          "wire": "appserver", "schema": "CatalogReply",
+          "frame": {
+            "jsonrpc": "2.0", "id": 14, "result": {"sessions": [{
+              "sessionId": "f", "cwd": "/example", "model": {"providerId": "demo", "modelId": "sample"},
+              "createdAt": 1000, "running": false, "sequence": 10, "attachedClients": 0,
+              "title": "Example", "titleSource": "manual", "titleRevision": 1, "updatedAt": 2000,
+              "closed": false, "pendingApprovalCount": 0, "pendingQuestionCount": 0, "origin": "client"
+            }]}
           }
-        ],
-        "expect": [
-          {
-            "wire": "appserver",
-            "schema": "DetachRequest",
-            "frame": {"jsonrpc": "2.0", "id": 16, "method": "session.detach", "params": {"sessionId": "s"}}
+        }],
+        "expect": [{
+          "wire": "mobile", "schema": "ForkReply",
+          "frame": {
+            "jsonrpc": "2.0", "id": 3, "result": {"session": {
+              "id": "f", "title": "Example",
+              "createdAt": "1970-01-01T00:00:01.000Z", "updatedAt": "1970-01-01T00:00:02.000Z", "activityAt": "1970-01-01T00:00:02.000Z",
+              "lifecycle": "active", "executionStatus": "idle",
+              "rootLabel": "example", "workspaceRootHash": "99d0533064c83d0483dc07145a0aa887cb104311dac8cc2ca57843c6723a5b69"
+            }}
           }
-        ]
-      },
-      {
-        "when": "publish new subscription generation and release queued new-session notices only after this reply",
-        "given": [
-          {
-            "wire": "appserver",
-            "schema": "DetachReply",
-            "frame": {"jsonrpc": "2.0", "id": 16, "result": {}}
-          }
-        ],
-        "expect": [
-          {
-            "wire": "mobile",
-            "schema": "ForkReply",
-            "frame": {
-              "jsonrpc": "2.0",
-              "id": 3,
-              "result": {
-                "session": {
-                  "id": "f",
-                  "title": "Example",
-                  "createdAt": "1970-01-01T00:00:01.000Z",
-                  "updatedAt": "1970-01-01T00:00:02.000Z",
-                  "activityAt": "1970-01-01T00:00:02.000Z",
-                  "lifecycle": "active",
-                  "executionStatus": "idle"
-                }
-              }
-            }
-          }
-        ]
+        }]
       }
     ]
   },

@@ -815,6 +815,7 @@ impl Connection {
                     | Call::AccountExpiration(_)
                     | Call::Delete(_)
                     | Call::Fork(_)
+                    | Call::ForkPoint(_)
                     | Call::BranchEnd(_)
                     | Call::BranchSetDefault(_)
             )
@@ -970,6 +971,24 @@ impl Connection {
                         -32601,
                         "unknown_method",
                         "Method requires native storage",
+                    ));
+                }
+                (Some(&p.session_id), None)
+            }
+            Call::ForkPoint(p) => {
+                if rpc.config.database_path.is_none()
+                    || self.protocol_version() != 4
+                    || self.entry != Entry::Local
+                {
+                    return Err(RpcError::app(
+                        -32601,
+                        "unknown_method",
+                        "Fork resolution requires a local v4 connection with native storage",
+                    ));
+                }
+                if p.branch_id != ROOT_BRANCH_ID || !self.is_attached(&p.session_id) {
+                    return Err(RpcError::invalid(
+                        "The fork position must belong to an attached root branch",
                     ));
                 }
                 (Some(&p.session_id), None)
@@ -1617,6 +1636,7 @@ impl Connection {
                     }),
                 Err(error) => Err(error),
             },
+            Call::ForkPoint(params) => rpc.index.resolve_fork_point(&params.session_id, params.anchor.as_ref()).await.map(|at| Reply::ForkPoint(ForkPointResult { at })),
             Call::ApprovalRespond(params) => {
                 let branch = params
                     .branch_id

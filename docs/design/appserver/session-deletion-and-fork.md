@@ -343,6 +343,14 @@ prefix. Later consumption, deletion, task endings or wakes cannot change an earl
 Context compaction cannot hide older pending work. The context-boundary check and storage-side
 copy keep their own contracts and costs.
 
+The local v4 `session.fork.resolve` feature checks a cut for a root branch attached to that connection.
+`session.fork.resolve {sessionId, branchId, anchor?}` returns `{at}`. The resolver fixes the root's
+published head for the entire read. Without `anchor`, it checks that head. A `user` anchor uses the
+input event ID and excludes that input. An `assistant` anchor uses the model request ID and a `result`
+anchor uses the result event ID. The latter two include the row and may reach the end of its turn if
+the cut adds no other displayed row. The resolver rejects a point it cannot prove and creates no copy.
+The caller passes the returned `at` to `session.fork`, which checks the same rules before writing.
+
 **Why `main` only.** A child branch's history is its ancestors' prefixes followed by its own events, and each branch
 numbers its events from 1. Laying that out as one `main` would renumber events, and compaction `through`,
 `branch/create.at`, `branch/start.createEvent`, batch ends and snapshot anchors refer to those numbers: the store

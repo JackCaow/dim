@@ -150,6 +150,7 @@ type mobileHistoryCursor struct {
 
 type mobileSubscription struct {
 	v4MobileTarget
+	cwd          string
 	input        *mobileInputStore
 	endpointID   string
 	projectID    string
@@ -535,7 +536,7 @@ func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParam
 		return notice.approval != nil && notice.SessionID == params.SessionID
 	})
 	target := v4MobileTarget{SessionID: attached.SessionID, BranchID: attached.DefaultBranch.ID}
-	candidate := &mobileSubscription{v4MobileTarget: target, input: b.input, endpointID: params.EndpointID, projectID: params.ProjectID}
+	candidate := &mobileSubscription{v4MobileTarget: target, cwd: attached.Cwd, input: b.input, endpointID: params.EndpointID, projectID: params.ProjectID}
 	reply, cursor, err := b.historyPage(ctx, target, mobileHistoryCursor{}, limit, candidate)
 	if err != nil {
 		return mobileLoadReply{}, err

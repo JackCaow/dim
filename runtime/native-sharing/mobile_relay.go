@@ -107,8 +107,9 @@ type mobileResponse struct {
 }
 
 type mobileError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code    int                  `json:"code"`
+	Message string               `json:"message"`
+	Data    *mobileForkErrorData `json:"data,omitempty"`
 }
 
 func parseMobileRequest(data []byte) (mobileRequest, error) {
@@ -148,6 +149,7 @@ func (r *mobileRelay) pair(data []byte) error {
 		r.pairedInput = r.input != nil && slices.Contains(params.Capabilities, mobileInputCapability) &&
 			(r.ticket.ClientPolicy == nil || slices.Contains(params.Capabilities, mobileIOSExecutionCapability))
 		controls := r.pairedInput && r.inputAuthorize != nil
+		fork := controls && r.ticket.ClientPolicy == nil && slices.Contains(params.Capabilities, mobileForkCapability)
 		r.pairedCapabilities = mobileCapabilities{
 			history:        r.inputAuthorize != nil && slices.Contains(params.Capabilities, mobileHistoryResumeCapability),
 			groupWorktrees: slices.Contains(params.Capabilities, mobileWorktreeGroupCapability),
@@ -156,6 +158,8 @@ func (r *mobileRelay) pair(data []byte) error {
 			steer:          controls && r.ticket.ClientPolicy == nil && slices.Contains(params.Capabilities, mobileSteerCapability),
 			approvals:      controls && r.ticket.ClientPolicy == nil && slices.Contains(params.Capabilities, mobileApprovalCapability),
 			questions:      controls && r.ticket.ClientPolicy == nil && slices.Contains(params.Capabilities, mobileQuestionCapability),
+			fork:           fork,
+			forkAnchor:     fork && slices.Contains(params.Capabilities, mobileForkAnchorCapability),
 		}
 	}
 	result := struct {
@@ -260,6 +264,7 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		if r.pairedInput && backend.mobileInput && (checkPolicy == nil || backend.iosInput) {
 			input = r.input
 		}
+		fork := r.pairedCapabilities.fork && input != nil && backend.mobileFork
 		features := mobileCapabilities{
 			history:        r.pairedCapabilities.history && backend.mobileHistoryForward,
 			groupWorktrees: r.pairedCapabilities.groupWorktrees && backend.mobileWorktreeCatalog,
@@ -268,6 +273,8 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 			steer:          r.pairedCapabilities.steer && input != nil,
 			approvals:      r.pairedCapabilities.approvals && input != nil && backend.mobileApprovals,
 			questions:      r.pairedCapabilities.questions && input != nil && backend.mobileQuestions,
+			fork:           fork,
+			forkAnchor:     fork && r.pairedCapabilities.forkAnchor,
 		}
 		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil, features)}
 		if err := confirm(func() error {

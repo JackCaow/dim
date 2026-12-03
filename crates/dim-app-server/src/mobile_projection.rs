@@ -345,7 +345,7 @@ impl MobileEvent {
         }
     }
 
-    fn user(input: &InputMessageData) -> Option<MobileFact> {
+    pub(crate) fn user(input: &InputMessageData) -> Option<MobileFact> {
         let user = input.user.as_ref()?;
         let text = user
             .content

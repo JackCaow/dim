@@ -190,9 +190,9 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 
 			pair := mobileFixturePair
 			if updated {
-				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1"`, 1)
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1","session_fork_v1","session_fork_anchor_v1"`, 1)
 			} else if unrestrictedControls {
-				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1"`, 1)
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1","session_fork_v1","session_fork_anchor_v1"`, 1)
 			}
 			if name == "other key" {
 				pair = strings.Replace(pair, "D6po", "A6po", 1)
@@ -205,7 +205,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				if updated {
 					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","ios_execution_policy_v1","history_resume_v1","worktree_group_read_v1","catalog_merge_v1","session_cancel_v1"]}}`
 				} else if unrestrictedControls {
-					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1"]}}`
+					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","session_cancel_v1","session_steer_v1","approval_withdraw_v1","question_replay_v1","session_fork_v1","session_fork_anchor_v1"]}}`
 				}
 				if reply := read(); reply != want {
 					t.Fatalf("unexpected pair reply %s", reply)
@@ -264,7 +264,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				wantFeatures := mobileCapabilities{
 					history: name == "updated Nano", groupWorktrees: name == "updated Nano", mergeCatalog: updated,
 					cancel: unrestrictedControls || name == "updated Nano", steer: unrestrictedControls,
-					approvals: approvals, questions: approvals,
+					approvals: approvals, questions: approvals, fork: approvals, forkAnchor: approvals,
 				}
 				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(nativeRead, writable, restricted, wantFeatures).Capabilities) {
 					t.Fatalf("unexpected authenticated ping: %+v %v", ping, err)
@@ -398,12 +398,12 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						t.Fatalf("%s response did not confirm a pre-write rejection: %+v %v", method, rejection, err)
 					}
 				}
-				const approve = `{"sessionId":"session-fixture","requestId":"[\"session-fixture\",\"branch-fixture\",\"approval\",\"ask-fixture\"]","decision":"allow"}`
+				const approve = `{"sessionId":"session-fixture","requestId":"[\"session-fixture\",\"main\",\"approval\",\"ask-fixture\"]","decision":"allow"}`
 				if approvals {
 					if response := call(18, "session.load", `{"sessionId":"session-fixture"}`); !bytes.Contains(response, []byte(`"messages":[]`)) {
 						t.Fatalf("session.load did not precede approval replay: %s", response)
 					}
-					if replay := read(); !strings.Contains(replay, `"method":"event/permission:requested"`) || !strings.Contains(replay, `\"branch-fixture\",\"approval\",\"ask-fixture\"`) {
+					if replay := read(); !strings.Contains(replay, `"method":"event/permission:requested"`) || !strings.Contains(replay, `\"main\",\"approval\",\"ask-fixture\"`) {
 						t.Fatalf("missing encrypted approval replay: %s", replay)
 					}
 					if response := string(call(19, "permission_response", approve)); response != `{"jsonrpc":"2.0","id":19,"result":{"ok":true}}` {
@@ -429,6 +429,28 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				if wire := call(22, "ask_cancel", `{"sessionId":"session-fixture","askId":"unseen"}`); json.Unmarshal(wire, &ask) != nil || ask.Result != nil || ask.Error == nil ||
 					(!approvals && ask.Error.Code != -32601) || (approvals && ask.Error.Message != errMobileQuestionMissing.Error()) {
 					t.Fatalf("question command crossed its capability or pending card: %s", wire)
+				}
+				if approvals {
+					var fork struct {
+						Result struct{ Session mobileSessionItem }
+						Error  *mobileError
+					}
+					if wire := call(23, "session.fork", `{"sessionId":"session-fixture"}`); json.Unmarshal(wire, &fork) != nil || fork.Error != nil ||
+						fork.Result.Session.ID != "fork-fixture" || fork.Result.Session.Title != "Fixture copy" {
+						t.Fatalf("encrypted fork lost the actual catalog row: %s", wire)
+					}
+					if wire := call(24, "session.load", `{"sessionId":"fork-fixture","includeTarget":true}`); !bytes.Contains(wire, []byte(`"id":"fork-fixture"`)) || !bytes.Contains(wire, []byte(`"branchId":"main"`)) {
+						t.Fatalf("explicit load did not attach the encrypted fork: %s", wire)
+					}
+					var stale mobileResponse
+					if wire := call(25, "session.fork", `{"sessionId":"session-fixture"}`); json.Unmarshal(wire, &stale) != nil || stale.Error == nil || stale.Error.Code != -32602 {
+						t.Fatalf("original root still accepted commands after the handoff: %s", wire)
+					}
+				} else {
+					var fork mobileResponse
+					if wire := call(23, "session.fork", `{"sessionId":"session-fixture"}`); json.Unmarshal(wire, &fork) != nil || fork.Result != nil || fork.Error == nil || fork.Error.Code != -32601 {
+						t.Fatalf("fork command reached App Server before negotiation: %s", wire)
+					}
 				}
 				if restricted {
 					policyRevoked.Store(true)
@@ -519,10 +541,10 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 		reply = strings.Replace(reply, `"session.submit.ios"]`, `"session.submit.ios","session.history.mobile.forward","worktree.list","session.catalog.workspaces"]`, 1)
 	}
 	if name == "updated Nano" || strings.HasPrefix(name, "updated unrestricted") {
-		reply = strings.Replace(reply, `"session.input_lookup"`, `"session.input_lookup","session.stop"`, 1)
+		reply = strings.Replace(reply, `"session.input_lookup"`, `"session.input_lookup","session.stop","session.fork"`, 1)
 	}
 	if name == "updated Nano" || name == "updated unrestricted" {
-		reply = strings.Replace(reply, `"session.stop"`, `"session.stop","session.attach.mobile.approvals","session.attach.mobile.questions"`, 1)
+		reply = strings.Replace(reply, `"session.stop"`, `"session.stop","session.attach.mobile.approvals","session.attach.mobile.questions","session.fork.resolve"`, 1)
 	}
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
@@ -541,14 +563,15 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 	if name == "updated Nano" {
 		directoryOffset = 1
 	}
-	const approvalRequest = `{"jsonrpc":"2.0","method":"approval.request","params":{"sessionId":"session-fixture","branchId":"branch-fixture","requestId":"ask-fixture","call":{"name":"echo","input":{}},"reason":"Approve example"}}`
-	var approvalSettled bool
+	const approvalRequest = `{"jsonrpc":"2.0","method":"approval.request","params":{"sessionId":"session-fixture","branchId":"main","requestId":"ask-fixture","call":{"name":"echo","input":{}},"reason":"Approve example"}}`
+	var approvalSettled, forked bool
 	for {
 		var request struct {
 			ID     int
 			Method string
 			Params struct {
 				Cwd            string
+				ExpectedCwd    string
 				SelectableOnly bool
 				Limit          int
 				After          *mobileModelTarget
@@ -558,6 +581,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 				RequestID      string
 				Decision       string
 				Mobile         bool
+				At             *uint64
 			}
 		}
 		if err := decoder.Decode(&request); err != nil {
@@ -587,8 +611,8 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 					return
 				}
 			}
-			result = fmt.Sprintf(`{"sessionId":"session-fixture","cwd":%q,"defaultBranch":{"branchId":"branch-fixture","sequence":29}}`, workspace)
-		case name == "updated unrestricted" && request.Method == "session.history.mobile" && request.Params.BranchID == "branch-fixture":
+			result = fmt.Sprintf(`{"sessionId":"session-fixture","cwd":%q,"defaultBranch":{"branchId":"main","sequence":29}}`, workspace)
+		case name == "updated unrestricted" && request.Method == "session.history.mobile" && request.Params.SessionID == "session-fixture" && request.Params.BranchID == "main":
 			if !approvalSettled {
 				if _, err := fmt.Fprintln(conn, approvalRequest); err != nil {
 					closed <- err
@@ -598,15 +622,30 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, nativeRead, 
 			result = `{"items":[],"through":29,"nextAfter":29,"done":true,"historySource":"live_owner","execution":"idle"}`
 		case name == "updated unrestricted" && request.Method == "session.methods" && request.Params.SessionID == "session-fixture":
 			result = `{"methods":[{"name":"session.question.pending","mutating":false},{"name":"session.question.respond","mutating":true}]}`
-		case name == "updated unrestricted" && request.Method == "session.question.pending" && request.Params.SessionID == "session-fixture" && request.Params.BranchID == "branch-fixture":
-			result = `{"branchId":"branch-fixture","through":29,"batches":[],"next":null}`
+		case name == "updated unrestricted" && request.Method == "session.question.pending" && request.Params.SessionID == "session-fixture" && request.Params.BranchID == "main":
+			result = `{"branchId":"main","through":29,"batches":[],"next":null}`
 		case name == "updated unrestricted" && !approvalSettled && request.Method == "approval.respond" && request.Params.SessionID == "session-fixture" &&
-			request.Params.BranchID == "branch-fixture" && request.Params.RequestID == "ask-fixture" && request.Params.Decision == "allow":
+			request.Params.BranchID == "main" && request.Params.RequestID == "ask-fixture" && request.Params.Decision == "allow":
 			approvalSettled = true
-			if _, err := fmt.Fprintln(conn, `{"jsonrpc":"2.0","method":"approval.resolved","params":{"sessionId":"session-fixture","branchId":"branch-fixture","requestId":"ask-fixture","decision":"allow"}}`); err != nil {
+			if _, err := fmt.Fprintln(conn, `{"jsonrpc":"2.0","method":"approval.resolved","params":{"sessionId":"session-fixture","branchId":"main","requestId":"ask-fixture","decision":"allow"}}`); err != nil {
 				closed <- err
 				return
 			}
+			result = `{}`
+		case name == "updated unrestricted" && !forked && request.Method == mobileForkResolve && request.Params.SessionID == "session-fixture" && request.Params.BranchID == "main":
+			result = `{"at":29}`
+		case name == "updated unrestricted" && !forked && request.Method == "session.fork" && request.Params.SessionID == "session-fixture" && request.Params.At != nil && *request.Params.At == 29:
+			forked = true
+			result = `{"sessionId":"fork-fixture","sequence":31}`
+		case forked && request.Method == "session.catalog" && slices.Equal(request.Params.SessionIDs, []string{"fork-fixture"}):
+			result = fmt.Sprintf(`{"sessions":[{"sessionId":"fork-fixture","title":"Fixture copy","cwd":%q,"createdAt":1720000000001,"updatedAt":1720000000001,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
+		case forked && request.Method == "session.attach" && request.Params.SessionID == "fork-fixture" && request.Params.Mobile && request.Params.ExpectedCwd == workspace:
+			result = fmt.Sprintf(`{"sessionId":"fork-fixture","cwd":%q,"defaultBranch":{"branchId":"main","sequence":31}}`, workspace)
+		case forked && request.Method == "session.history.mobile" && request.Params.SessionID == "fork-fixture" && request.Params.BranchID == "main":
+			result = `{"items":[],"through":31,"nextAfter":31,"done":true,"historySource":"live_owner","execution":"idle"}`
+		case forked && request.Method == "session.methods" && request.Params.SessionID == "fork-fixture":
+			result = `{"methods":[]}`
+		case forked && request.Method == "session.detach" && request.Params.SessionID == "session-fixture":
 			result = `{}`
 		default:
 			closed <- errors.New("unexpected method reached the private App Server")

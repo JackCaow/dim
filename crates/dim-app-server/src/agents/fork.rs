@@ -1,3 +1,5 @@
+use crate::mobile_projection::{MobileEvent, MobileFact};
+use crate::protocol::ForkAnchor;
 use dim_agent_capabilities::workspace_tools::background::unposted_filter;
 use dim_agent_runtime::{
     AgentError, QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick,
@@ -5,6 +7,226 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{AgentEvent, EventKind};
 use std::{num::NonZeroU64, sync::Arc};
+
+pub(super) async fn validate_cut(line: &dim_agent_runtime::Line, at: u64) -> Result<()> {
+    dim_agent_capabilities::history::validate_context_boundary_at(line.timeline(), at)
+        .await?
+        .map_err(AgentError::InvalidInput)?;
+    validate_rest_point(line, at).await
+}
+
+const ASSISTANT_ROW: &[&str] = &[
+    "step/text",
+    "step/thinking",
+    "step/tool-use",
+    "step/tool-call",
+];
+
+fn field(path: &str, comparison: QueryComparison, value: serde_json::Value) -> QueryFilter {
+    QueryFilter::Compare {
+        left: QueryOperand::Field { path: path.into() },
+        comparison,
+        right: QueryOperand::Value { value },
+    }
+}
+
+fn root_fact(condition: QueryFilter) -> QueryFilter {
+    QueryFilter::And {
+        conditions: vec![
+            QueryFilter::Not {
+                condition: Box::new(QueryFilter::Present {
+                    value: QueryOperand::Field {
+                        path: "parent_call_id".into(),
+                    },
+                }),
+            },
+            condition,
+        ],
+    }
+}
+
+fn unavailable() -> AgentError {
+    AgentError::InvalidInput("the selected message has no exact fork position".into())
+}
+
+fn visible_rows() -> QueryFilter {
+    let with = |kind, property: &str| QueryFilter::And {
+        conditions: vec![
+            in_field("kind", &[kind]),
+            QueryFilter::Present {
+                value: QueryOperand::Field {
+                    path: property.into(),
+                },
+            },
+        ],
+    };
+    QueryFilter::Or {
+        conditions: vec![
+            with("input/message", "data.user"),
+            with("input/applied", "data.ios_execution"),
+            in_field("kind", ASSISTANT_ROW),
+            in_field("kind", &["step/tool-result"]),
+        ],
+    }
+}
+
+pub(super) async fn message_cut(
+    line: &dim_agent_runtime::Line,
+    through: u64,
+    anchor: &ForkAnchor,
+) -> Result<u64> {
+    let (kind, path, id) = match anchor {
+        ForkAnchor::User { id } => (&["input/message"][..], "id", id),
+        ForkAnchor::Assistant { id } => (ASSISTANT_ROW, "data.request_id", id),
+        ForkAnchor::Result { id } => (&["step/tool-result"][..], "id", id),
+    };
+    if id.is_empty() {
+        return Err(unavailable());
+    }
+    let row_filter = root_fact(QueryFilter::And {
+        conditions: vec![
+            in_field("kind", kind),
+            field(path, QueryComparison::Eq, id.clone().into()),
+        ],
+    });
+    let first = read_one(
+        line,
+        TimelineQueryScope::Branch,
+        through,
+        row_filter.clone(),
+        QueryPick::First,
+    )
+    .await?
+    .ok_or_else(unavailable)?;
+    if let EventKind::InputMessage(input) = &first.kind {
+        if !matches!(MobileEvent::user(input), Some(MobileFact::User { .. })) {
+            return Err(unavailable());
+        }
+        if input.ios_execution_policy.is_some() {
+            let posted = root_fact(QueryFilter::And {
+                conditions: vec![
+                    in_field("kind", &["input/applied"]),
+                    field("data.input_id", QueryComparison::Eq, id.clone().into()),
+                    QueryFilter::Present {
+                        value: QueryOperand::Field {
+                            path: "data.ios_execution".into(),
+                        },
+                    },
+                ],
+            });
+            let applied = read_one(
+                line,
+                TimelineQueryScope::Branch,
+                through,
+                posted,
+                QueryPick::First,
+            )
+            .await?
+            .ok_or_else(unavailable)?;
+            let between = root_fact(QueryFilter::And {
+                conditions: vec![
+                    field(
+                        "position.sequence",
+                        QueryComparison::Gt,
+                        first.sequence.into(),
+                    ),
+                    visible_rows(),
+                ],
+            });
+            if applied.sequence <= first.sequence
+                || read_one(
+                    line,
+                    TimelineQueryScope::Branch,
+                    applied.sequence - 1,
+                    between,
+                    QueryPick::First,
+                )
+                .await?
+                .is_some()
+            {
+                return Err(unavailable());
+            }
+        }
+        return first.sequence.checked_sub(1).ok_or_else(unavailable);
+    }
+    let last = if matches!(anchor, ForkAnchor::Assistant { .. }) {
+        read_one(
+            line,
+            TimelineQueryScope::Branch,
+            through,
+            row_filter.clone(),
+            QueryPick::Last,
+        )
+        .await?
+        .ok_or_else(unavailable)?
+    } else {
+        first.clone()
+    };
+    if [&first, &last].into_iter().any(|event| {
+        MobileEvent::new(event).is_none_or(|view| matches!(view.fact, MobileFact::Incomplete))
+    }) {
+        return Err(unavailable());
+    }
+    let turn_id = match &last.kind {
+        EventKind::Text(data) | EventKind::Thinking(data) => &data.turn_id,
+        EventKind::ToolUse(data) => &data.turn_id,
+        EventKind::ToolCall(data) => &data.turn_id,
+        EventKind::ToolResult(data) => &data.turn_id,
+        _ => return Err(unavailable()),
+    };
+    let turn_end = root_fact(QueryFilter::And {
+        conditions: vec![
+            in_field("kind", &["turn/end"]),
+            field("data.turn_id", QueryComparison::Eq, turn_id.clone().into()),
+            field(
+                "position.sequence",
+                QueryComparison::Gt,
+                last.sequence.into(),
+            ),
+        ],
+    });
+    let end = read_one(
+        line,
+        TimelineQueryScope::Branch,
+        through,
+        turn_end,
+        QueryPick::First,
+    )
+    .await?;
+    let at = line
+        .timeline()
+        .batch_end_at(end.map_or(last.sequence, |event| event.sequence))
+        .await?;
+    if at > through {
+        return Err(unavailable());
+    }
+    let other_rows = root_fact(QueryFilter::And {
+        conditions: vec![
+            field(
+                "position.sequence",
+                QueryComparison::Gt,
+                first.sequence.into(),
+            ),
+            QueryFilter::Not {
+                condition: Box::new(row_filter),
+            },
+            visible_rows(),
+        ],
+    });
+    if read_one(
+        line,
+        TimelineQueryScope::Branch,
+        at,
+        other_rows,
+        QueryPick::First,
+    )
+    .await?
+    .is_some()
+    {
+        return Err(unavailable());
+    }
+    Ok(at)
+}
 
 pub(super) async fn validate_rest_point(line: &dim_agent_runtime::Line, at: u64) -> Result<()> {
     if read_one(

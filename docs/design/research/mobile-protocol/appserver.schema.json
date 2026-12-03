@@ -24,6 +24,8 @@
     {"$ref": "#/$defs/StopReply"},
     {"$ref": "#/$defs/ForkRequest"},
     {"$ref": "#/$defs/ForkReply"},
+    {"$ref": "#/$defs/ForkPointRequest"},
+    {"$ref": "#/$defs/ForkPointReply"},
     {"$ref": "#/$defs/ApproveRequest"},
     {"$ref": "#/$defs/ApproveReply"},
     {"$ref": "#/$defs/AnswerRequest"},
@@ -1073,6 +1075,44 @@
       },
       "additionalProperties": false,
       "required": ["jsonrpc", "id", "result"]
+    },
+    "ForkPointRequest": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "number"]},
+        "method": {"const": "session.fork.resolve"},
+        "params": {
+          "type": "object",
+          "properties": {
+            "sessionId": {"type": "string", "minLength": 1},
+            "branchId": {"const": "main"},
+            "anchor": {
+              "type": "object",
+              "properties": {
+                "kind": {"enum": ["user", "assistant", "result"]},
+                "id": {"type": "string", "minLength": 1}
+              },
+              "required": ["kind", "id"], "additionalProperties": false
+            }
+          },
+          "required": ["sessionId", "branchId"], "additionalProperties": false
+        }
+      },
+      "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false
+    },
+    "ForkPointReply": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"type": ["string", "number"]},
+        "result": {
+          "type": "object",
+          "properties": {"at": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}},
+          "required": ["at"], "additionalProperties": false
+        }
+      },
+      "required": ["jsonrpc", "id", "result"], "additionalProperties": false
     },
     "ApproveRequest": {
       "type": "object",
