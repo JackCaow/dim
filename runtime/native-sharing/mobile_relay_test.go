@@ -272,6 +272,21 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					sessions.Result.Sessions[0].ID != "session-fixture" || sessions.Result.Sessions[0].RootHash != root.RootHash {
 					t.Fatalf("encrypted scoped session list: %+v %v", sessions, err)
 				}
+				modelParams := fmt.Sprintf(`{"projectId":%q,"workspaceRootHash":%q,"endpointId":"native-computer","refresh":true}`, root.ID, root.RootHash)
+				modelWire := call(11, "model.list", modelParams)
+				var models struct {
+					ID     int
+					Result mobileModelList
+				}
+				if err := json.Unmarshal(modelWire, &models); err != nil || models.ID != 11 || len(models.Result.Providers) != 1 ||
+					len(models.Result.Providers[0].EnabledModelIDs) != 2 || bytes.Contains(modelWire, []byte("owner-only")) {
+					t.Fatalf("encrypted model catalog: %+v %v", models, err)
+				}
+				var wrongWorkspace mobileResponse
+				if err := json.Unmarshal(call(12, "model.list", `{"workspaceRoot":"/owner-only"}`), &wrongWorkspace); err != nil ||
+					wrongWorkspace.Error == nil || wrongWorkspace.Error.Code != -32602 {
+					t.Fatalf("accepted a phone-supplied host path: %+v %v", wrongWorkspace, err)
+				}
 				for i, params := range []string{`{"cursor":"owner-native-cursor"}`, `{"workspaceRootHash":null}`, `{"workspaceRootHash":""}`} {
 					var rejection mobileResponse
 					if err := json.Unmarshal(call(byte(8+i), "session.list", params), &rejection); err != nil ||
@@ -354,7 +369,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		return
 	}
 	duringHello()
-	reply := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"local"}}`
+	reply := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"local","features":["provider.models.query"]}}`
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
 	}
@@ -371,7 +386,12 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		var request struct {
 			ID     int
 			Method string
-			Params struct{ Cwd string }
+			Params struct {
+				Cwd            string
+				SelectableOnly bool
+				Limit          int
+				After          *mobileModelTarget
+			}
 		}
 		if err := decoder.Decode(&request); err != nil {
 			closed <- nil
@@ -384,6 +404,11 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		case name == "paired" && request.Method == "session.catalog" && request.ID == 3 && request.Params.Cwd == workspace:
 			duringCatalog()
 			result = fmt.Sprintf(`{"sessions":[{"sessionId":"session-fixture","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
+		case name == "paired" && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 4 && request.Params.After == nil:
+			result = `{"models":[{"providerId":"fixture","providerName":"Fixture","model":{"id":"m1","name":"Model 1","config":{"internal":"owner-only"}}}],"next":{"providerId":"fixture","modelId":"m1"},"empty":[]}`
+		case name == "paired" && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 5 &&
+			request.Params.After != nil && *request.Params.After == (mobileModelTarget{"fixture", "m1"}):
+			result = `{"models":[{"providerId":"fixture","providerName":"Fixture","model":{"id":"m2","name":"Model 2"}}],"next":null,"empty":[]}`
 		default:
 			closed <- errors.New("unexpected method reached the private App Server")
 			return

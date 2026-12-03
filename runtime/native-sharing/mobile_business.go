@@ -40,6 +40,8 @@ type mobileBusiness struct {
 	requestID   uint64
 	directory   mobileDirectory
 	mobileRead  bool
+	modelQuery  bool
+	endpointID  string
 	active      *mobileSubscription
 	attaching   string
 	notices     []v4MobileNotice
@@ -101,7 +103,10 @@ func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend,
 		}
 	}()
 
-	business := mobileBusiness{reader: serverFrames, writer: json.NewEncoder(backend.conn), closer: backend.conn, requestID: 1, mobileRead: backend.mobileRead}
+	business := mobileBusiness{
+		reader: serverFrames, writer: json.NewEncoder(backend.conn), closer: backend.conn, requestID: 1,
+		mobileRead: backend.mobileRead, modelQuery: backend.modelQuery, endpointID: "native-" + r.ticket.ComputerID,
+	}
 	business.directory.call = business.call
 	send := func(notice mobileNotification) error { return r.write(notice, time.Time{}) }
 	for {
@@ -199,6 +204,12 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 		reply.Result, err = b.directory.workspaceList(read, request.Params)
 	case "session.list":
 		reply.Result, err = b.directory.sessionList(read, request.Params)
+	case "model.list":
+		if !b.modelQuery {
+			reply.Error = &mobileError{Code: -32601, Message: errMobileModelCatalog.Error()}
+		} else {
+			reply.Result, err = b.modelList(read, request.Params)
+		}
 	case "session.load", "session.messages.load_older":
 		if !b.mobileRead {
 			reply.Error = &mobileError{Code: -32601, Message: "Conversation reads are unavailable on this host."}

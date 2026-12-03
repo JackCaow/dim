@@ -18,6 +18,7 @@ type mobileBackend struct {
 	conn       io.ReadWriteCloser
 	frames     *bufio.Scanner
 	mobileRead bool
+	modelQuery bool
 }
 
 type mobileBackendPipe struct {
@@ -123,7 +124,11 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 		return nil, ctx.Err()
 	}
 	ready = true
-	return &mobileBackend{conn: conn, frames: reader, mobileRead: slices.Contains(reply.Result.Features, "session.history.mobile")}, nil
+	return &mobileBackend{
+		conn: conn, frames: reader,
+		mobileRead: slices.Contains(reply.Result.Features, "session.history.mobile"),
+		modelQuery: slices.Contains(reply.Result.Features, mobileModelQuery),
+	}, nil
 }
 
 // readFrames starts before the candidate is published. EOF and invalid local
