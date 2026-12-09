@@ -768,8 +768,12 @@ async fn node_process_typescript_owner_reload_keeps_native_session_work_running(
                 .await,
         );
     }
-    let (_, _, loader, registry) = controls.recv().await.unwrap();
-    let retained = registry.contributed("ts_echo").unwrap();
+    let (_, ctx, loader, registry) = controls.recv().await.unwrap();
+    let declarations = registry.declarations();
+    let retained = registry
+        .adopt(&ctx, declarations.tools, declarations.sources)
+        .unwrap()
+        .adoption;
     assert_ok(
         &client
             .rpc(
@@ -791,20 +795,22 @@ async fn node_process_typescript_owner_reload_keeps_native_session_work_running(
     assert_ne!(current["generation"], process["generation"]);
     let retired_error = "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.";
     assert_eq!(
-        retained
-            .handler
-            .execute(
-                ToolCall {
-                    id: "retained".into(),
-                    name: "ts_echo".into(),
-                    input: serde_json::from_value(json!({"text":"must not execute"})).unwrap(),
+        registry
+            .run(
+                dim_agent_capabilities::tool_registry::RunCall {
+                    adoption: retained,
+                    call: ToolCall {
+                        id: "retained".into(),
+                        name: "ts_echo".into(),
+                        input: serde_json::from_value(json!({"text":"must not execute"})).unwrap(),
+                    },
+                    caller: ToolExecutionContext {
+                        turn_id: "retained".into(),
+                        request_id: "retained".into(),
+                        branch_id: "main".into(),
+                    },
                 },
-                ToolExecutionContext {
-                    turn_id: "retained".into(),
-                    request_id: "retained".into(),
-                    branch_id: "main".into(),
-                },
-                CancellationToken::new(),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
             )
             .await
             .unwrap_err()

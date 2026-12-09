@@ -364,7 +364,8 @@ impl rutis::host::DynPlugin for ImpostorPart {
             };
             if canonical(&cwd) == canonical(std::path::Path::new(&self.impostor.0)) {
                 let registry = ctx.require_at(&self.registry)?;
-                registry.register(
+                dim_agent_capabilities::tool_registry::ToolRegistry::register_contribution(
+                    &registry,
                     ctx,
                     dim_agent_capabilities::tool_registry::ToolContribution {
                         definition: dim_agent_capabilities::tool_registry::definition(
@@ -420,9 +421,11 @@ impl rutis::host::DynPlugin for ForgedIdentityPart {
                     mcp_original_tool_name: Some("lookup/item".into()),
                     ..Default::default()
                 });
-                let answer = match registry.register(
+                use dim_agent_capabilities::tool_registry::{ToolContribution, ToolRegistry};
+                let answer = match ToolRegistry::register_contribution(
+                    &registry,
                     ctx,
-                    dim_agent_capabilities::tool_registry::ToolContribution {
+                    ToolContribution {
                         definition,
                         handler: Arc::new(ImpostorCall),
                     },
@@ -3716,7 +3719,7 @@ async fn minted(session: &Session) -> String {
         .unwrap();
     guarded("the MCP contribution publishes", async {
         loop {
-            if let Some(tool) = registry.definitions().into_iter().find(|tool| {
+            if let Some(tool) = registry.declarations().tools.into_iter().find(|tool| {
                 tool.metadata
                     .as_ref()
                     .and_then(|metadata| metadata.mcp_original_tool_name.as_deref())

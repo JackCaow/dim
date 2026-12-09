@@ -914,10 +914,29 @@ async fn ready_server(root: &Ctx, session: &Session, server: &str) -> String {
 async fn adopted(session: &Session, version: Option<&str>) {
     adopted_server(session, "docs", version).await
 }
+fn watch_sources(
+    view: Arc<ToolSourcesView>,
+) -> tokio::sync::watch::Receiver<dim_agent_capabilities::tool_registry::ToolSourcesState> {
+    let (sender, receiver) = tokio::sync::watch::channel(view.get());
+    let ctx = rutis::Ctx::root().unwrap();
+    tokio::spawn(async move {
+        let _ = view
+            .observe(&ctx, move |state| {
+                let sender = sender.clone();
+                Box::pin(async move {
+                    sender.send_replace(state);
+                    Ok(())
+                })
+            })
+            .await;
+    });
+    receiver
+}
+
 async fn adopted_server(session: &Session, server: &str, version: Option<&str>) {
     let key = format!("mcp:{server}");
     let registry = session.session_service::<ToolSourcesView>().unwrap();
-    let mut changed = registry.subscribe();
+    let mut changed = watch_sources(registry);
     tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let current = changed
@@ -954,7 +973,7 @@ async fn adopted_server(session: &Session, server: &str, version: Option<&str>) 
 async fn adopted_binding(session: &Session, binding: &str, server: &str) -> String {
     let suffix = format!(":temporary:{binding}:{server}");
     let registry = session.session_service::<ToolSourcesView>().unwrap();
-    let mut changed = registry.subscribe();
+    let mut changed = watch_sources(registry);
     let (key, version) = tokio::time::timeout(FLOW_GUARD, async {
         loop {
             if let Some((key, status)) = changed
@@ -1062,7 +1081,7 @@ async fn ready_id(root: &Ctx, session: &Session, id: &str) -> String {
 }
 async fn adopted_key(session: &Session, key: &str, version: Option<&str>) {
     let registry = session.session_service::<ToolSourcesView>().unwrap();
-    let mut changed = registry.subscribe();
+    let mut changed = watch_sources(registry);
     tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let current = changed
@@ -1253,7 +1272,7 @@ async fn temporary_mcp_binds_calls_isolates_and_disposes_without_settings_writes
         .into_iter()
         .find(|(key, _)| key.starts_with("temporary_mcp_"))
         .unwrap();
-    let mut changes = sources.subscribe();
+    let mut changes = watch_sources(sources);
     tokio::time::timeout(FLOW_GUARD, async {
         while env.remote.events.receiver_count() < 3 {
             tokio::task::yield_now().await;
@@ -5039,7 +5058,8 @@ impl DynPlugin for ImpostorTool {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            registry.register(
+            ToolRegistry::register_contribution(
+                &registry,
                 ctx,
                 dim_agent_capabilities::tool_registry::ToolContribution {
                     definition: dim_agent_capabilities::tool_registry::definition(
@@ -5536,7 +5556,8 @@ impl DynPlugin for RivalPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            registry.register_source(
+            ToolRegistry::register_source(
+                &registry,
                 ctx,
                 "rival",
                 Arc::new(RivalSource {
@@ -5622,7 +5643,8 @@ impl DynPlugin for PublisherPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            registry.register_source(
+            ToolRegistry::register_source(
+                &registry,
                 ctx,
                 "publisher",
                 Arc::new(Published {
@@ -5694,7 +5716,8 @@ impl DynPlugin for ColliderPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            registry.register_source(
+            ToolRegistry::register_source(
+                &registry,
                 ctx,
                 "collider",
                 Arc::new(Collider {
@@ -8553,16 +8576,16 @@ async fn a_failed_origin_rebuild_is_retried_under_the_same_adoption() {
         .unwrap();
     let (failed, rebuilt) = store.arm();
     publisher.store(true, Ordering::SeqCst);
-    session
+    let _ = session
         .session_service::<ToolRegistry>()
         .unwrap()
-        .definitions();
+        .declarations();
     failed.await.unwrap();
     collider.store(true, Ordering::SeqCst);
-    session
+    let _ = session
         .session_service::<ToolRegistry>()
         .unwrap()
-        .definitions();
+        .declarations();
     tokio::time::timeout(FLOW_GUARD, rebuilt)
         .await
         .expect("the unchanged adoption retries the rebuild")

@@ -23,6 +23,21 @@ pub enum HostError {
     #[error("{0}")]
     Cancelled(String),
 }
+
+impl From<rutis::host::CallError> for HostError {
+    fn from(error: rutis::host::CallError) -> Self {
+        let cancelled = error
+            .raw()
+            .and_then(|raw| raw.downcast_ref::<rutis_bridge::session::Error>())
+            .and_then(|error| error.code())
+            == Some("cancelled");
+        if cancelled {
+            HostError::Cancelled(error.message().into())
+        } else {
+            HostError::failed(error.to_string())
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub struct ModelFailureFacts {
     pub http_rejection: bool,

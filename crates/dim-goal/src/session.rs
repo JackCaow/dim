@@ -64,7 +64,8 @@ impl DynPlugin for GoalSession {
                     text: text::ENTRY.into(),
                 },
             )?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: ToolDefinition {

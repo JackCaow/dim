@@ -11,7 +11,7 @@ async fn an_event_marker_escapes_its_attributes_and_text() {
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
     producer.declare(im_declaration("")).await.unwrap();
-    subscribe(&mut client, &session, vec!["im.*"], None).await;
+    subscribe(&server, &session, vec!["im.*"], None).await;
 
     let mut event = im_event("id&<>\"'");
     event.title = Some("Title & <tag> \"q\" 'a'".into());
@@ -55,7 +55,7 @@ async fn a_reserved_attribute_name_is_an_invalid_event() {
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path()).await;
     producer.declare(im_declaration("")).await.unwrap();
-    subscribe(&mut client, &session, vec!["im.*"], None).await;
+    subscribe(&server, &session, vec!["im.*"], None).await;
 
     for name in ["source", "type", "id", "file", "bytes", "truncated"] {
         let mut event = im_event("reserved");
@@ -63,7 +63,7 @@ async fn a_reserved_attribute_name_is_an_invalid_event() {
             .into_iter()
             .collect();
         let error = producer.publish(event).await.unwrap_err();
-        assert_eq!(error.code, "invalid_event", "{name}: {error}");
+        assert_eq!(error.code(), "invalid_event", "{name}: {error}");
     }
     let events = history(&mut client, &session).await;
     assert!(
@@ -90,7 +90,7 @@ async fn an_overflow_marker_escapes_the_file_path() {
     let mut client = connect(&server).await;
     let session = create_session(&mut client, &home).await;
     producer.declare(im_declaration("")).await.unwrap();
-    subscribe(&mut client, &session, vec!["im.*"], None).await;
+    subscribe(&server, &session, vec!["im.*"], None).await;
 
     let body = format!("start & <body> \"q\" 'a' {}", "x".repeat(6000));
     let mut event = im_event("big");

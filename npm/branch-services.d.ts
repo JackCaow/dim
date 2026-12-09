@@ -766,13 +766,30 @@ export type SubmitCheckRequest = {
   mode: InputMode
 }
 
-export type SubmitDecision =
-  | { kind: "proceed"; blocks: string[]; warnings: SubmitWarning[] }
+export type SubmitCheckReply =
+  | { kind: "proceed"; blocks: string[]; warnings: string[] }
   | { kind: "block"; message: string }
 
-export interface SubmitChecksFace {
-  /** @throws {AgentErrorThrown} */
-  check(request: SubmitCheckRequest): Promise<SubmitDecision>
+export type SubmitCheckRegistrationError =
+  | { code: "duplicate"; name: string }
+  | { code: "invalid"; message: string }
+  | { code: "closed"; message: string }
+
+export type SubmitCheckAnswer = {
+  user?: UserInput | null
+  warnings: SubmitWarning[]
+}
+
+export type SubmitCheckError =
+  | { code: "blocked"; message: string }
+  | { code: "interrupted"; message: string }
+  | { code: "closed"; message: string }
+
+export interface SubmitChecks {
+  /** @throws {SubmitCheckRegistrationErrorThrown} */
+  register(name: string, check: (arg0: SubmitCheckRequest, arg1: () => Promise<void>) => SubmitCheckReply | Promise<SubmitCheckReply>): Promise<void>
+  /** @throws {SubmitCheckErrorThrown} */
+  check(request: SubmitCheckRequest, cancelled: () => void | Promise<void>): Promise<SubmitCheckAnswer>
 }
 
 export type ReservedMethod = {
@@ -1124,6 +1141,42 @@ export interface Prompt {
   configure(request: PromptConfigure): Promise<ConfigureOutcome>
 }
 
+export type GuideScope = "session" | { branch: string }
+
+export type GuideEntry = {
+  markers: string[]
+  order: number
+  text: string
+}
+
+export type GuideEntryError =
+  | { code: "invalid_entry"; message: string }
+  | { code: "duplicate_marker"; message: string }
+  | { code: "too_large"; message: string }
+  | { code: "closed"; message: string }
+
+export type CacheControl = { type: "ephemeral" }
+
+export type SystemPromptPart = { type: "text"; text: string; cache_control?: CacheControl | null }
+
+export type SystemPrompt = string | SystemPromptPart[]
+
+export type GuideComposeRequest = {
+  branch: string
+  base?: SystemPrompt | null
+}
+
+export type GuideObserveError =
+  | { code: "callback"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
+
+export interface GuideEntries {
+  /** @throws {GuideEntryErrorThrown} */
+  register(scope: GuideScope, entry: GuideEntry): Promise<void>
+  compose(request: GuideComposeRequest): Promise<SystemPrompt>
+  /** @throws {GuideObserveErrorThrown} */
+  observe(request: GuideComposeRequest, callback: (arg0: SystemPrompt) => void | Promise<void>): Promise<void>
+}
+
 export type PromptText = {
   text?: string | null
 }
@@ -1289,12 +1342,6 @@ export type Message = {
   content: MessageContent
   response_output?: ProviderResponseOutput | null
 }
-
-export type CacheControl = { type: "ephemeral" }
-
-export type SystemPromptPart = { type: "text"; text: string; cache_control?: CacheControl | null }
-
-export type SystemPrompt = string | SystemPromptPart[]
 
 export type ModelRequest = {
   providerId: string
@@ -1688,6 +1735,116 @@ export type BranchLineView = {
 export interface BranchLine {
   /** @throws {AgentErrorThrown} */
   view(): Promise<BranchLineView>
+}
+
+export type ToolSourceRejection = {
+  version: string
+  reason: string
+}
+
+export type ToolSourceStatus = {
+  adopted?: string | null
+  rejected?: ToolSourceRejection | null
+}
+
+export type ToolSourcesState = Record<string, ToolSourceStatus>
+
+export type ToolSourcesObserveError =
+  | { code: "callback"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
+
+export interface ToolSourcesView {
+  get(): Promise<ToolSourcesState>
+  /** @throws {ToolSourcesObserveErrorThrown} */
+  observe(notify: (arg0: ToolSourcesState) => void | Promise<void>): Promise<void>
+}
+
+export type ForeignToolCall = {
+  sessionId: string
+  branchId: string
+  turnId: string
+  callId: string
+  arguments: import('./plugin.js').BridgeJsonObject
+  config: import('./plugin.js').SessionConfig
+}
+
+export type ToolRegistrationOptions = {
+  concurrency?: ToolConcurrency | null
+}
+
+export type ToolError =
+  | { code: "invalid"; message: string }
+  | { code: "duplicate"; message: string }
+  | { code: "unavailable"; message: string }
+  | { code: "reloading"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "execution_failed"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
+  | { code: "closed"; message: string }
+
+export type Declarations = {
+  tools: ToolDefinition[]
+  sources: ToolSourceVersion[]
+}
+
+export type ToolMode = "normal" | "codemode" | "shell"
+
+export type Adoption = {
+  adoption: string
+}
+
+export type Released = {
+  released: boolean
+}
+
+export type RunCall = {
+  adoption: string
+  call: { id: string; name: string; input: { [key: string]: unknown } }
+  caller: ToolExecutionContext
+}
+
+export type ResolveWrite = {
+  adoption: string
+  call: { id: string; name: string; input: { [key: string]: unknown } }
+}
+
+export type ClaimCalls = {
+  adoption: string
+  calls: { id: string; name: string; input: { [key: string]: unknown } }[]
+  context: ToolExecutionContext
+}
+
+export type Claimed = {
+  claimed: string[]
+}
+
+export type ReleaseClaims = {
+  branchId: string
+  requestId: string
+  callIds: string[]
+}
+
+export interface ToolRegistry {
+  /** @throws {ToolErrorThrown} */
+  register(declaration: ToolDefinition, execute: (arg0: ForeignToolCall, arg1: Promise<void>) => import('./plugin.js').ToolResult | Promise<import('./plugin.js').ToolResult>, options?: ToolRegistrationOptions | null): Promise<void>
+  declarations(): Promise<Declarations>
+  sources(): Promise<ToolSourcesState>
+  visibleDeclarations(): Promise<ToolDefinition[]>
+  delegatedDeclarations(): Promise<ToolDefinition[]>
+  mode(): Promise<ToolMode>
+  effectiveMode(): Promise<ToolMode>
+  /** @throws {ToolErrorThrown} */
+  setMode(mode: ToolMode): Promise<void>
+  /** @throws {ToolErrorThrown} */
+  adopt(tools: ToolDefinition[], sources: ToolSourceVersion[]): Promise<Adoption>
+  release(adoption: string): Promise<Released>
+  /** @throws {ToolErrorThrown} */
+  run(request: RunCall, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').ToolResult>
+  /** @throws {ToolErrorThrown} */
+  resolveWrite(request: ResolveWrite, cancelled: () => void | Promise<void>): Promise<{ id: string; name: string; input: { [key: string]: unknown } }>
+  /** @throws {ToolErrorThrown} */
+  ordering(adoption: string, call: { id: string; name: string; input: { [key: string]: unknown } }): Promise<ToolConcurrency>
+  /** @throws {ToolErrorThrown} */
+  claim(request: ClaimCalls): Promise<Claimed>
+  releaseClaims(request: ReleaseClaims): Promise<void>
 }
 
 export type ToolchainView = {
@@ -3260,6 +3417,12 @@ export type ExecutionSettingsErrorThrown = RustError<"ExecutionSettingsError", "
 /** What a method returning `Err(FileError)` throws. */
 export type FileErrorThrown = RustError<"FileError", "invalid" | "missing_parent" | "too_large" | "rejected" | "io" | "unsynced" | "cancelled" | "closed", FileError>
 
+/** What a method returning `Err(GuideEntryError)` throws. */
+export type GuideEntryErrorThrown = RustError<"GuideEntryError", "invalid_entry" | "duplicate_marker" | "too_large" | "closed", GuideEntryError>
+
+/** What a method returning `Err(GuideObserveError)` throws. */
+export type GuideObserveErrorThrown = RustError<"GuideObserveError", "callback", GuideObserveError>
+
 /** What a method returning `Err(HooksFaceError)` throws. */
 export type HooksFaceErrorThrown = RustError<"HooksFaceError", "unknown_source" | "invalid" | "invalid_scope" | "invalid_document" | "user_only" | "conflict" | "unsynced" | "closed" | "cancelled" | "storage", HooksFaceError>
 
@@ -3359,8 +3522,20 @@ export type SkillsFaceErrorThrown = RustError<"SkillsFaceError", "closed" | "ski
 /** What a method returning `Err(StoreFault)` throws. */
 export type StoreFaultThrown = RustError<"StoreFault", "invalid" | "closed" | "cancelled" | "storage", StoreFault>
 
+/** What a method returning `Err(SubmitCheckError)` throws. */
+export type SubmitCheckErrorThrown = RustError<"SubmitCheckError", "blocked" | "interrupted" | "closed", SubmitCheckError>
+
+/** What a method returning `Err(SubmitCheckRegistrationError)` throws. */
+export type SubmitCheckRegistrationErrorThrown = RustError<"SubmitCheckRegistrationError", "duplicate" | "invalid" | "closed", SubmitCheckRegistrationError>
+
 /** What a method returning `Err(TaskError)` throws. */
 export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "closed" | "running", TaskError>
+
+/** What a method returning `Err(ToolError)` throws. */
+export type ToolErrorThrown = RustError<"ToolError", "invalid" | "duplicate" | "unavailable" | "reloading" | "cancelled" | "execution_failed" | "closed", ToolError>
+
+/** What a method returning `Err(ToolSourcesObserveError)` throws. */
+export type ToolSourcesObserveErrorThrown = RustError<"ToolSourcesObserveError", "callback", ToolSourcesObserveError>
 
 /** What a method returning `Err(ToolchainSourceError)` throws. */
 export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "failed", ToolchainSourceError>
@@ -3391,13 +3566,14 @@ export interface Services {
   hostPlatform: HostPlatform
   execShellSettingsHost: ExecShellSettingsHost
   inputQueue: InputQueue
-  submitChecksFace: SubmitChecksFace
+  submitChecks: SubmitChecks
   reservedMethods: ReservedMethods
   sessionMethods: SessionMethods
   modelProvider: ModelProvider
   permissionRules: PermissionRules
   permission: Permission
   prompt: Prompt
+  guideEntries: GuideEntries
   promptSettings: PromptSettings
   sessionLanguage: SessionLanguage
   promptSources: PromptSources
@@ -3408,6 +3584,8 @@ export interface Services {
   skillsBranch: SkillsBranch
   timelineTree: TimelineTree
   branchLine: BranchLine
+  toolSourcesView: ToolSourcesView
+  toolRegistry: ToolRegistry
   toolchainSourceHost: ToolchainSourceHost
   wait: Wait
   backgroundExec: BackgroundExec
@@ -3465,16 +3643,18 @@ export type LineFaces = {
 /** The data faces a Session reaches. */
 export type SessionFaces = {
   collaborationSession: CollaborationSession
+  guideEntries: Omit<GuideEntries, 'observe' | 'register'>
   mcpSession: McpSession
   permissionRules: Omit<PermissionRules, 'rules'>
   promptSources: Omit<PromptSources, 'load' | 'register'>
   questions: Questions
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader
-  submitChecksFace: SubmitChecksFace
   timelineStore: Omit<TimelineStoreFace, 'commits'>
   timelineTree: Omit<TimelineTree, 'create'>
   toolHost: Omit<ToolHost, 'execute' | 'resolveWrite'>
+  toolRegistry: Omit<ToolRegistry, 'adopt' | 'claim' | 'register' | 'resolveWrite' | 'run'>
+  toolSourcesView: Omit<ToolSourcesView, 'observe'>
   uiResources: Omit<UiResources, 'publishFile' | 'withdraw'>
 }
 

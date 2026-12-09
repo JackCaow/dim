@@ -2,7 +2,7 @@ use crate::{
     context_policy::ContextPolicy,
     history::{HistoryRenderer, StreamedContext},
     host::*,
-    prompt_guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt_guide::{GuideComposeRequest, GuideEntries, GuideEntry, GuideScope},
     prompt_state::{PromptSnapshot, scope_is_visible},
     steer::{REPLACED_BY_STEER, SteerMark},
 };
@@ -199,10 +199,10 @@ impl ConfigurationPublisher {
                             revision,
                         }),
                         settings: Box::new(settings),
-                        system: Some(self.guide.compose_system(
-                            &self.lifecycle.identity().branch_id,
-                            Some(SystemPrompt::Text(system.clone())),
-                        )),
+                        system: Some(self.guide.compose(GuideComposeRequest {
+                            branch: self.lifecycle.identity().branch_id,
+                            base: Some(SystemPrompt::Text(system.clone())),
+                        })),
                         system_source: Some(system),
                     })
                     .into(),
@@ -314,10 +314,10 @@ impl ConfigurationPublisher {
             },
             None => before.system.clone(),
         };
-        let system = Some(self.guide.compose_system(
-            &self.lifecycle.identity().branch_id,
-            Some(SystemPrompt::Text(source.clone())),
-        ));
+        let system = Some(self.guide.compose(GuideComposeRequest {
+            branch: self.lifecycle.identity().branch_id,
+            base: Some(SystemPrompt::Text(source.clone())),
+        }));
         (system, Some(source))
     }
 }

@@ -5,7 +5,7 @@ pub mod testing;
 use crate::{
     context_block,
     context_preparation::{ConfigurationPublisher, ToolSetAdoption},
-    prompt_guide::GuideEntries,
+    prompt_guide::{GuideComposeRequest, GuideEntries},
     prompt_sources::{PromptLoadError, PromptSources},
     prompt_state::PromptSnapshot,
 };
@@ -19,7 +19,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex},
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
@@ -104,6 +104,7 @@ pub struct Prompt {
     opening: Arc<BranchOpening>,
     opened: tokio::sync::watch::Sender<Option<Result<()>>>,
     guide: Arc<GuideEntries>,
+    ctx: Ctx,
     tasks: TaskTracker,
     state: Mutex<PromptState>,
     snapshot: Arc<StateCell<PromptSnapshot>>,
@@ -509,37 +510,57 @@ impl Prompt {
         }
     }
 
-    fn guide_watch(&self) -> (watch::Receiver<u64>, String) {
-        (
-            self.guide.changes(),
-            self.guide.compose(&self.branch_phase.identity().branch_id),
-        )
+    fn guide_baseline(&self) -> SystemPrompt {
+        self.guide.compose(GuideComposeRequest {
+            branch: self.branch_phase.identity().branch_id,
+            base: None,
+        })
     }
 
-    fn listen_guide(self: &Arc<Self>, mut changes: watch::Receiver<u64>, mut composed: String) {
+    fn listen_guide(self: &Arc<Self>, composed: SystemPrompt) {
         let branch_id = self.branch_phase.identity().branch_id;
         let branch_phase = self.branch_phase.clone();
         let owner = self.clone();
         self.tasks.spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = branch_phase.closing() => return,
-                    _ = owner.lifecycle.cancelled() => return,
-                    changed = changes.changed() => if changed.is_err() {
-                        return;
-                    },
-                }
-                if owner.branch_phase.phase() >= BranchPhase::Closing {
-                    return;
-                }
-                let guide = owner.guide.compose(&branch_id);
-                if guide == composed {
-                    continue;
-                }
-                composed = guide;
-                if owner.adoption.send(Adoption::Guide).is_err() {
-                    return;
+            let seen = Arc::new(Mutex::new(composed));
+            let moving = owner.clone();
+            let delivery = move |system: SystemPrompt| -> BoxFuture<
+                'static,
+                std::result::Result<(), crate::prompt_guide::GuideObserveError>,
+            > {
+                let owner = moving.clone();
+                let seen = seen.clone();
+                Box::pin(async move {
+                    if owner.branch_phase.phase() >= BranchPhase::Closing {
+                        return Ok(());
+                    }
+                    {
+                        let mut seen = seen.lock().unwrap();
+                        if *seen == system {
+                            return Ok(());
+                        }
+                        *seen = system;
+                    }
+                    let _ = owner.adoption.send(Adoption::Guide);
+                    Ok(())
+                })
+            };
+            let listening = owner.guide.observe(
+                &owner.ctx,
+                GuideComposeRequest {
+                    branch: branch_id,
+                    base: None,
+                },
+                delivery,
+            );
+            tokio::select! {
+                biased;
+                _ = branch_phase.closing() => {}
+                _ = owner.lifecycle.cancelled() => {}
+                result = listening => {
+                    if let Err(error) = result {
+                        tracing::debug!(%error, "the guide listener ended");
+                    }
                 }
             }
         });
@@ -907,6 +928,7 @@ impl DynPlugin for PromptPlugin {
                 opening,
                 opened: tokio::sync::watch::channel(None).0,
                 guide,
+                ctx: ctx.clone(),
                 tasks: TaskTracker::new(),
                 state: Mutex::new(PromptState::default()),
                 snapshot: state.clone(),
@@ -1138,7 +1160,7 @@ impl DynPlugin for PromptPlugin {
                             snapshot,
                             reply,
                         }) => {
-                            let (changes, composed) = owner.guide_watch();
+                            let composed = owner.guide_baseline();
                             let mut result =
                                 AssertUnwindSafe(async { owner.open(&event, *snapshot).await })
                                     .catch_unwind()
@@ -1147,7 +1169,7 @@ impl DynPlugin for PromptPlugin {
                                         Err(AgentError::fault("Prompt", panic_message(panic)))
                                     });
                             if result.is_ok() {
-                                owner.listen_guide(changes, composed);
+                                owner.listen_guide(composed);
                                 result = owner.adopt_guide().await;
                             }
                             owner.opened.send_replace(Some(result.clone()));

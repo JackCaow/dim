@@ -1,12 +1,9 @@
-use dim_agent_runtime::{Names, Registrations, SESSION_GROUP, names::name_of};
+use dim_agent_runtime::{Names, Registrations};
 use dim_agent_types::{SystemPrompt, SystemPromptPart};
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, TypeKey};
-use rutis::{Ctx, Error};
-use rutis_bridge::exports::failure;
-use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value, host_key_in};
-use serde_json::{Value as Json, json};
+use rutis::Ctx;
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 const ENTRY_MAX_BYTES: usize = 4096;
 
@@ -26,51 +23,79 @@ const STATE: &str = r#"<dim-state source="dim/environment/date">: the current va
 
 const RULE: &str = r#"<dim-rule source="dim/instructions/project" scope="branch" op="set">: instructions you must follow within the stated scope, such as the project's AGENTS.md. op="set" or op="replace" makes the instructions inside the tag active. op="revoke" or op="expired" ends them for that scope only; the same rule in other scopes is unaffected."#;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GuideEntry {
     pub markers: Vec<String>,
     pub order: i32,
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuideScope {
     Session,
     Branch(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuideEntryErrorCode {
-    InvalidEntry,
-    DuplicateMarker,
-    TooLarge,
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum GuideEntryError {
+    #[error("{message}")]
+    InvalidEntry { message: String },
+    #[error("{message}")]
+    DuplicateMarker { message: String },
+    #[error("{message}")]
+    TooLarge { message: String },
+    #[error("{message}")]
+    Closed { message: String },
 }
 
-impl GuideEntryErrorCode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidEntry => "invalid_entry",
-            Self::DuplicateMarker => "duplicate_marker",
-            Self::TooLarge => "too_large",
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum GuideObserveError {
+    #[error("{message}")]
+    Callback {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "causeCode")]
+        cause_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "causeData")]
+        cause_data: Option<serde_json::Value>,
+    },
+}
+
+impl From<rutis::host::CallError> for GuideObserveError {
+    fn from(error: rutis::host::CallError) -> Self {
+        if let Some(remote) = error
+            .raw()
+            .and_then(|raw| raw.downcast_ref::<rutis_bridge::session::Error>())
+        {
+            return match remote {
+                rutis_bridge::session::Error::Remote { message, .. } => Self::Callback {
+                    message: message.clone(),
+                    cause_code: remote.code().map(str::to_owned),
+                    cause_data: remote.data(),
+                },
+                other => Self::Callback {
+                    message: other.to_string(),
+                    cause_code: other.code().map(str::to_owned),
+                    cause_data: other.data(),
+                },
+            };
+        }
+        Self::Callback {
+            message: error.to_string(),
+            cause_code: None,
+            cause_data: None,
         }
     }
 }
 
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{message}")]
-pub struct GuideEntryError {
-    pub code: GuideEntryErrorCode,
-    pub message: String,
-}
-
-impl GuideEntryError {
-    fn new(code: GuideEntryErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GuideComposeRequest {
+    pub branch: String,
+    #[serde(default)]
+    pub base: Option<SystemPrompt>,
 }
 
 struct GuideRegistration {
@@ -82,59 +107,19 @@ struct GuideRegistration {
 pub struct GuideEntries {
     entries: Arc<Registrations<GuideRegistration>>,
     admit: Mutex<()>,
+    closed: CancellationToken,
 }
 
 impl GuideEntries {
-    pub fn register(&self, ctx: &Ctx, scope: GuideScope, entry: GuideEntry) -> Result<(), Error> {
-        if let GuideScope::Branch(branch) = &scope
-            && branch.is_empty()
-        {
-            return Err(refused(
-                GuideEntryErrorCode::InvalidEntry,
-                "a branch scope needs a branch id",
-            ));
+    fn with_closing(closed: CancellationToken) -> Self {
+        Self {
+            entries: Arc::new(Registrations::default()),
+            admit: Mutex::new(()),
+            closed,
         }
-        let Some(first) = entry.markers.first() else {
-            return Err(refused(
-                GuideEntryErrorCode::InvalidEntry,
-                "a guide entry needs a marker",
-            ));
-        };
-        for marker in &entry.markers {
-            if !marker_ok(marker) {
-                return Err(refused(
-                    GuideEntryErrorCode::InvalidEntry,
-                    format!("invalid marker name: {marker}"),
-                ));
-            }
-        }
-        if entry.text.len() > ENTRY_MAX_BYTES {
-            return Err(refused(
-                GuideEntryErrorCode::TooLarge,
-                format!("the guide entry for {first} is longer than {ENTRY_MAX_BYTES} bytes"),
-            ));
-        }
-        let _admit = self.admit.lock().unwrap();
-        for existing in self.entries.all() {
-            if meets(&scope, &existing.value.scope)
-                && entry
-                    .markers
-                    .iter()
-                    .any(|marker| existing.value.entry.markers.contains(marker))
-            {
-                return Err(refused(
-                    GuideEntryErrorCode::DuplicateMarker,
-                    format!("a marker of the guide entry for {first} is registered already"),
-                ));
-            }
-        }
-        let name = format!("{}|{first}", scope_name(&scope));
-        self.entries
-            .register(ctx, name, GuideRegistration { scope, entry })
-            .map(|_| ())
     }
 
-    pub fn compose(&self, branch: &str) -> String {
+    fn compose_text(&self, branch: &str) -> String {
         let mut in_force = self.entries.all();
         in_force.retain(|registration| match &registration.value.scope {
             GuideScope::Session => true,
@@ -157,12 +142,8 @@ impl GuideEntries {
         parts.join("\n\n")
     }
 
-    pub fn changes(&self) -> watch::Receiver<u64> {
-        self.entries.changes()
-    }
-
-    pub fn compose_system(&self, branch: &str, base: Option<SystemPrompt>) -> SystemPrompt {
-        let guide = self.compose(branch);
+    fn compose_over(&self, branch: &str, base: Option<SystemPrompt>) -> SystemPrompt {
+        let guide = self.compose_text(branch);
         match base {
             None => SystemPrompt::Text(guide),
             Some(SystemPrompt::Text(text)) if text.is_empty() => SystemPrompt::Text(guide),
@@ -173,6 +154,111 @@ impl GuideEntries {
                     cache_control: None,
                 });
                 SystemPrompt::Parts(parts)
+            }
+        }
+    }
+}
+
+#[rutis::service]
+impl GuideEntries {
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        scope: GuideScope,
+        entry: GuideEntry,
+    ) -> Result<(), GuideEntryError> {
+        if self.closed.is_cancelled() {
+            return Err(GuideEntryError::Closed {
+                message: "guideEntries is closed".into(),
+            });
+        }
+        if let GuideScope::Branch(branch) = &scope
+            && branch.is_empty()
+        {
+            return Err(GuideEntryError::InvalidEntry {
+                message: "a branch scope needs a branch id".into(),
+            });
+        }
+        let Some(first) = entry.markers.first() else {
+            return Err(GuideEntryError::InvalidEntry {
+                message: "a guide entry needs a marker".into(),
+            });
+        };
+        for marker in &entry.markers {
+            if !marker_ok(marker) {
+                return Err(GuideEntryError::InvalidEntry {
+                    message: format!("invalid marker name: {marker}"),
+                });
+            }
+        }
+        if entry.text.len() > ENTRY_MAX_BYTES {
+            return Err(GuideEntryError::TooLarge {
+                message: format!(
+                    "the guide entry for {first} is longer than {ENTRY_MAX_BYTES} bytes"
+                ),
+            });
+        }
+        let _admit = self.admit.lock().unwrap();
+        for existing in self.entries.all() {
+            if meets(&scope, &existing.value.scope)
+                && entry
+                    .markers
+                    .iter()
+                    .any(|marker| existing.value.entry.markers.contains(marker))
+            {
+                return Err(GuideEntryError::DuplicateMarker {
+                    message: format!(
+                        "a marker of the guide entry for {first} is registered already"
+                    ),
+                });
+            }
+        }
+        let name = format!("{}|{first}", scope_name(&scope));
+        self.entries
+            .register(ctx, name, GuideRegistration { scope, entry })
+            .map(|_| ())
+            .map_err(|error| GuideEntryError::Closed {
+                message: error.to_string(),
+            })
+    }
+
+    pub fn compose(&self, request: GuideComposeRequest) -> SystemPrompt {
+        self.compose_over(&request.branch, request.base)
+    }
+
+    pub async fn observe(
+        &self,
+        ctx: &Ctx,
+        request: GuideComposeRequest,
+        callback: impl Fn(SystemPrompt) -> BoxFuture<'static, Result<(), GuideObserveError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), GuideObserveError> {
+        let caller_cancel = ctx.cancellation_token();
+        let mut changes = self.entries.changes();
+        loop {
+            if self.closed.is_cancelled() || caller_cancel.is_cancelled() {
+                return Ok(());
+            }
+            let _ = changes.borrow_and_update();
+            let system = self.compose_over(&request.branch, request.base.clone());
+            let delivery = callback(system);
+            tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return Ok(()),
+                _ = caller_cancel.cancelled() => return Ok(()),
+                result = delivery => result?,
+            }
+            tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return Ok(()),
+                _ = caller_cancel.cancelled() => return Ok(()),
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
@@ -199,87 +285,13 @@ fn marker_ok(marker: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-fn refused(code: GuideEntryErrorCode, message: impl Into<String>) -> Error {
-    GuideEntryError::new(code, message).into()
-}
-
-struct ForeignGuideEntries(Arc<GuideEntries>);
-
-impl HostDispatch for ForeignGuideEntries {
-    fn methods(&self) -> Option<Json> {
-        Some(json!({ "register": "async" }))
-    }
-    fn invoke(&self, method: &str, args: Value) -> Reply {
-        if method != "register" {
-            return Err(BridgeError::value(format!(
-                "guideEntries has no method {method}"
-            )));
-        }
-        let caller = rutis_bridge::session::caller_row()
-            .map(|row| row.ctx().clone())
-            .ok_or_else(|| {
-                failure(
-                    "GuideEntryError",
-                    "no_caller_row",
-                    "register needs the calling row's context: only a row of a language runtime can call it"
-                        .into(),
-                    None,
-                )
-            })?;
-        let (scope, entry) = request(args)?;
-        let registered = self
-            .0
-            .register(&caller, scope, entry)
-            .map(|()| Value::Undefined)
-            .map_err(refused_bridge_error);
-        Ok(Value::future(async move { registered }))
-    }
-}
-
-fn request(args: Value) -> Result<(GuideScope, GuideEntry), BridgeError> {
-    let mut args = match args {
-        Value::Undefined => Vec::new(),
-        args => args.list()?,
-    };
-    if args.len() > 2 {
-        return Err(BridgeError::value(format!(
-            "expected at most 2 arguments, received {}",
-            args.len()
-        )));
-    }
-    args.resize(2, Value::Undefined);
-    let mut args = args.into_iter();
-    let scope = args.next().expect("two arguments").json()?;
-    let entry = args.next().expect("two arguments").json()?;
-    let invalid =
-        |error| BridgeError::value(format!("register takes a scope and an entry: {error}"));
-    Ok((
-        serde_json::from_value(scope).map_err(invalid)?,
-        serde_json::from_value(entry).map_err(invalid)?,
-    ))
-}
-
-fn refused_bridge_error(error: Error) -> BridgeError {
-    let kind = error.into_kind();
-    let (code, message) = match &kind {
-        ErrorKind::PluginFailed(source) => match source.downcast_ref::<GuideEntryError>() {
-            Some(refusal) => (refusal.code.as_str(), refusal.message.clone()),
-            None => ("closed", kind.to_string()),
-        },
-        _ => ("closed", kind.to_string()),
-    };
-    failure("GuideEntryError", code, message, None)
-}
-
 pub struct PromptGuidePlugin {
     table: Key<GuideEntries>,
-    session: InstanceId,
 }
 impl PromptGuidePlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             table: names.key()?,
-            session: names.instance(SESSION_GROUP)?,
         })
     }
 }
@@ -292,7 +304,7 @@ impl DynPlugin for PromptGuidePlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let table = Arc::new(GuideEntries::default());
+            let table = Arc::new(GuideEntries::with_closing(ctx.cancellation_token()));
             for (marker, order, text) in [("dim-state", 60, STATE), ("dim-rule", 70, RULE)] {
                 table.register(
                     ctx,
@@ -304,10 +316,6 @@ impl DynPlugin for PromptGuidePlugin {
                     },
                 )?;
             }
-            ctx.provide_at::<dyn HostDispatch>(
-                host_key_in(&name_of::<GuideEntries>(), self.session),
-                Arc::new(ForeignGuideEntries(table.clone())),
-            )?;
             ctx.provide_at(self.table.clone(), table)?;
             Ok(Effect::Done)
         })
@@ -317,20 +325,9 @@ impl DynPlugin for PromptGuidePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rutis::host::ErrorKind;
 
     fn root() -> Ctx {
         Ctx::root_with(tokio::runtime::Handle::current())
-    }
-
-    fn code_of(error: Error) -> GuideEntryErrorCode {
-        let ErrorKind::PluginFailed(source) = error.into_kind() else {
-            panic!("the table refuses with its own error");
-        };
-        source
-            .downcast_ref::<GuideEntryError>()
-            .expect("a guide entry error")
-            .code
     }
 
     fn entry(marker: &str, text: &str) -> GuideEntry {
@@ -344,33 +341,33 @@ mod tests {
     #[tokio::test]
     async fn an_invalid_entry_names_invalid_entry() {
         let (table, root) = (GuideEntries::default(), root());
-        let code = code_of(
-            table
-                .register(
-                    &root,
-                    GuideScope::Session,
-                    GuideEntry {
-                        markers: Vec::new(),
-                        ..entry("dim-x", "text")
-                    },
-                )
-                .unwrap_err(),
+        let refusal = table
+            .register(
+                &root,
+                GuideScope::Session,
+                GuideEntry {
+                    markers: Vec::new(),
+                    ..entry("dim-x", "text")
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(refusal, GuideEntryError::InvalidEntry { .. }),
+            "{refusal:?}"
         );
-        assert_eq!(code, GuideEntryErrorCode::InvalidEntry);
-        assert_eq!(code.as_str(), "invalid_entry");
     }
 
     #[tokio::test]
     async fn an_oversized_entry_names_too_large() {
         let (table, root) = (GuideEntries::default(), root());
         let text = "x".repeat(ENTRY_MAX_BYTES + 1);
-        let code = code_of(
-            table
-                .register(&root, GuideScope::Session, entry("dim-x", &text))
-                .unwrap_err(),
+        let refusal = table
+            .register(&root, GuideScope::Session, entry("dim-x", &text))
+            .unwrap_err();
+        assert!(
+            matches!(refusal, GuideEntryError::TooLarge { .. }),
+            "{refusal:?}"
         );
-        assert_eq!(code, GuideEntryErrorCode::TooLarge);
-        assert_eq!(code.as_str(), "too_large");
     }
 
     #[tokio::test]
@@ -379,12 +376,173 @@ mod tests {
         table
             .register(&root, GuideScope::Session, entry("dim-x", "first"))
             .unwrap();
-        let code = code_of(
-            table
-                .register(&root, GuideScope::Session, entry("dim-x", "second"))
-                .unwrap_err(),
+        let refusal = table
+            .register(&root, GuideScope::Session, entry("dim-x", "second"))
+            .unwrap_err();
+        assert!(
+            matches!(refusal, GuideEntryError::DuplicateMarker { .. }),
+            "{refusal:?}"
         );
-        assert_eq!(code, GuideEntryErrorCode::DuplicateMarker);
-        assert_eq!(code.as_str(), "duplicate_marker");
+    }
+
+    #[tokio::test]
+    async fn a_composition_carries_the_entries_in_order_for_its_branch() {
+        let (table, root) = (GuideEntries::default(), root());
+        table
+            .register(
+                &root,
+                GuideScope::Session,
+                GuideEntry {
+                    markers: vec!["dim-state".into()],
+                    order: 20,
+                    text: "second".into(),
+                },
+            )
+            .unwrap();
+        table
+            .register(
+                &root,
+                GuideScope::Branch("main".into()),
+                GuideEntry {
+                    markers: vec!["dim-rule".into()],
+                    order: 10,
+                    text: "first".into(),
+                },
+            )
+            .unwrap();
+        table
+            .register(
+                &root,
+                GuideScope::Branch("other".into()),
+                GuideEntry {
+                    markers: vec!["dim-other".into()],
+                    order: 30,
+                    text: "elsewhere".into(),
+                },
+            )
+            .unwrap();
+        let system = table.compose(GuideComposeRequest {
+            branch: "main".into(),
+            base: None,
+        });
+        let SystemPrompt::Text(text) = system else {
+            panic!("a composition without a base is one text");
+        };
+        let first = text.find("first").expect("the branch's entry");
+        let second = text.find("second").expect("the Session's entry");
+        assert!(first < second, "{text}");
+        assert!(!text.contains("elsewhere"), "{text}");
+        assert!(text.starts_with(FRAME_HEAD[0]), "{text}");
+        assert!(text.ends_with(FRAME_TAIL[FRAME_TAIL.len() - 1]), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_observation_delivers_the_current_composition_and_ends_on_unload() {
+        let (table, root) = (Arc::new(GuideEntries::default()), root());
+        table
+            .register(&root, GuideScope::Session, entry("dim-state", "one"))
+            .unwrap();
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let part = root.plugin(ObservingPart {
+            table: table.clone(),
+            deliveries: deliveries.clone(),
+            finished: finished.clone(),
+        });
+        (&part).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while deliveries.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no composition arrived"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let inside = root.plugin(RegisteringPart {
+            table: table.clone(),
+        });
+        (&inside).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while deliveries.lock().unwrap().len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the change was not delivered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        {
+            let deliveries = deliveries.lock().unwrap();
+            assert!(!deliveries[0].contains("two"), "{deliveries:?}");
+            assert!(deliveries[1].contains("two"), "{deliveries:?}");
+        }
+        inside.shutdown().await.unwrap();
+        part.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), finished.notified())
+            .await
+            .expect("observer ended on part unload");
+        root.shutdown().await.unwrap();
+    }
+
+    struct ObservingPart {
+        table: Arc<GuideEntries>,
+        deliveries: Arc<Mutex<Vec<String>>>,
+        finished: Arc<tokio::sync::Notify>,
+    }
+    impl rutis::Plugin for ObservingPart {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "TestGuideObserver"
+        }
+        async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+            let deliveries = self.deliveries.clone();
+            let finished = self.finished.clone();
+            let table = self.table.clone();
+            let caller = ctx.clone();
+            let observing = tokio::spawn(async move {
+                let callback = move |system: SystemPrompt| {
+                    let deliveries = deliveries.clone();
+                    let delivery: BoxFuture<'static, Result<(), GuideObserveError>> =
+                        Box::pin(async move {
+                            deliveries.lock().unwrap().push(match system {
+                                SystemPrompt::Text(text) => text,
+                                SystemPrompt::Parts(parts) => format!("{parts:?}"),
+                            });
+                            Ok(())
+                        });
+                    delivery
+                };
+                let _ = table
+                    .observe(
+                        &caller,
+                        GuideComposeRequest {
+                            branch: "main".into(),
+                            base: None,
+                        },
+                        callback,
+                    )
+                    .await;
+                finished.notify_one();
+            });
+            ctx.effect(move || async move {
+                let _ = observing.await;
+                Ok(())
+            })?;
+            Ok(())
+        }
+    }
+
+    struct RegisteringPart {
+        table: Arc<GuideEntries>,
+    }
+    impl rutis::Plugin for RegisteringPart {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "TestGuideRegistrar"
+        }
+        async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+            self.table
+                .register(ctx, GuideScope::Session, entry("dim-two", "two"))?;
+            Ok(())
+        }
     }
 }

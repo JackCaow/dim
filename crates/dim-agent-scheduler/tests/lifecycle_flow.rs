@@ -917,3 +917,265 @@ async fn cron_windows_skip_a_dst_gap_and_fire_a_repeated_time_once() {
         "2030-11-04T06:30:00.000Z"
     );
 }
+
+async fn shutdown_when_idle(client: &mut dim_client::Client) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match client.rpc("daemon.shutdown", json!({"ifIdle": true})).await {
+                Ok(_) => break,
+                Err(error) if dim_client::app_error(&error) == Some("daemon_busy") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("unexpected shutdown refusal: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("idle shutdown succeeds once delivery holds release");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_delivery_record_write_releases_its_admission_hold() {
+    let home = home();
+    let retained = signals(home.path()).retention();
+    let server = start(home.path(), Arc::new(Script::default())).await;
+    let mut client = connect(&server).await;
+    let saved: Value = client
+        .typed(
+            "schedule.save",
+            json!({"job": {
+                "name": "overflow",
+                "schedule": {"at": "2030-01-01T00:00:00Z"},
+                "prompt": "Fail before recording.",
+                "target": {"kind": "launch", "cwd": home.path(), "max_run_minutes": u32::MAX}
+            }}),
+        )
+        .await
+        .unwrap();
+    let job_id = saved["job"]["id"].as_str().unwrap();
+    let error = client
+        .rpc("schedule.run_now", json!({"job_id": job_id}))
+        .await
+        .unwrap_err();
+    assert!(format!("{error}").contains("max_run_minutes"), "{error}");
+    retention(home.path(), retained).await;
+    shutdown_when_idle(&mut client).await;
+    assert_eq!(
+        server.join().await.unwrap(),
+        dim_app_server::ShutdownReason::Graceful
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsettled_delivery_keeps_one_admission_hold_across_row_reload() {
+    let home = home();
+    let server = start(home.path(), Arc::new(Script::default())).await;
+    let mut client = connect(&server).await;
+    let saved: Value = client
+        .typed(
+            "schedule.save",
+            json!({"job": {
+                "name": "reload-hold",
+                "schedule": {"at": "2030-01-01T00:00:00Z"},
+                "prompt": "Survive scheduler reload.",
+                "target": {"kind": "launch", "cwd": home.path(), "max_run_minutes": 5}
+            }}),
+        )
+        .await
+        .unwrap();
+    let job_id = saved["job"]["id"].as_str().unwrap().to_owned();
+
+    holds(home.path()).lose_next_input_reply();
+    holds(home.path()).reloading_lookups(2);
+    let accepted: Value = client
+        .typed("schedule.run_now", json!({"job_id": job_id}))
+        .await
+        .unwrap();
+    let run_id = accepted["run_id"].as_str().unwrap().to_owned();
+
+    async fn wait_attempts(
+        client: &mut dim_client::Client,
+        job_id: &str,
+        run_id: &str,
+        expected: u64,
+    ) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let history: Value = client
+                    .typed("schedule.history", json!({"job_id": job_id, "limit": 50}))
+                    .await
+                    .unwrap();
+                if let Some(run) = history["runs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|run| run["run_id"] == run_id)
+                    && run["attempts"] == json!(expected)
+                {
+                    return run.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("lookup attempt recorded")
+    }
+
+    let after_first = wait_attempts(&mut client, &job_id, &run_id, 1).await;
+    assert_eq!(after_first["state"], "delivering", "{after_first}");
+    let session_id = after_first["session_id"].as_str().unwrap().to_owned();
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+
+    let busy = client
+        .rpc("daemon.shutdown", json!({"ifIdle": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&busy), Some("daemon_busy"), "{busy}");
+
+    client
+        .rpc("plugin.disable", json!({"name": "Scheduler"}))
+        .await
+        .unwrap();
+    let busy_while_off = client
+        .rpc("daemon.shutdown", json!({"ifIdle": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        dim_client::app_error(&busy_while_off),
+        Some("daemon_busy"),
+        "{busy_while_off}"
+    );
+    client
+        .rpc("plugin.enable", json!({"name": "Scheduler"}))
+        .await
+        .unwrap();
+
+    let after_reload = wait_attempts(&mut client, &job_id, &run_id, 2).await;
+    assert_eq!(after_reload["state"], "delivering", "{after_reload}");
+    let busy_after_reload = client
+        .rpc("daemon.shutdown", json!({"ifIdle": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        dim_client::app_error(&busy_after_reload),
+        Some("daemon_busy"),
+        "{busy_after_reload}"
+    );
+
+    let retained = signals(home.path()).retention();
+    client
+        .rpc("plugin.disable", json!({"name": "Scheduler"}))
+        .await
+        .unwrap();
+    client
+        .rpc("plugin.enable", json!({"name": "Scheduler"}))
+        .await
+        .unwrap();
+    let done = settled(&mut client, &job_id, &run_id).await;
+    assert_eq!(done["state"], "delivered", "{done}");
+    retention(home.path(), retained + 1).await;
+
+    shutdown_when_idle(&mut client).await;
+    assert_eq!(
+        server.join().await.unwrap(),
+        dim_app_server::ShutdownReason::Graceful
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_blocked_record_write_keeps_admission_until_settled() {
+    let home = home();
+    let retained = signals(home.path()).retention();
+    let server = start(home.path(), Arc::new(Script::default())).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path(), true).await;
+    let saved: Value = client
+        .typed(
+            "schedule.save",
+            json!({"job": {
+                "name": "cancelled-record",
+                "schedule": {"at": "2030-01-01T00:00:00Z"},
+                "prompt": "Finish recording even after caller cancellation.",
+                "target": {"kind": "session", "session_id": session, "branch_id": "main"}
+            }}),
+        )
+        .await
+        .unwrap();
+    let job_id = saved["job"]["id"].as_str().unwrap().to_owned();
+    let jobs = server
+        .service::<dim_agent_scheduler::ScheduleJobs>()
+        .expect("Scheduler provides scheduleJobs");
+    let activity = server
+        .service::<dim_app_server::ProcessActivity>()
+        .expect("App Server provides processActivity");
+
+    let (release, held) = hold_runs_file(&server).await;
+    let caller = {
+        let jobs = jobs.clone();
+        let job_id = job_id.clone();
+        tokio::spawn(async move {
+            jobs.run_now(dim_agent_scheduler::JobRequest { job_id })
+                .await
+        })
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while activity.holds() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("blocked record write acquires install-layer admission hold");
+
+    caller.abort();
+    let _ = caller.await;
+
+    let busy = client
+        .rpc("daemon.shutdown", json!({"ifIdle": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&busy), Some("daemon_busy"), "{busy}");
+
+    release.send(()).unwrap();
+    held.await.unwrap();
+
+    let done = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let history: Value = client
+                .typed("schedule.history", json!({"job_id": job_id, "limit": 10}))
+                .await
+                .unwrap();
+            if let Some(run) = history["runs"]
+                .as_array()
+                .and_then(|runs| runs.first())
+                .filter(|run| run["state"] == "delivered")
+            {
+                return run.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("record task settles delivery after caller cancellation");
+    assert_eq!(done["state"], "delivered", "{done}");
+    retention(home.path(), retained + 1).await;
+
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+    shutdown_when_idle(&mut client).await;
+    assert_eq!(
+        server.join().await.unwrap(),
+        dim_app_server::ShutdownReason::Graceful
+    );
+}

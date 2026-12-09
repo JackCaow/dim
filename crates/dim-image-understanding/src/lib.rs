@@ -413,7 +413,9 @@ impl DynPlugin for ImageUnderstandingPlugin {
             );
             tool.risk = Some("session".into());
             tool.source = dim_agent_types::ToolSource::Extension;
-            ctx.require_at(&self.tools)?.register(
+            let tools = ctx.require_at(&self.tools)?;
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: tool,

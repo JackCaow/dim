@@ -106,7 +106,10 @@ impl Connection {
             return;
         };
         let mut owners: Option<(Arc<McpSession>, Arc<ToolSourcesView>)> = None;
-        let mut tools_watch = None;
+        let mut tools_watch: Option<(
+            watch::Receiver<ToolSourcesState>,
+            tokio::task::JoinHandle<()>,
+        )> = None;
         let mut last = None;
         loop {
             if let (Ok(mcp), Ok(tools)) = (
@@ -119,10 +122,13 @@ impl Connection {
             {
                 last = None;
                 let _ = mcp_changed.borrow_and_update();
-                tools_watch = Some(tools.subscribe());
+                if let Some((_, old_task)) = tools_watch.take() {
+                    old_task.abort();
+                }
+                tools_watch = Some(observe_tools(tools.clone(), host.ctx.clone()));
                 owners = Some((mcp, tools));
             }
-            if let (Some((mcp, _)), Some(tools)) = (&owners, &mut tools_watch) {
+            if let (Some((mcp, _)), Some((tools, _))) = (&owners, &mut tools_watch) {
                 let state =
                     project_state(session.id(), mcp.state(), tools.borrow_and_update().clone());
                 let closed = state.closed;
@@ -133,7 +139,9 @@ impl Connection {
                     }
                 }
                 if closed {
-                    tools_watch = None;
+                    if let Some((_, old_task)) = tools_watch.take() {
+                        old_task.abort();
+                    }
                     owners = None;
                     continue;
                 }
@@ -145,7 +153,7 @@ impl Connection {
                 result = active.changed() => if result.is_err() { break },
                 result = async {
                     match &mut tools_watch {
-                        Some(tools) => tokio::select! {
+                        Some((tools, _)) => tokio::select! {
                             r = mcp_changed.changed() => r,
                             r = tools.changed() => r,
                         },
@@ -153,14 +161,45 @@ impl Connection {
                     }
                 } => {
                     if result.is_err() {
-                        tools_watch = None;
+                        if let Some((_, old_task)) = tools_watch.take() {
+                            old_task.abort();
+                        }
                         owners = None;
                         continue;
                     }
                 }
             }
         }
+        if let Some((_, task)) = tools_watch.take() {
+            task.abort();
+        }
         let _ = state_listener.dispose().await;
         let _ = listener.dispose().await;
     }
+}
+
+fn observe_tools(
+    view: Arc<ToolSourcesView>,
+    ctx: rutis::Ctx,
+) -> (
+    watch::Receiver<ToolSourcesState>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (sender, receiver) = watch::channel(view.get());
+    let task = tokio::spawn(async move {
+        let _ = view
+            .observe(&ctx, move |state| {
+                let sender = sender.clone();
+                Box::pin(async move {
+                    sender.send_if_modified(|current| {
+                        let modified = *current != state;
+                        *current = state;
+                        modified
+                    });
+                    Ok(())
+                })
+            })
+            .await;
+    });
+    (receiver, task)
 }

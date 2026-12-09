@@ -1255,14 +1255,15 @@ impl ContextUsage {
         let sources = self.registry.sources();
         let versions = fingerprint(
             &sources
+                .0
                 .iter()
-                .map(|source| (&source.key, &source.version))
+                .filter_map(|(key, status)| status.adopted.as_ref().map(|version| (key, version)))
                 .collect::<Vec<_>>(),
         )?;
         let (identity, cached_tools) = match self.request_position(through).await? {
             Some(sequence) => (format!("request:{sequence}"), None),
             None => {
-                let tools = self.registry.visible_definitions();
+                let tools = self.registry.visible_declarations();
                 let identity = format!("live:{}", fingerprint(&tools)?);
                 (identity, Some(tools))
             }

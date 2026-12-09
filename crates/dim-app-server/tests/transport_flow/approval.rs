@@ -2214,7 +2214,8 @@ async fn a_temporary_mcp_approval_names_its_owner_per_receiving_connection() {
     let registry = registry.get().expect("the Session mounts a ToolRegistry");
     let named = |server_id: &str| {
         registry
-            .definitions()
+            .declarations()
+            .tools
             .into_iter()
             .find(|definition| {
                 definition.metadata.as_ref().is_some_and(|metadata| {

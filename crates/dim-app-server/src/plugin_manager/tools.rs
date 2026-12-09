@@ -307,7 +307,8 @@ impl DynPlugin for PluginTools {
             );
             definition.source = ToolSource::Extension;
             definition.risk = Some("persistent_configuration".into());
-            registry.register(
+            ToolRegistry::register_contribution(
+                &registry,
                 ctx,
                 ToolContribution {
                     definition,

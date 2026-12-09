@@ -456,11 +456,12 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
         .expect("the gate signals");
 
     let tools = env.probe.tools();
-    let handler = tools
-        .contributed("goal_update")
-        .expect("goal_update is registered")
-        .handler
-        .clone();
+    let declarations = tools.declarations();
+    let root = <rutis::Ctx as rutis::host::CtxHost>::root().unwrap();
+    let adoption = tools
+        .adopt(&root, declarations.tools, declarations.sources)
+        .expect("goal_update is adopted")
+        .adoption;
     let call = |id: &str| dim_agent_types::ToolCall {
         id: id.to_owned(),
         name: "goal_update".to_owned(),
@@ -474,8 +475,15 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
         request_id: "r62-request".to_owned(),
         branch_id: child.clone(),
     };
-    let early = handler
-        .execute(call("r62-call"), context.clone(), CancellationToken::new())
+    let early = tools
+        .run(
+            dim_agent_capabilities::tool_registry::RunCall {
+                adoption: adoption.clone(),
+                call: call("r62-call"),
+                caller: context.clone(),
+            },
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+        )
         .await
         .expect("the tool answers");
     let dim_agent_types::ToolContent::Text(text) = &early.content else {
@@ -492,8 +500,15 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
         .expect("the child opens")
         .expect("the create task");
     assert_eq!(opened.expect("the child branch"), child);
-    let result = handler
-        .execute(call("r62-call-2"), context, CancellationToken::new())
+    let result = tools
+        .run(
+            dim_agent_capabilities::tool_registry::RunCall {
+                adoption,
+                call: call("r62-call-2"),
+                caller: context,
+            },
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+        )
         .await
         .expect("the tool runs");
     let dim_agent_types::ToolContent::Text(text) = &result.content else {

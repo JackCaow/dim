@@ -1,6 +1,6 @@
 use crate::{
     catalog::Declaration,
-    error::{EventHubError, SessionsFailure, TRANSPORT, sessions_code},
+    error::{EventHubError, TRANSPORT},
     hub::Shared,
     model::{INLINE_BODY_LIMIT_BYTES, PREVIEW_BYTES, PublishRequest, Target, validate_publish},
     state::{InstanceState, KeyedLock, MAX_DELIVERIES_IN_FLIGHT},
@@ -9,14 +9,15 @@ use crate::{
     text::{digest, preview, stamp},
 };
 use dim_agent_capabilities::host::{SessionFiles, StoredSessionFile};
-use dim_agent_types::{InputMode, markup::escaped};
+use dim_agent_runtime::InputWrite;
+use dim_agent_types::{AgentEvent, InputBlock, InputMessageData, InputMode, markup::escaped};
+use dim_app_server::{CallRequest, SessionRequest, Sessions, SessionsError, SessionsErrorKind};
 use futures_util::{StreamExt, stream};
 use jiff::Timestamp;
 use rutis::Ctx;
 use rutis::host::CtxHost;
-use rutis_bridge::session::{HostDispatch, settle};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
@@ -26,14 +27,81 @@ const EVENT_FILE: &str = "event.txt";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Receipt {
+pub struct Receipt {
     pub event_id: String,
     pub deliveries: Vec<Delivery>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoneCode {
+    BranchMissing,
+    BranchEnded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailedCode {
+    SessionClosed,
+    BranchMissing,
+    BranchEnded,
+    Reloading,
+    Rejected,
+    Ambiguous,
+    PublicationUnknown,
+    Transport,
+    Failed,
+}
+
+impl FailedCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionClosed => "session_closed",
+            Self::BranchMissing => "branch_missing",
+            Self::BranchEnded => "branch_ended",
+            Self::Reloading => "reloading",
+            Self::Rejected => "rejected",
+            Self::Ambiguous => "ambiguous",
+            Self::PublicationUnknown => "publication_unknown",
+            Self::Transport => TRANSPORT,
+            Self::Failed => "failed",
+        }
+    }
+
+    fn from_error(error: &EventHubError) -> Self {
+        match error {
+            EventHubError::SessionClosed { .. } => Self::SessionClosed,
+            EventHubError::BranchMissing { .. } => Self::BranchMissing,
+            EventHubError::BranchEnded { .. } => Self::BranchEnded,
+            EventHubError::Reloading { .. } => Self::Reloading,
+            EventHubError::Rejected { .. } => Self::Rejected,
+            EventHubError::Ambiguous { .. } => Self::Ambiguous,
+            EventHubError::PublicationUnknown { .. } => Self::PublicationUnknown,
+            EventHubError::Transport { .. } => Self::Transport,
+            _ => Self::Failed,
+        }
+    }
+}
+
+fn delivery_code(error: &SessionsError) -> Result<GoneCode, FailedCode> {
+    match error.kind() {
+        SessionsErrorKind::BranchMissing => Ok(GoneCode::BranchMissing),
+        SessionsErrorKind::BranchEnded => Ok(GoneCode::BranchEnded),
+        SessionsErrorKind::SessionClosed => Err(FailedCode::SessionClosed),
+        SessionsErrorKind::Reloading => Err(FailedCode::Reloading),
+        SessionsErrorKind::Rejected => Err(FailedCode::Rejected),
+        SessionsErrorKind::Ambiguous => Err(FailedCode::Ambiguous),
+        SessionsErrorKind::PublicationUnknown => Err(FailedCode::PublicationUnknown),
+        SessionsErrorKind::Transport => Err(FailedCode::Transport),
+        SessionsErrorKind::AgentUnknown
+        | SessionsErrorKind::SessionUnavailable
+        | SessionsErrorKind::Failed => Err(FailedCode::Failed),
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
-pub(crate) enum Delivery {
+pub enum Delivery {
     #[serde(rename_all = "camelCase")]
     Delivered {
         session_id: String,
@@ -51,7 +119,7 @@ pub(crate) enum Delivery {
         session_id: String,
         branch_id: String,
         subscription_ids: Vec<String>,
-        code: String,
+        code: GoneCode,
     },
     #[serde(rename_all = "camelCase")]
     Failed {
@@ -59,7 +127,7 @@ pub(crate) enum Delivery {
         #[serde(skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
         subscription_ids: Vec<String>,
-        code: String,
+        code: FailedCode,
         message: String,
     },
 }
@@ -95,7 +163,10 @@ pub(crate) async fn publish(
     shared: Arc<Shared>,
     ctx: &Ctx,
     request: PublishRequest,
-) -> Result<Value, EventHubError> {
+) -> Result<Receipt, EventHubError> {
+    if shared.stop.is_cancelled() {
+        return Err(EventHubError::service_reloading("EventHub is closing"));
+    }
     validate_publish(&request)?;
     let owner = ctx.instance();
     let activity = shared.activity.clone();
@@ -136,7 +207,7 @@ pub(crate) async fn publish(
 #[derive(Clone)]
 struct UnresolvedTarget {
     session_id: String,
-    code: String,
+    code: FailedCode,
     message: String,
 }
 
@@ -159,8 +230,8 @@ async fn resolved_to(
                         Ok(branch_id) => Ok(branch_id),
                         Err(error) => Err(UnresolvedTarget {
                             session_id: target.session_id.clone(),
-                            code: error.code.to_owned(),
-                            message: error.message,
+                            code: FailedCode::from_error(&error),
+                            message: error.message().to_owned(),
                         }),
                     };
                     defaults.insert(target.session_id.clone(), answer.clone());
@@ -191,7 +262,7 @@ async fn publish_to_completion(
     unresolved: Vec<UnresolvedTarget>,
     declaration: Declaration,
     declared_mode: InputMode,
-) -> Result<Value, EventHubError> {
+) -> Result<Receipt, EventHubError> {
     let event_id = request
         .id
         .clone()
@@ -291,10 +362,10 @@ async fn publish_to_completion(
     if let Err(error) = apply_changes(&shared, &deliveries, &refreshes).await {
         tracing::warn!(%error, "EventHub could not record a publish's subscription changes");
     }
-    Ok(json!(Receipt {
+    Ok(Receipt {
         event_id,
         deliveries,
-    }))
+    })
 }
 
 fn plan_targets(
@@ -417,22 +488,24 @@ async fn lookup_branch(
     submission: String,
 ) -> Lookup {
     let _permit = shared.state.delivery_permit().await;
-    let answer = line(
-        shared.sessions.as_ref(),
-        &session_id,
-        &branch_id,
-        "lookup",
-        vec![json!(submission)],
-    )
-    .await;
+    let answer = shared
+        .sessions
+        .call(CallRequest::line(
+            session_id,
+            branch_id,
+            "timelineContext",
+            "lookup",
+            vec![Value::String(submission)],
+        ))
+        .await
+        .into_option();
     match answer {
-        Ok(Ok(Some(Value::Null))) => Lookup::NotHeld,
-        Ok(Ok(Some(event))) => match (event["id"].as_str(), event["sequence"].as_u64()) {
-            (Some(input_id), Some(sequence)) => Lookup::Held(input_id.to_owned(), sequence),
-            _ => Lookup::NotHeld,
+        Ok(Some(Value::Null)) => Lookup::NotHeld,
+        Ok(Some(value)) => match serde_json::from_value::<AgentEvent>(value) {
+            Ok(event) => Lookup::Held(event.id, event.sequence),
+            Err(_) => Lookup::NotHeld,
         },
-        Ok(Ok(None)) => Lookup::Failed,
-        _ => Lookup::Failed,
+        Ok(None) | Err(_) => Lookup::Failed,
     }
 }
 
@@ -518,7 +591,7 @@ struct DeliveryJob {
 }
 
 async fn deliver(
-    service: Arc<dyn HostDispatch>,
+    service: Arc<Sessions>,
     store: Arc<Store>,
     state: Arc<InstanceState>,
     job: DeliveryJob,
@@ -532,13 +605,18 @@ async fn deliver(
         job.branch_id.clone(),
         job.subscription_ids.clone(),
     );
-    let write = json!({
-        "submission_id": job.submission_id,
-        "mode": job.mode,
-        "blocks": [{ "type": "raw", "text": job.marker }],
-    });
+    let write = InputMessageData {
+        submission_id: Some(job.submission_id),
+        mode: Some(job.mode),
+        blocks: vec![InputBlock::Raw {
+            text: job.marker,
+            key: None,
+            retire: false,
+        }],
+        ..Default::default()
+    };
     let delivery = match write_published(service.as_ref(), &session_id, &branch_id, write).await {
-        Ok(Ok((input_id, sequence))) => Delivery::Delivered {
+        Ok((input_id, sequence)) => Delivery::Delivered {
             session_id: session_id.clone(),
             branch_id: branch_id.clone(),
             subscription_ids: subscription_ids.clone(),
@@ -547,41 +625,27 @@ async fn deliver(
             truncated: job.truncated.then_some(true),
             repeated: None,
         },
-        Ok(Err(failure)) => {
-            let gone = matches!(
-                sessions_code(&failure.code),
-                "branch_missing" | "branch_ended"
-            );
-            if gone {
-                Delivery::Gone {
-                    session_id: session_id.clone(),
-                    branch_id: branch_id.clone(),
-                    subscription_ids: subscription_ids.clone(),
-                    code: sessions_code(&failure.code).to_owned(),
-                }
-            } else {
-                Delivery::Failed {
-                    session_id: session_id.clone(),
-                    branch_id: Some(branch_id.clone()),
-                    subscription_ids: subscription_ids.clone(),
-                    code: sessions_code(&failure.code).to_owned(),
-                    message: failure.message,
-                }
-            }
-        }
-        Err(message) => Delivery::Failed {
-            session_id: session_id.clone(),
-            branch_id: Some(branch_id.clone()),
-            subscription_ids: subscription_ids.clone(),
-            code: TRANSPORT.into(),
-            message,
+        Err(error) => match delivery_code(&error) {
+            Ok(code) => Delivery::Gone {
+                session_id: session_id.clone(),
+                branch_id: branch_id.clone(),
+                subscription_ids: subscription_ids.clone(),
+                code,
+            },
+            Err(code) => Delivery::Failed {
+                session_id: session_id.clone(),
+                branch_id: Some(branch_id.clone()),
+                subscription_ids: subscription_ids.clone(),
+                code,
+                message: error.to_string(),
+            },
         },
     };
     (delivery, refreshed)
 }
 
 async fn refresh_guide(
-    service: &Arc<dyn HostDispatch>,
+    service: &Arc<Sessions>,
     store: &Arc<Store>,
     state: &Arc<InstanceState>,
     job: &DeliveryJob,
@@ -622,7 +686,7 @@ async fn apply_changes(
 ) -> Result<(), EventHubError> {
     let mut removed: HashSet<String> = HashSet::new();
     let mut cleared: HashSet<String> = HashSet::new();
-    let mut failed: HashMap<String, String> = HashMap::new();
+    let mut failed: HashMap<String, FailedCode> = HashMap::new();
     for delivery in deliveries {
         match delivery {
             Delivery::Delivered {
@@ -635,7 +699,7 @@ async fn apply_changes(
                 subscription_ids,
                 code,
                 ..
-            } => failed.extend(subscription_ids.iter().map(|id| (id.clone(), code.clone()))),
+            } => failed.extend(subscription_ids.iter().map(|id| (id.clone(), *code))),
         }
     }
     if removed.is_empty() && cleared.is_empty() && failed.is_empty() && refreshes.is_empty() {
@@ -652,7 +716,7 @@ async fn apply_changes(
                 .retain(|subscription| !removed.contains(subscription.id.as_str()));
             let mut changed = document.subscriptions.len() != before;
             for subscription in &mut document.subscriptions {
-                if let Some(code) = failed.get(subscription.id.as_str()) {
+                if let Some(&code) = failed.get(subscription.id.as_str()) {
                     if subscription
                         .last_failure
                         .as_ref()
@@ -660,7 +724,7 @@ async fn apply_changes(
                         != Some(code.as_str())
                     {
                         subscription.last_failure = Some(LastFailure {
-                            code: (*code).to_owned(),
+                            code: code.as_str().to_owned(),
                             at: now.clone(),
                         });
                         changed = true;
@@ -688,7 +752,7 @@ async fn reconcile_closed(shared: &Shared, deliveries: &[Delivery]) {
         if let Delivery::Failed {
             session_id, code, ..
         } = delivery
-            && code == "session_closed"
+            && *code == FailedCode::SessionClosed
             && !sessions.contains(session_id)
         {
             sessions.push(session_id.clone());
@@ -735,19 +799,17 @@ enum SessionPresence {
 }
 
 async fn session_exists(shared: &Shared, session_id: &str) -> SessionPresence {
-    match sessions(
-        shared.sessions.as_ref(),
-        "exists",
-        json!({ "sessionId": session_id }),
-    )
-    .await
+    match shared
+        .sessions
+        .exists(SessionRequest {
+            session_id: session_id.to_owned(),
+        })
+        .await
+        .into_result()
     {
-        Ok(Ok(Some(value))) => match value["exists"].as_bool() {
-            Some(true) => SessionPresence::Exists,
-            Some(false) => SessionPresence::Missing,
-            None => SessionPresence::Unknown,
-        },
-        _ => SessionPresence::Unknown,
+        Ok(reply) if reply.exists => SessionPresence::Exists,
+        Ok(_) => SessionPresence::Missing,
+        Err(_) => SessionPresence::Unknown,
     }
 }
 
@@ -801,88 +863,40 @@ fn marker(
     marker
 }
 
-pub(crate) async fn sessions(
-    service: &dyn HostDispatch,
-    method: &str,
-    args: Value,
-) -> Result<Result<Option<Value>, SessionsFailure>, String> {
-    let call = service
-        .invoke(method, json!([args]).into())
-        .map_err(|error| error.to_string())?;
-    let envelope = settle(call)
-        .await
-        .map_err(|error| error.to_string())?
-        .json()
-        .map_err(|error| error.to_string())?;
-    if envelope["ok"] == json!(true) {
-        return Ok(Ok(envelope.get("value").cloned()));
-    }
-    let error = &envelope["error"];
-    let code = error["owner_code"]
-        .as_str()
-        .or_else(|| error["code"].as_str())
-        .unwrap_or("failed");
-    Ok(Err(SessionsFailure::new(
-        code,
-        error["message"]
-            .as_str()
-            .unwrap_or("the sessions service refused the input"),
-    )))
-}
-
-async fn line(
-    service: &dyn HostDispatch,
-    session_id: &str,
-    branch_id: &str,
-    method: &str,
-    args: Vec<Value>,
-) -> Result<Result<Option<Value>, SessionsFailure>, String> {
-    sessions(
-        service,
-        "call",
-        json!({
-            "sessionId": session_id,
-            "lineId": branch_id,
-            "service": "timelineContext",
-            "method": method,
-            "args": args,
-        }),
-    )
-    .await
-}
-
 pub(crate) async fn write_published(
-    service: &dyn HostDispatch,
+    service: &Sessions,
     session_id: &str,
     branch_id: &str,
-    input: Value,
-) -> Result<Result<(String, u64), SessionsFailure>, String> {
-    let reply = match line(service, session_id, branch_id, "input", vec![input]).await? {
-        Ok(Some(reply)) => reply,
-        Ok(None) => return Err("input answered no write".to_owned()),
-        Err(failure) => return Ok(Err(failure)),
-    };
-    let event = &reply["event"];
-    let (Some(input_id), Some(sequence)) = (event["id"].as_str(), event["sequence"].as_u64())
-    else {
-        return Err("input reply has no committed event".to_owned());
-    };
-    match line(
-        service,
-        session_id,
-        branch_id,
-        "waitPublished",
-        vec![json!(sequence)],
-    )
-    .await?
-    {
-        Ok(_) => Ok(Ok((input_id.to_owned(), sequence))),
-        Err(failure) => Ok(Err(SessionsFailure {
-            code: "publication_unknown".to_owned(),
-            message: format!(
-                "the input's publication was not confirmed: {}",
-                failure.message
-            ),
-        })),
-    }
+    input: InputMessageData,
+) -> Result<(String, u64), SessionsError> {
+    let value = service
+        .call(CallRequest::line(
+            session_id,
+            branch_id,
+            "timelineContext",
+            "input",
+            vec![serde_json::to_value(&input).expect("input message serializes")],
+        ))
+        .await
+        .into_result()?;
+    let written: InputWrite =
+        serde_json::from_value(value).map_err(|error| SessionsError::Failed {
+            message: format!("input reply has no committed event: {error}"),
+        })?;
+    let input_id = written.event.id.clone();
+    let sequence = written.event.sequence;
+    service
+        .call(CallRequest::line(
+            session_id,
+            branch_id,
+            "timelineContext",
+            "waitPublished",
+            vec![Value::from(sequence)],
+        ))
+        .await
+        .into_option()
+        .map_err(|error| SessionsError::PublicationUnknown {
+            message: format!("the input's publication was not confirmed: {error}"),
+        })?;
+    Ok((input_id, sequence))
 }

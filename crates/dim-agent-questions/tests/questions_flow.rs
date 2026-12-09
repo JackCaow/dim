@@ -6,7 +6,7 @@ use dim_agent_capabilities::{
     host::*,
     methods::{RpcError, SessionMethods},
     session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
-    tool_registry::{ToolContribution, ToolRegistry},
+    tool_registry::{AdoptionId, ClaimCalls, ReleaseClaims, RunCall, ToolError, ToolRegistry},
 };
 use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{testing::MinimalHost, *};
@@ -148,13 +148,19 @@ impl Channel {
     }
 }
 
+type ProbeSlot = Arc<Mutex<Option<(Arc<ToolRegistry>, Ctx)>>>;
+
 #[derive(Clone, Default)]
-struct Probe(Arc<Mutex<Option<Arc<ToolRegistry>>>>);
+struct Probe(ProbeSlot);
 impl Probe {
-    fn tool(&self) -> Arc<ToolContribution> {
-        let registry = self.0.lock().unwrap().clone().unwrap();
-        registry.snapshot();
-        registry.contributed("ask_user").unwrap()
+    fn adopt(&self) -> (Arc<ToolRegistry>, Ctx, AdoptionId) {
+        let (registry, ctx) = self.0.lock().unwrap().clone().unwrap();
+        let declarations = registry.declarations();
+        let adoption = registry
+            .adopt(&ctx, declarations.tools, declarations.sources)
+            .unwrap()
+            .adoption;
+        (registry, ctx, adoption)
     }
 }
 struct ProbePlugin {
@@ -171,7 +177,7 @@ impl DynPlugin for ProbePlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            *self.probe.0.lock().unwrap() = Some(registry);
+            *self.probe.0.lock().unwrap() = Some((registry, ctx.clone()));
             Ok(Effect::Done)
         })
     }
@@ -732,7 +738,7 @@ async fn invalid_input_non_interactive_sessions_and_duplicate_ids_never_wait() {
     }
     let interactive_tools = fixture.model.last_request().tools.clone();
 
-    let tool = fixture.probe.tool();
+    let (registry, _, adoption) = fixture.probe.adopt();
     let call = ToolCall {
         id: "dup".into(),
         name: "ask_user".into(),
@@ -744,11 +750,22 @@ async fn invalid_input_non_interactive_sessions_and_duplicate_ids_never_wait() {
         branch_id: "main".into(),
     };
     let dup: Asked = ("main".into(), "r".into(), "dup".into());
-    let (handler, first_call, first_context) =
-        (tool.handler.clone(), call.clone(), context.clone());
+    let (first_registry, first_adoption, first_call, first_context) = (
+        registry.clone(),
+        adoption.clone(),
+        call.clone(),
+        context.clone(),
+    );
     let first = tokio::spawn(async move {
-        handler
-            .execute(first_call, first_context, CancellationToken::new())
+        first_registry
+            .run(
+                RunCall {
+                    adoption: first_adoption,
+                    call: first_call,
+                    caller: first_context,
+                },
+                cancelled_on(&CancellationToken::new()),
+            )
             .await
     });
     let mut registered = false;
@@ -762,8 +779,14 @@ async fn invalid_input_non_interactive_sessions_and_duplicate_ids_never_wait() {
     assert!(registered, "dup never waited");
     let duplicate = tokio::time::timeout(
         Duration::from_secs(10),
-        tool.handler
-            .execute(call.clone(), context.clone(), CancellationToken::new()),
+        registry.run(
+            RunCall {
+                adoption: adoption.clone(),
+                call: call.clone(),
+                caller: context.clone(),
+            },
+            cancelled_on(&CancellationToken::new()),
+        ),
     )
     .await
     .expect("a duplicate never waits")
@@ -775,8 +798,18 @@ async fn invalid_input_non_interactive_sessions_and_duplicate_ids_never_wait() {
     );
     let fired = CancellationToken::new();
     fired.cancel();
-    match tool.handler.execute(call, context, fired).await {
-        Err(HostError::Cancelled(reason)) => assert_eq!(reason, CANCELLED),
+    match registry
+        .run(
+            RunCall {
+                adoption,
+                call,
+                caller: context,
+            },
+            cancelled_on(&fired),
+        )
+        .await
+    {
+        Err(ToolError::Cancelled { message }) => assert_eq!(message, CANCELLED),
         other => panic!("{other:?}"),
     }
     assert!(waits(&session, &dup).await);
@@ -864,7 +897,7 @@ async fn interrupt_reload_and_close_settle_a_waiting_call() {
         .await
         .unwrap();
     let c3 = waiting(&session, "main", "c3").await;
-    let unloaded = fixture.probe.tool();
+    let (unloaded_registry, _, unloaded_adoption) = fixture.probe.adopt();
     fixture
         .restart(session.diagnostics().unwrap(), "Questions")
         .await;
@@ -891,14 +924,19 @@ async fn interrupt_reload_and_close_settle_a_waiting_call() {
     };
     let closed = tokio::time::timeout(
         Duration::from_secs(10),
-        unloaded
-            .handler
-            .execute(late, context, CancellationToken::new()),
+        unloaded_registry.run(
+            RunCall {
+                adoption: unloaded_adoption,
+                call: late,
+                caller: context,
+            },
+            cancelled_on(&CancellationToken::new()),
+        ),
     )
     .await
     .expect("the unloaded generation never waits");
     match closed {
-        Err(HostError::Cancelled(reason)) => assert_eq!(reason, CAPABILITY_RELOADING),
+        Err(ToolError::Reloading { message }) => assert_eq!(message, CAPABILITY_RELOADING),
         other => panic!("{other:?}"),
     }
     fixture.model.push(&[("ask_user", "c3b", ask())]);
@@ -1189,7 +1227,7 @@ async fn an_answer_from_the_published_call_alone_reaches_the_next_request() {
 async fn a_dropped_claim_unregisters_the_call() {
     let fixture = Fixture::new().await;
     let session = fixture.session(true).await;
-    let tool = fixture.probe.tool();
+    let (registry, ctx, adoption) = fixture.probe.adopt();
     let call = ToolCall {
         id: "c1".into(),
         name: "ask_user".into(),
@@ -1201,18 +1239,29 @@ async fn a_dropped_claim_unregisters_the_call() {
         branch_id: "main".into(),
     };
     let asked: Asked = ("main".into(), "r".into(), "c1".into());
-    let claim = tool
-        .handler
-        .claim(&call, &context)
+    let claimed = registry
+        .claim(
+            &ctx,
+            ClaimCalls {
+                adoption,
+                calls: vec![call],
+                context: context.clone(),
+            },
+        )
         .expect("ask_user claims a call it can wait for");
+    assert_eq!(claimed.claimed, vec!["c1".to_owned()]);
     assert!(
         waits(&session, &asked).await,
         "the claim registers the call before it is dispatched"
     );
-    drop(claim);
+    registry.release_claims(ReleaseClaims {
+        branch_id: context.branch_id,
+        request_id: context.request_id,
+        call_ids: vec!["c1".into()],
+    });
     assert!(
         !waits(&session, &asked).await,
-        "dropping the claim unregisters the call"
+        "releasing the claim unregisters the call"
     );
     assert_eq!(
         code(
@@ -1236,7 +1285,7 @@ async fn a_dropped_claim_unregisters_the_call() {
 async fn an_execute_without_a_claim_waits_for_its_answer() {
     let fixture = Fixture::new().await;
     let session = fixture.session(true).await;
-    let tool = fixture.probe.tool();
+    let (registry, _, adoption) = fixture.probe.adopt();
     let call = ToolCall {
         id: "c1".into(),
         name: "ask_user".into(),
@@ -1248,11 +1297,17 @@ async fn an_execute_without_a_claim_waits_for_its_answer() {
         branch_id: "main".into(),
     };
     let asked: Asked = ("main".into(), "r".into(), "c1".into());
-    let handler = tool.handler.clone();
     let (executed_call, executed_context) = (call.clone(), context.clone());
     let executed = tokio::spawn(async move {
-        handler
-            .execute(executed_call, executed_context, CancellationToken::new())
+        registry
+            .run(
+                RunCall {
+                    adoption,
+                    call: executed_call,
+                    caller: executed_context,
+                },
+                cancelled_on(&CancellationToken::new()),
+            )
             .await
     });
     let mut registered = false;

@@ -5,7 +5,7 @@ use super::{
 use crate::{
     host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
     input_queue::{
-        CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
+        CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
     },
     prompt_sources::{
         PromptRegistryReady, PromptSources, registry_ready_key, sha256_version, source_callback,
@@ -314,7 +314,8 @@ impl DynPlugin for SkillsPlugin {
                     owner.replace(view);
                 }
             });
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: skill_definition(),
@@ -325,14 +326,14 @@ impl DynPlugin for SkillsPlugin {
                 },
             )?;
             let checks = ctx.require_at(&self.checks)?;
-            checks.register(
-                ctx,
-                "skills",
-                Arc::new(SkillSubmitCheck {
-                    skills: skills.clone(),
-                    stopped: lifecycle,
-                }),
-            )?;
+            let check = Arc::new(SkillSubmitCheck {
+                skills: skills.clone(),
+                stopped: lifecycle,
+            });
+            checks.register(ctx, "skills".to_owned(), move |request, cancelled| {
+                let check = check.clone();
+                Box::pin(async move { check.check(request, cancelled).await })
+            })?;
             ctx.provide_at(self.skills.clone(), skills)?;
             Ok(Effect::Done)
         })
@@ -375,70 +376,67 @@ struct SkillSubmitCheck {
     skills: Arc<SessionSkills>,
     stopped: CancellationToken,
 }
-impl CheckSubmission for SkillSubmitCheck {
-    fn check(
+impl SkillSubmitCheck {
+    async fn check(
         &self,
         request: SubmitCheckRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, SubmitCheckReply> {
-        Box::pin(async move {
-            let interrupted = || HostError::Cancelled("the entry's call was interrupted".into());
+        cancelled: CheckCancelled,
+    ) -> std::result::Result<SubmitCheckReply, HostError> {
+        let cancel = cancelled.token();
+        let interrupted = || HostError::Cancelled("the entry's call was interrupted".into());
+        if cancel.is_cancelled() {
+            return Err(interrupted());
+        }
+        let nothing = SubmitCheckReply::Proceed {
+            blocks: Vec::new(),
+            warnings: Vec::new(),
+        };
+        if request.entry == SubmitEntry::Branch {
+            return Ok(nothing);
+        }
+        let Some(user) = request.user.as_ref() else {
+            return Ok(nothing);
+        };
+        let names = referenced(&user.content);
+        if names.is_empty() {
+            return Ok(nothing);
+        }
+        if self.stopped.is_cancelled() {
+            return Ok(nothing);
+        }
+        let Ok(view) = self.skills.current() else {
+            return Ok(nothing);
+        };
+        let already: std::collections::BTreeSet<String> = user
+            .content
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| existing_skill(index, block))
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut blocks = Vec::new();
+        for name in names {
             if cancel.is_cancelled() {
                 return Err(interrupted());
             }
-            let nothing = SubmitCheckReply::Proceed {
-                blocks: Vec::new(),
-                warnings: Vec::new(),
+            if !seen.insert(name.clone()) || already.contains(&crate::context_block::attr(&name)) {
+                continue;
+            }
+            let Some(skill) = view.skills.get(&name) else {
+                continue;
             };
-            if request.entry == SubmitEntry::Branch {
-                return Ok(nothing);
+            if !skill.user_invocable {
+                continue;
             }
-            let Some(user) = request.user.as_ref() else {
-                return Ok(nothing);
-            };
-            let names = referenced(&user.content);
-            if names.is_empty() {
-                return Ok(nothing);
-            }
-            if self.stopped.is_cancelled() {
-                return Ok(nothing);
-            }
-            let Ok(view) = self.skills.current() else {
-                return Ok(nothing);
-            };
-            let already: std::collections::BTreeSet<String> = user
-                .content
-                .iter()
-                .enumerate()
-                .filter_map(|(index, block)| existing_skill(index, block))
-                .collect();
-            let mut seen = std::collections::BTreeSet::new();
-            let mut blocks = Vec::new();
-            for name in names {
-                if cancel.is_cancelled() {
-                    return Err(interrupted());
-                }
-                if !seen.insert(name.clone())
-                    || already.contains(&crate::context_block::attr(&name))
-                {
-                    continue;
-                }
-                let Some(skill) = view.skills.get(&name) else {
-                    continue;
-                };
-                if !skill.user_invocable {
-                    continue;
-                }
-                blocks.push(crate::context_block::element(
-                    "dim-skill",
-                    &[("name", skill.name.as_str())],
-                    &skill_text(skill),
-                ));
-            }
-            Ok(SubmitCheckReply::Proceed {
-                blocks,
-                warnings: Vec::new(),
-            })
+            blocks.push(crate::context_block::element(
+                "dim-skill",
+                &[("name", skill.name.as_str())],
+                &skill_text(skill),
+            ));
+        }
+        Ok(SubmitCheckReply::Proceed {
+            blocks,
+            warnings: Vec::new(),
         })
     }
 }

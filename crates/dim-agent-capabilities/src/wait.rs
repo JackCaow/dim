@@ -454,7 +454,8 @@ impl DynPlugin for WaitPlugin {
         Box::pin(async move {
             let scope = ctx.require_at(&self.scope)?;
             let tools = ctx.require_at(&self.tools)?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: wait_definition(),

@@ -322,7 +322,8 @@ fn unknown_tools(
         .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
         .ok()?;
     let declared: std::collections::BTreeSet<String> = registry
-        .definitions()
+        .declarations()
+        .tools
         .into_iter()
         .map(|definition| definition.name)
         .collect();
@@ -437,6 +438,46 @@ pub enum SessionsError {
     #[error("{message}")]
     Failed { message: String },
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionsErrorKind {
+    SessionClosed,
+    BranchMissing,
+    BranchEnded,
+    Reloading,
+    Rejected,
+    AgentUnknown,
+    Ambiguous,
+    PublicationUnknown,
+    SessionUnavailable,
+    Transport,
+    Failed,
+}
+
+impl SessionsErrorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionClosed => "session_closed",
+            Self::BranchMissing => "branch_missing",
+            Self::BranchEnded => "branch_ended",
+            Self::Reloading => "reloading",
+            Self::Rejected => "rejected",
+            Self::AgentUnknown => "agent_unknown",
+            Self::Ambiguous => "ambiguous",
+            Self::PublicationUnknown => "publication_unknown",
+            Self::SessionUnavailable => "session_unavailable",
+            Self::Transport => "transport",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub const fn target_gone(self) -> bool {
+        matches!(
+            self,
+            Self::SessionClosed | Self::BranchMissing | Self::BranchEnded
+        )
+    }
+}
+
 impl SessionsError {
     fn rejected(message: impl Into<String>) -> Self {
         Self::Rejected {
@@ -459,6 +500,69 @@ impl SessionsError {
                     ..
                 }
         )
+    }
+
+    pub fn kind(&self) -> SessionsErrorKind {
+        match self {
+            Self::NoSession { .. } | Self::SessionClosed { .. } => SessionsErrorKind::SessionClosed,
+            Self::NoLine { .. } | Self::BranchMissing { .. } => SessionsErrorKind::BranchMissing,
+            Self::BranchEnded { .. } => SessionsErrorKind::BranchEnded,
+            Self::SessionReloading { .. }
+            | Self::SessionClosing { .. }
+            | Self::Reloading { .. } => SessionsErrorKind::Reloading,
+            Self::Rejected { .. } => SessionsErrorKind::Rejected,
+            Self::AgentUnknown { .. } => SessionsErrorKind::AgentUnknown,
+            Self::Ambiguous { .. } => SessionsErrorKind::Ambiguous,
+            Self::PublicationUnknown { .. } => SessionsErrorKind::PublicationUnknown,
+            Self::SessionUnavailable { .. } => SessionsErrorKind::SessionUnavailable,
+            Self::Routed {
+                name,
+                owner_code,
+                retryable,
+                ..
+            } => match owner_code.as_deref() {
+                Some("session_closed" | "no_session" | "Closed" | "closed") => {
+                    SessionsErrorKind::SessionClosed
+                }
+                Some("branch_missing" | "no_line" | "UnknownBranch") => {
+                    SessionsErrorKind::BranchMissing
+                }
+                Some("branch_ended" | "BranchEnded") => SessionsErrorKind::BranchEnded,
+                Some("reloading" | "session_reloading" | "session_closing" | "Reloading") => {
+                    SessionsErrorKind::Reloading
+                }
+                Some("rejected" | "InvalidInput") => SessionsErrorKind::Rejected,
+                Some("ambiguous" | "AmbiguousSubmission") => SessionsErrorKind::Ambiguous,
+                Some("publication_unknown" | "PublicationUnknown") => {
+                    SessionsErrorKind::PublicationUnknown
+                }
+                Some("transport") => SessionsErrorKind::Transport,
+                None if name == "BridgeError" => SessionsErrorKind::Transport,
+                _ if *retryable => SessionsErrorKind::Reloading,
+                _ => SessionsErrorKind::Failed,
+            },
+            Self::NoService { .. }
+            | Self::NotDataFace { .. }
+            | Self::MethodNotRoutable { .. }
+            | Self::WrongScope { .. }
+            | Self::FutureSequence { .. }
+            | Self::Failed { .. } => SessionsErrorKind::Failed,
+        }
+    }
+
+    pub fn target_gone(&self) -> bool {
+        self.kind().target_gone()
+    }
+
+    pub fn uncertain(&self) -> bool {
+        self.retryable()
+            || matches!(
+                self.kind(),
+                SessionsErrorKind::SessionUnavailable
+                    | SessionsErrorKind::PublicationUnknown
+                    | SessionsErrorKind::Ambiguous
+                    | SessionsErrorKind::Transport
+            )
     }
 }
 impl From<AgentError> for SessionsError {
@@ -1040,16 +1144,51 @@ impl AgentIndex {
     }
 }
 
+#[cfg(feature = "testing")]
+pub trait SessionsTestBackend: Send + Sync {
+    fn exists(&self, request: SessionRequest) -> BoxFuture<'_, SessionsReply<ExistsReply>>;
+    fn default_branch_id(
+        &self,
+        request: SessionRequest,
+    ) -> BoxFuture<'_, SessionsReply<DefaultBranchReply>>;
+    fn call(&self, request: CallRequest) -> BoxFuture<'_, SessionsReply<serde_json::Value>>;
+}
+
+enum SessionsBackend {
+    Live(Ctx),
+    #[cfg(feature = "testing")]
+    Mock(Arc<dyn SessionsTestBackend>),
+}
+
 pub struct Sessions {
-    ctx: Ctx,
+    backend: SessionsBackend,
 }
 impl Sessions {
     pub(crate) fn new(ctx: Ctx) -> Self {
-        Self { ctx }
+        Self {
+            backend: SessionsBackend::Live(ctx),
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn from_test_backend(backend: Arc<dyn SessionsTestBackend>) -> Self {
+        Self {
+            backend: SessionsBackend::Mock(backend),
+        }
+    }
+
+    fn live_ctx(&self) -> Result<&Ctx, SessionsError> {
+        match &self.backend {
+            SessionsBackend::Live(ctx) => Ok(ctx),
+            #[cfg(feature = "testing")]
+            SessionsBackend::Mock(_) => Err(SessionsError::Failed {
+                message: "sessions test backend does not implement this operation".into(),
+            }),
+        }
     }
 
     fn index(&self) -> Result<Arc<AgentIndex>, SessionsError> {
-        self.ctx
+        self.live_ctx()?
             .get::<AgentIndex>()
             .ok_or_else(|| SessionsError::reloading("the Agents index"))
     }
@@ -1065,28 +1204,28 @@ pub struct SessionsReply<T> {
     error: Option<SessionsFailure>,
 }
 impl<T> SessionsReply<T> {
-    fn value(value: T) -> Self {
+    pub fn value(value: T) -> Self {
         Self {
             ok: true,
             value: Some(value),
             error: None,
         }
     }
-    fn done() -> Self {
+    pub fn done() -> Self {
         Self {
             ok: true,
             value: None,
             error: None,
         }
     }
-    fn err(error: SessionsError) -> Self {
+    pub fn err(error: SessionsError) -> Self {
         Self {
             ok: false,
             value: None,
             error: Some(SessionsFailure::new(error)),
         }
     }
-    fn result(result: Result<T, SessionsError>) -> Self {
+    pub fn result(result: Result<T, SessionsError>) -> Self {
         match result {
             Ok(value) => Self::value(value),
             Err(error) => Self::err(error),
@@ -1142,6 +1281,10 @@ impl Sessions {
     }
 
     pub async fn exists(&self, request: SessionRequest) -> SessionsReply<ExistsReply> {
+        #[cfg(feature = "testing")]
+        if let SessionsBackend::Mock(backend) = &self.backend {
+            return backend.exists(request).await;
+        }
         SessionsReply::result(match self.index() {
             Ok(index) => index.exists(request).await,
             Err(error) => Err(error),
@@ -1174,6 +1317,10 @@ impl Sessions {
         &self,
         request: SessionRequest,
     ) -> SessionsReply<DefaultBranchReply> {
+        #[cfg(feature = "testing")]
+        if let SessionsBackend::Mock(backend) = &self.backend {
+            return backend.default_branch_id(request).await;
+        }
         SessionsReply::result(match self.index() {
             Ok(index) => index.default_branch_id(request).await,
             Err(error) => Err(error),
@@ -1188,6 +1335,10 @@ impl Sessions {
     }
 
     pub async fn call(&self, request: CallRequest) -> SessionsReply<serde_json::Value> {
+        #[cfg(feature = "testing")]
+        if let SessionsBackend::Mock(backend) = &self.backend {
+            return backend.call(request).await;
+        }
         let row = request.caller.0.clone();
         let result = match self.index() {
             Ok(index) => {
@@ -1204,7 +1355,10 @@ impl Sessions {
                     operation.await
                 }
             }
-            Err(_) => held_read(&self.ctx.get::<crate::agents::AgentDirectory>(), request).await,
+            Err(_) => match self.live_ctx() {
+                Ok(ctx) => held_read(&ctx.get::<crate::agents::AgentDirectory>(), request).await,
+                Err(error) => Err(error),
+            },
         };
         match result {
             Ok(Some(value)) => SessionsReply::value(value),

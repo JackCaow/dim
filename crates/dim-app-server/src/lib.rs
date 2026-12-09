@@ -59,11 +59,13 @@ mod web_entry;
 mod workspace_files;
 mod worktrees;
 
+#[cfg(feature = "testing")]
+pub use agents::SessionsTestBackend;
 use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
-    SessionRequest, Sessions, SessionsError, SessionsFailure, SessionsReply,
+    SessionRequest, Sessions, SessionsError, SessionsErrorKind, SessionsFailure, SessionsReply,
 };
 use collaboration::CollaborationPlugin;
 pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};

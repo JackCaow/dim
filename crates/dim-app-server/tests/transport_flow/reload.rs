@@ -570,10 +570,11 @@ impl rutis::host::DynPlugin for ProbeContributor {
         &'a self,
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
-        use dim_agent_capabilities::tool_registry::{ToolContribution, definition};
+        use dim_agent_capabilities::tool_registry::{ToolContribution, ToolRegistry, definition};
         Box::pin(async move {
             let tools = ctx.require_at(&self.1)?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: definition("probe", "Count calls", json!({"type":"object"})),

@@ -20,7 +20,10 @@ use dim_agent_types::{
 };
 use dim_app_server::RunningServer;
 use dim_client::{Client, ConnectionConfig, Message as WireMessage, Server as WireServer};
-use dim_event_hub::{DeclareRequest, EventHub, PublishRequest, TypeDeclaration};
+use dim_event_hub::{
+    DeclareRequest, EventHub, ListSubscriptionsRequest, Origin, PublishRequest, SubscribeRequest,
+    SubscribeTarget, TypeDeclaration,
+};
 use futures_util::StreamExt;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -6267,14 +6270,17 @@ async fn drive(
         let Some(subscribe) = &source.subscribe else {
             continue;
         };
-        let mut params = json!({
-            "types": subscribe.types.clone(),
-            "target": {"sessionId": session, "branchId": "main"},
-        });
-        if let Some(mode) = subscribe.mode {
-            params["mode"] = json!(mode);
-        }
-        if let Err(error) = client.rpc("eventhub.subscribe", params).await {
+        let request = SubscribeRequest {
+            origin: Origin::Client,
+            types: subscribe.types.clone(),
+            matches: None,
+            target: SubscribeTarget {
+                session_id: session.clone(),
+                branch_id: Some("main".into()),
+            },
+            mode: subscribe.mode,
+        };
+        if let Err(error) = producer.subscribe(request).await {
             driven.stop = "error";
             driven.error = Some(format!(
                 "the subscription of {} failed: {error}",
@@ -6359,7 +6365,7 @@ async fn drive(
                 return driven;
             }
         }
-        match fire_events_due(client, producer, &mut events, started).await {
+        match fire_events_due(producer, &mut events, started).await {
             Ok((published, starts)) => {
                 awaiting |= starts;
                 if published {
@@ -6372,7 +6378,7 @@ async fn drive(
                 return driven;
             }
         }
-        match fire_events_after_subscribe(client, producer, &mut events).await {
+        match fire_events_after_subscribe(producer, &mut events).await {
             Ok((published, starts)) => {
                 awaiting |= starts;
                 if published {
@@ -6622,7 +6628,7 @@ async fn drive(
                                 return driven;
                             }
                         }
-                        match fire_events_triggered(client, producer, &mut events, &event).await {
+                        match fire_events_triggered(producer, &mut events, &event).await {
                             Ok((published, starts)) => {
                                 awaiting |= starts;
                                 if published {
@@ -6963,7 +6969,22 @@ impl ProducerState {
             .ok_or_else(|| "eventHub is not installed".to_owned())?;
         hub.declare(&self.ctx()?, request)
             .await
-            .map_err(|error| format!("{}: {}", error.code, error.message))
+            .map_err(|error| format!("{}: {}", error.code(), error.message()))
+    }
+    async fn subscribe(&self, request: SubscribeRequest) -> std::result::Result<(), String> {
+        let hub = self
+            .hub()
+            .ok_or_else(|| "eventHub is not installed".to_owned())?;
+        hub.subscribe(request)
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("{}: {}", error.code(), error.message()))
+    }
+    fn subscriptions(&self) -> std::result::Result<Vec<dim_event_hub::Subscription>, String> {
+        let hub = self
+            .hub()
+            .ok_or_else(|| "eventHub is not installed".to_owned())?;
+        Ok(hub.list(ListSubscriptionsRequest::default()).subscriptions)
     }
     async fn publish(
         &self,
@@ -6982,10 +7003,10 @@ impl ProducerState {
             attributes: event.attributes.clone(),
             to: Vec::new(),
         };
-        let receipt = hub
-            .publish(&self.ctx()?, request)
-            .await
-            .map_err(|error| format!("event {}: {}: {}", event.id, error.code, error.message))?;
+        let receipt = hub.publish(&self.ctx()?, request).await.map_err(|error| {
+            format!("event {}: {}: {}", event.id, error.code(), error.message())
+        })?;
+        let receipt = serde_json::to_value(&receipt).expect("eventHub receipt serializes");
         self.events.lock().unwrap().push(EventRecord {
             source: event.source.clone(),
             r#type: event.r#type.clone(),
@@ -7261,7 +7282,8 @@ impl DynPlugin for ExtraToolSession {
                 json!({"type": "object"}),
             );
             extra.source = ToolSource::Extension;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: extra,
@@ -7390,7 +7412,8 @@ impl DynPlugin for ScenarioReplySession {
         Box::pin(async move {
             let tools = ctx.require_at(&self.tools)?;
             for name in &self.tool_names {
-                tools.register(
+                ToolRegistry::register_contribution(
+                    &tools,
                     ctx,
                     ToolContribution {
                         definition: reply_definition(name),
@@ -7477,28 +7500,17 @@ async fn declare_sources(
     Ok(())
 }
 
-async fn subscription_modes(
-    client: &mut Client,
+fn subscription_modes(
+    producer: &ProducerState,
 ) -> std::result::Result<BTreeMap<String, Option<InputMode>>, String> {
-    let reply = client
-        .rpc("eventhub.subscriptions", json!({}))
-        .await
-        .map_err(|error| format!("eventhub.subscriptions failed: {error}"))?;
     let mut snapshot = BTreeMap::new();
-    for subscription in reply["subscriptions"].as_array().into_iter().flatten() {
-        let Some(id) = subscription["id"].as_str() else {
-            continue;
-        };
-        let mode = subscription["mode"]
-            .as_str()
-            .and_then(|mode| serde_json::from_value(json!(mode)).ok());
-        snapshot.insert(id.to_owned(), mode);
+    for subscription in producer.subscriptions()? {
+        snapshot.insert(subscription.id, subscription.mode);
     }
     Ok(snapshot)
 }
 
 async fn fire_events_due(
-    client: &mut Client,
     producer: &ProducerState,
     events: &mut [(EventSpec, bool)],
     started: Instant,
@@ -7511,7 +7523,7 @@ async fn fire_events_due(
             .is_some_and(|after| started.elapsed().as_secs_f64() >= after);
         if due && !*fired {
             *fired = true;
-            let snapshot = subscription_modes(client).await?;
+            let snapshot = subscription_modes(producer)?;
             starts |= producer.publish(event, &snapshot).await?;
             published = true;
         }
@@ -7520,7 +7532,6 @@ async fn fire_events_due(
 }
 
 async fn fire_events_triggered(
-    client: &mut Client,
     producer: &ProducerState,
     events: &mut [(EventSpec, bool)],
     notice: &Value,
@@ -7538,7 +7549,7 @@ async fn fire_events_triggered(
             .is_some_and(|trigger| data.contains(trigger.as_str()));
         if triggered && !*fired {
             *fired = true;
-            let snapshot = subscription_modes(client).await?;
+            let snapshot = subscription_modes(producer)?;
             starts |= producer.publish(event, &snapshot).await?;
             published = true;
         }
@@ -7546,17 +7557,14 @@ async fn fire_events_triggered(
     Ok((published, starts))
 }
 
-fn subscription_names_source(subscription: &Value, source: &str) -> bool {
-    subscription["types"].as_array().is_some_and(|types| {
-        types.iter().any(|pattern| {
-            pattern
-                .as_str()
-                .is_some_and(|pattern| match pattern.strip_suffix(".*") {
-                    Some(pattern_source) => pattern_source == source,
-                    None => pattern.split_once('.').map(|(source, _)| source) == Some(source),
-                })
+fn subscription_names_source(subscription: &dim_event_hub::Subscription, source: &str) -> bool {
+    subscription
+        .types
+        .iter()
+        .any(|pattern| match pattern.strip_suffix(".*") {
+            Some(pattern_source) => pattern_source == source,
+            None => pattern.split_once('.').map(|(source, _)| source) == Some(source),
         })
-    })
 }
 
 fn subscribed_due(event: &EventSpec) -> bool {
@@ -7576,7 +7584,6 @@ fn mode_rank(mode: InputMode) -> u8 {
 }
 
 async fn fire_events_after_subscribe(
-    client: &mut Client,
     producer: &ProducerState,
     events: &mut [(EventSpec, bool)],
 ) -> std::result::Result<(bool, bool), String> {
@@ -7584,14 +7591,7 @@ async fn fire_events_after_subscribe(
         !*fired && event.after_subscribed_seconds.is_some() && event.subscribed_at.is_none()
     });
     if needs_first {
-        let reply = client
-            .rpc("eventhub.subscriptions", json!({}))
-            .await
-            .map_err(|error| format!("eventhub.subscriptions failed: {error}"))?;
-        let subscriptions = reply["subscriptions"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let subscriptions = producer.subscriptions()?;
         let now = Instant::now();
         for (event, fired) in events.iter_mut() {
             if *fired || event.after_subscribed_seconds.is_none() || event.subscribed_at.is_some() {
@@ -7609,7 +7609,7 @@ async fn fire_events_after_subscribe(
         .iter()
         .any(|(event, fired)| !*fired && subscribed_due(event));
     let snapshot = if due {
-        subscription_modes(client).await?
+        subscription_modes(producer)?
     } else {
         BTreeMap::new()
     };
@@ -26511,7 +26511,8 @@ mod run_tools_tests {
             .clone()
             .expect("the probe part assembled with the profile's Session");
         let declared: BTreeSet<String> = registry
-            .definitions()
+            .declarations()
+            .tools
             .into_iter()
             .map(|tool| tool.name)
             .collect();

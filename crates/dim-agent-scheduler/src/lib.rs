@@ -5,7 +5,6 @@ mod loops;
 mod methods;
 mod runs;
 mod session;
-mod watch;
 
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -13,10 +12,14 @@ pub mod testing;
 use dim_agent_runtime::{AgentBuilder, Names};
 use rutis::host::DynPlugin;
 
-pub use document::ScheduleDocument;
+pub use document::{DisabledReason, JobView, Origin, Schedule, ScheduleDocument, Target};
 pub use loops::{LOOPS_FILE, Loop, LoopState, Loops};
-pub use methods::{ScheduleJobs, SchedulerPlugin};
-pub use runs::{RUNS_FILE, SchedulerError};
+pub use methods::{
+    Caller, DeleteJobReply, JobHistoryReply, JobHistoryRequest, JobListItem, JobListReply,
+    JobListRequest, JobReply, JobRequest, JobWriteRequest, ScheduleJobs, SchedulerPlugin,
+    SetEnabledRequest, TargetInput,
+};
+pub use runs::{Delivery, DeliveryState, RUNS_FILE, ReportTo, SchedulerError, SessionOrigin};
 pub use session::SchedulerSession;
 
 pub fn install(builder: &mut AgentBuilder) {
@@ -62,8 +65,7 @@ fn install_inner(
     let texts = std::sync::Arc::new(texts);
     builder
         .catalog_mut()
-        .register_shared(dim_agent_runtime::names::name_of::<ScheduleJobs>())
-        .register_shared(dim_agent_runtime::names::name_of::<Loops>());
+        .register_shared(dim_agent_runtime::names::name_of::<ScheduleJobs>());
     let deliveries = methods::DeliveryHolds::default();
     let host_deliveries = deliveries.clone();
     builder.plugin(move |names| {

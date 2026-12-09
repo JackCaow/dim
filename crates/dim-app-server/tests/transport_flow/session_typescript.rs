@@ -2252,10 +2252,9 @@ async fn node_session_typescript_accepts_type_array_schemas_and_names_a_refused_
     )
     .await;
     assert!(
-        status["result"]["refused"].as_str().is_some_and(|refused| {
-            refused.contains("tool ts_broken")
-                && refused.contains("inputSchema.properties.x.type[1]")
-        }),
+        status["result"]["refused"]
+            .as_str()
+            .is_some_and(|refused| refused.contains("inputSchema.properties.x.type[1]")),
         "{status}"
     );
     server.shutdown();
@@ -2296,8 +2295,7 @@ async fn node_session_typescript_takes_the_ordering_class_as_a_registration_opti
     assert!(
         status["result"]["refused"]
             .as_str()
-            .is_some_and(|refused| refused.contains("ts_unknown")
-                && refused.contains("unknown tool concurrency")),
+            .is_some_and(|refused| refused.contains("ts_unknown") && refused.contains("parallel")),
         "{status}"
     );
     server.shutdown();
@@ -2575,7 +2573,11 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
     )
     .await;
     let (session_instance, ctx, _, registry) = controls.recv().await.unwrap();
-    let retained = registry.contributed("ts_echo").unwrap();
+    let declarations = registry.declarations();
+    let retained = registry
+        .adopt(&ctx, declarations.tools, declarations.sources)
+        .unwrap()
+        .adoption;
     let old = client
         .rpc("session.typescript.status", json!({"sessionId":session_id}))
         .await;
@@ -2614,20 +2616,22 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
                 && result.result.content == dim_agent_types::ToolContent::Text("tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.".into())
         }))
     }), "an interrupted native wait must preserve uncertainty about the foreign call's effects");
-    let result = retained
-        .handler
-        .execute(
-            ToolCall {
-                id: "retained".into(),
-                name: "ts_echo".into(),
-                input: serde_json::from_value(json!({"text":"must not execute"})).unwrap(),
+    let result = registry
+        .run(
+            dim_agent_capabilities::tool_registry::RunCall {
+                adoption: retained,
+                call: ToolCall {
+                    id: "retained".into(),
+                    name: "ts_echo".into(),
+                    input: serde_json::from_value(json!({"text":"must not execute"})).unwrap(),
+                },
+                caller: ToolExecutionContext {
+                    turn_id: "retained".into(),
+                    request_id: "retained".into(),
+                    branch_id: "main".into(),
+                },
             },
-            ToolExecutionContext {
-                turn_id: "retained".into(),
-                request_id: "retained".into(),
-                branch_id: "main".into(),
-            },
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )
         .await;
     assert!(
@@ -3653,8 +3657,9 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_callback() {
-    use dim_agent_capabilities::tool_registry::{ToolProvider, ToolSourceSet, ToolSourcesView};
-    use rutis_bridge::session::HostDispatch;
+    use dim_agent_capabilities::tool_registry::{
+        ToolProvider, ToolRegistry, ToolSourceSet, ToolSourcesView,
+    };
     struct Source(Arc<ToolSourceSet>);
     impl ToolProvider for Source {
         fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
@@ -3690,17 +3695,13 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
     let (_, ctx, _, registry) = controls.recv().await.unwrap();
     let second = new_session(&mut client, json!([])).await;
     let (_, _, _, other_registry) = controls.recv().await.unwrap();
-    let mut native = registry.sources_state();
     let initial = when_served(
         &mut client,
         "session.toolsources.status",
         json!({"sessionId":first}),
     )
     .await;
-    assert_eq!(
-        initial["result"]["current"],
-        json!(*native.borrow_and_update())
-    );
+    assert_eq!(initial["result"]["current"], json!(registry.sources()));
     let initial_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let reply = client
@@ -3720,21 +3721,27 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
             .rpc("session.toolsources.hold", json!({"sessionId":first}))
             .await,
     );
-    registry
-        .register_source(
-            &ctx,
-            "fixture",
-            Arc::new(Source(Arc::new(ToolSourceSet {
-                key: "fixture".into(),
-                version: "v1".into(),
-                tools: vec![],
-            }))),
-        )
-        .unwrap();
-    guard("the tool sources change", native.changed())
-        .await
-        .unwrap();
-    let expected = native.borrow_and_update().clone();
+    ToolRegistry::register_source(
+        &registry,
+        &ctx,
+        "fixture",
+        Arc::new(Source(Arc::new(ToolSourceSet {
+            key: "fixture".into(),
+            version: "v1".into(),
+            tools: vec![],
+        }))),
+    )
+    .unwrap();
+    let expected = guard("the tool sources change", async {
+        loop {
+            let state = registry.sources();
+            if state.0.contains_key("fixture") {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let reply = client
@@ -3768,24 +3775,17 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
         .unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
     let entered_callback = entered.clone();
-    let reply = face
-        .invoke(
-            "observe",
-            rutis_bridge::session::Value::List(vec![
-                json!({}).into(),
-                rutis_bridge::session::Value::callback(move |_| {
-                    let entered = entered_callback.clone();
-                    Ok(rutis_bridge::session::Value::cancellable_future(
-                        async move {
-                            entered.notify_one();
-                            std::future::pending().await
-                        },
-                    ))
-                }),
-            ]),
-        )
-        .unwrap();
-    let observing = tokio::spawn(rutis_bridge::session::settle(reply));
+    let observer_ctx = rutis::Ctx::root().unwrap();
+    let observing = tokio::spawn(async move {
+        face.observe(&observer_ctx, move |_| {
+            let entered = entered_callback.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                std::future::pending().await
+            })
+        })
+        .await
+    });
     guard("the observation enters", entered.notified()).await;
     let closed = tokio::time::timeout(
         FLOW_GUARD,
@@ -3809,10 +3809,10 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
     assert_ok(&remaining);
     assert_eq!(
         remaining["result"]["current"],
-        json!(*other_registry.sources_state().borrow())
+        json!(other_registry.sources())
     );
     assert_eq!(remaining["result"]["settled"], false);
-    drop((ctx, registry, other_registry, native, client));
+    drop((ctx, registry, other_registry, client));
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

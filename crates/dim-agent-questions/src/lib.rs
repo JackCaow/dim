@@ -626,7 +626,8 @@ impl DynPlugin for QuestionsPlugin {
                 Ok(())
             })?;
             ctx.provide_at(self.questions.clone(), questions.clone())?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: ask_user_definition(),

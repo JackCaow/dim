@@ -160,11 +160,13 @@ impl SessionCall {
 
 const RELOADING: &str = "Reloading";
 
-pub const LIFECYCLE_METHODS: [(&str, &str); 17] = [
+pub const LIFECYCLE_METHODS: [(&str, &str); 25] = [
     ("agentLoop", "observe"),
     ("approval", "admit"),
     ("dispatcher", "consume"),
     ("dispatcher", "listen"),
+    ("guideEntries", "observe"),
+    ("guideEntries", "register"),
     ("modelProvider", "observe"),
     ("permission", "admitDecision"),
     ("permission", "advise"),
@@ -176,6 +178,12 @@ pub const LIFECYCLE_METHODS: [(&str, &str); 17] = [
     ("timelineTree", "create"),
     ("toolHost", "execute"),
     ("toolHost", "resolveWrite"),
+    ("toolRegistry", "adopt"),
+    ("toolRegistry", "claim"),
+    ("toolRegistry", "register"),
+    ("toolRegistry", "resolveWrite"),
+    ("toolRegistry", "run"),
+    ("toolSourcesView", "observe"),
     ("uiResources", "publishFile"),
     ("uiResources", "withdraw"),
 ];
@@ -184,12 +192,7 @@ const NOT_CALLABLE: [&str; 1] = ["sessionScope"];
 
 const LIFECYCLE_SERVICES: [&str; 2] = ["sessionLifecycle", "branchLifecycle"];
 
-const REGISTRATION_POINTS: [&str; 4] = [
-    "sessionMethods",
-    "toolRegistry",
-    "guideEntries",
-    "submitChecks",
-];
+const REGISTRATION_POINTS: [&str; 2] = ["sessionMethods", "submitChecks"];
 
 pub struct SessionScope {
     session: Weak<crate::assembly::SessionAssembly>,

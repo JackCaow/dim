@@ -846,7 +846,7 @@ async fn concurrent_non_input_writes_do_not_retry_submission_checks_while_input_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
     use dim_agent_capabilities::{
-        input_queue::{InputQueue, InputQueuePlugin, PendingRequest, Withdrawal},
+        input_queue::{InputQueue, InputQueuePlugin, PendingRequest, SubmitChecks, Withdrawal},
         prompt_guide::PromptGuidePlugin,
         timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
     };
@@ -887,6 +887,7 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
     builder.require_feature(Feature::new("Prompt").session("PromptGuide", |names| {
         Ok(Box::new(PromptGuidePlugin::new(names)?))
     }));
+    builder.session_value(Arc::new(SubmitChecks::default()));
     builder.require_feature(Feature::new("InputQueue").branch("InputQueue", |names| {
         Ok(Box::new(InputQueuePlugin::new(names)?))
     }));
@@ -1036,9 +1037,8 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_input_update_preserves_order_recovers_after_restart_and_honors_submit_checks() {
     use dim_agent_capabilities::{
-        host::HostFuture,
         input_queue::{
-            CheckSubmission, InputMethodsPlugin, InputQueue, InputQueuePlugin, InputUpdate,
+            CheckCancelled, InputMethodsPlugin, InputQueue, InputQueuePlugin, InputUpdate,
             InputUpdateRequest, PendingRequest, SubmitCheckReply, SubmitCheckRequest, SubmitChecks,
         },
         methods::SessionMethodsPlugin,
@@ -1047,7 +1047,6 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
     };
     use dim_agent_types::{InputBlock, TurnEndData, TurnOutcome, TurnStartData, UserInput};
     use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
-    use tokio_util::sync::CancellationToken;
 
     struct QuietLoop(rutis::host::InstanceId);
     impl DynPlugin for QuietLoop {
@@ -1072,28 +1071,24 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
         block: Arc<AtomicBool>,
         calls: Arc<AtomicUsize>,
     }
-    impl CheckSubmission for ToggleCheck {
-        fn check(
+    impl ToggleCheck {
+        async fn check(
             &self,
             _request: SubmitCheckRequest,
-            _cancel: CancellationToken,
-        ) -> HostFuture<'_, SubmitCheckReply> {
+            _cancel: CheckCancelled,
+        ) -> std::result::Result<SubmitCheckReply, dim_agent_capabilities::host::HostError>
+        {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let block = self.block.load(Ordering::SeqCst);
-            Box::pin(async move {
-                if block {
-                    Ok(SubmitCheckReply::Block {
-                        message: "blocked by policy".into(),
-                    })
-                } else {
-                    Ok(SubmitCheckReply::Proceed {
-                        blocks: vec![
-                            "<dim-hooks kind=\"prompt-submit\">checked</dim-hooks>".into(),
-                        ],
-                        warnings: vec!["policy warning".into()],
-                    })
-                }
-            })
+            if self.block.load(Ordering::SeqCst) {
+                Ok(SubmitCheckReply::Block {
+                    message: "blocked by policy".into(),
+                })
+            } else {
+                Ok(SubmitCheckReply::Proceed {
+                    blocks: vec!["<dim-hooks kind=\"prompt-submit\">checked</dim-hooks>".into()],
+                    warnings: vec!["policy warning".into()],
+                })
+            }
         }
     }
 
@@ -1117,7 +1112,11 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
             let calls = self.calls.clone();
             Box::pin(async move {
                 let checks = ctx.require_at(&self.checks)?;
-                checks.register(ctx, "policy", Arc::new(ToggleCheck { block, calls }))?;
+                let check = Arc::new(ToggleCheck { block, calls });
+                checks.register(ctx, "policy".to_owned(), move |request, cancelled| {
+                    let check = check.clone();
+                    Box::pin(async move { check.check(request, cancelled).await })
+                })?;
                 Ok(Effect::Done)
             })
         }

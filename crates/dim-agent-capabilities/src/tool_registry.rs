@@ -1,17 +1,19 @@
 use crate::host::*;
 use dim_agent_runtime::{
-    AgentError, Names, Registration, Registrations, SessionConfig, SessionLifecycle, SessionScope,
+    AgentError, CAPABILITY_RELOADING, Names, Registration, Registrations, SessionConfig,
+    SessionLifecycle, SessionScope,
 };
 use dim_agent_types::*;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
-use rutis::{Ctx, Error, Event};
-use rutis_bridge::session::{
-    Error as BridgeError, HostDispatch, Reference, Reply, Value, host_key_in, settle,
+use rutis::host::{
+    BoxFuture, CallError, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, TypeKey,
 };
-use serde_json::json;
+use rutis::{Ctx, Error, Event};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -168,75 +170,89 @@ pub struct ToolSourceSet {
     pub tools: Vec<Arc<ToolContribution>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ToolSourcesObserveError {
+    #[error("{message}")]
+    Callback {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "causeCode")]
+        cause_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "causeData")]
+        cause_data: Option<serde_json::Value>,
+    },
+}
+
+impl From<CallError> for ToolSourcesObserveError {
+    fn from(error: CallError) -> Self {
+        if let Some(remote) = error
+            .raw()
+            .and_then(|raw| raw.downcast_ref::<rutis_bridge::session::Error>())
+        {
+            return match remote {
+                rutis_bridge::session::Error::Remote { message, .. } => Self::Callback {
+                    message: message.clone(),
+                    cause_code: remote.code().map(str::to_owned),
+                    cause_data: remote.data(),
+                },
+                other => Self::Callback {
+                    message: other.to_string(),
+                    cause_code: other.code().map(str::to_owned),
+                    cause_data: other.data(),
+                },
+            };
+        }
+        Self::Callback {
+            message: error.to_string(),
+            cause_code: None,
+            cause_data: None,
+        }
+    }
+}
+
 pub struct ToolSourcesView {
     state: watch::Receiver<ToolSourcesState>,
     generation: CancellationToken,
 }
+
+#[rutis::service]
 impl ToolSourcesView {
     pub fn get(&self) -> ToolSourcesState {
         self.state.borrow().clone()
     }
-    pub fn subscribe(&self) -> watch::Receiver<ToolSourcesState> {
-        self.state.clone()
-    }
-}
 
-impl HostDispatch for ToolSourcesView {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({"get": "sync", "observe": "async"}))
-    }
-
-    fn invoke(&self, method: &str, args: Value) -> Reply {
-        match method {
-            "get" => {
-                let _: crate::port_faces::Empty =
-                    crate::port_faces::request("toolSourcesView", args)?;
-                rutis_bridge::session::arg(&self.get())
+    pub async fn observe(
+        &self,
+        ctx: &Ctx,
+        notify: impl Fn(ToolSourcesState) -> BoxFuture<'static, Result<(), ToolSourcesObserveError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), ToolSourcesObserveError> {
+        let caller_cancel = ctx.cancellation_token();
+        let mut state = self.state.clone();
+        loop {
+            if self.generation.is_cancelled() || caller_cancel.is_cancelled() {
+                return Ok(());
             }
-            "observe" => {
-                let args = args.list()?;
-                let [request, Value::Reference(callback)] = args.as_slice() else {
-                    return Err(crate::port_faces::invalid(
-                        "toolSourcesView",
-                        "expected a request and callback",
-                    ));
-                };
-                let _: crate::port_faces::Empty = crate::port_faces::request(
-                    "toolSourcesView",
-                    Value::List(vec![request.clone()]),
-                )?;
-                if !callback.is_function() {
-                    return Err(crate::port_faces::invalid(
-                        "toolSourcesView",
-                        "expected a callback function",
-                    ));
-                }
-                let callback = callback.clone();
-                let mut state = self.subscribe();
-                let generation = self.generation.clone();
-                let caller = rutis_bridge::session::caller_row()
-                    .map(|row| row.ctx().cancellation_token())
-                    .unwrap_or_default();
-                Ok(Value::cancellable_future(async move {
-                    tokio::select! {
-                        biased;
-                        _ = generation.cancelled() => Ok(Value::Undefined),
-                        _ = caller.cancelled() => Ok(Value::Undefined),
-                        result = async move {
-                            loop {
-                                let snapshot = state.borrow_and_update().clone();
-                                let args =
-                                    Value::List(vec![rutis_bridge::session::arg(&snapshot)?]);
-                                settle(callback.call_async(args).await?).await?;
-                                if state.changed().await.is_err() {
-                                    return Ok(Value::Undefined);
-                                }
-                            }
-                        } => result,
+            let snapshot = state.borrow_and_update().clone();
+            let delivery = notify(snapshot);
+            tokio::select! {
+                biased;
+                _ = self.generation.cancelled() => return Ok(()),
+                _ = caller_cancel.cancelled() => return Ok(()),
+                result = delivery => result?,
+            }
+            tokio::select! {
+                biased;
+                _ = self.generation.cancelled() => return Ok(()),
+                _ = caller_cancel.cancelled() => return Ok(()),
+                changed = state.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
                     }
-                }))
+                }
             }
-            _ => Err(crate::port_faces::unknown_method("toolSourcesView", method)),
         }
     }
 }
@@ -254,6 +270,206 @@ pub struct ToolSourceRejection {
     pub reason: String,
 }
 
+pub type AdoptionId = String;
+
+#[derive(Clone, Default)]
+pub struct ToolCancelled(CancellationToken);
+
+impl ToolCancelled {
+    pub fn new(token: CancellationToken) -> Self {
+        Self(token)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    pub async fn cancelled(&self) {
+        self.0.cancelled().await
+    }
+}
+
+impl serde::Serialize for ToolCancelled {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let token = self.0.clone();
+        rutis_bridge::session::Dynamic(rutis_bridge::session::Value::future(async move {
+            token.cancelled().await;
+            Ok(rutis_bridge::session::Value::Undefined)
+        }))
+        .serialize(serializer)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForeignToolCall {
+    pub session_id: String,
+    pub branch_id: String,
+    pub turn_id: String,
+    pub call_id: String,
+    pub arguments: JsonObject,
+    pub config: SessionConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ToolCallbackError {
+    #[error("{message}")]
+    Failed {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "causeCode")]
+        cause_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "causeData")]
+        cause_data: Option<serde_json::Value>,
+    },
+}
+
+impl From<CallError> for ToolCallbackError {
+    fn from(error: CallError) -> Self {
+        if let Some(remote) = error
+            .raw()
+            .and_then(|raw| raw.downcast_ref::<rutis_bridge::session::Error>())
+        {
+            return match remote {
+                rutis_bridge::session::Error::Remote { message, .. } => Self::Failed {
+                    message: message.clone(),
+                    cause_code: remote.code().map(str::to_owned),
+                    cause_data: remote.data(),
+                },
+                other if other.code() == Some("bad-value") => Self::Failed {
+                    message: format!("invalid tool result: {other}"),
+                    cause_code: Some("bad-value".into()),
+                    cause_data: other.data(),
+                },
+                other => Self::Failed {
+                    message: other.to_string(),
+                    cause_code: other.code().map(str::to_owned),
+                    cause_data: other.data(),
+                },
+            };
+        }
+        Self::Failed {
+            message: error.to_string(),
+            cause_code: None,
+            cause_data: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ToolError {
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("{message}")]
+    Duplicate { message: String },
+    #[error("{message}")]
+    Unavailable { message: String },
+    #[error("{message}")]
+    Reloading { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+    #[error("{message}")]
+    ExecutionFailed {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "causeCode")]
+        cause_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "causeData")]
+        cause_data: Option<serde_json::Value>,
+    },
+    #[error("{message}")]
+    Closed { message: String },
+}
+
+impl ToolError {
+    pub(crate) fn into_host_error(self) -> HostError {
+        match self {
+            Self::Reloading { .. } => HostError::Cancelled(CAPABILITY_RELOADING.into()),
+            Self::Cancelled { message } => HostError::Cancelled(message),
+            Self::Closed { message } => HostError::classified(HostErrorKind::OwnerClosed, message),
+            other => HostError::failed(other.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolRegistrationOptions {
+    #[serde(default)]
+    pub concurrency: Option<ToolConcurrency>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Declarations {
+    pub tools: Vec<ToolDefinition>,
+    pub sources: Vec<ToolSourceVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Adoption {
+    pub adoption: AdoptionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Released {
+    pub released: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Claimed {
+    pub claimed: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunCall {
+    pub adoption: AdoptionId,
+    pub call: ToolCall,
+    pub caller: ToolExecutionContext,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveWrite {
+    pub adoption: AdoptionId,
+    pub call: ToolCall,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimCalls {
+    pub adoption: AdoptionId,
+    pub calls: Vec<ToolCall>,
+    pub context: ToolExecutionContext,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseClaims {
+    pub branch_id: String,
+    pub request_id: String,
+    pub call_ids: Vec<String>,
+}
+
+pub(crate) struct ToolAdmissionInfo {
+    pub(crate) risk: Option<String>,
+    pub(crate) mcp_origin: Option<McpToolOrigin>,
+    pub(crate) mcp_owner: Option<McpBindingOwner>,
+}
+
+type ToolExecuteCallback = Arc<
+    dyn Fn(
+            ForeignToolCall,
+            ToolCancelled,
+        ) -> BoxFuture<'static, Result<ToolResult, ToolCallbackError>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Default)]
 struct Sources {
     current: BTreeMap<String, Arc<ToolSourceSet>>,
@@ -268,6 +484,36 @@ struct Offered {
     set: Arc<ToolSourceSet>,
 }
 
+struct EffectCleanup {
+    handle: tokio::runtime::Handle,
+    disposer: rutis::Disposer,
+}
+
+impl EffectCleanup {
+    fn dispose(self) {
+        self.handle.spawn(self.disposer.dispose());
+    }
+}
+
+struct AdoptionRecord {
+    tools: HashMap<String, Arc<ToolContribution>>,
+    sets: Vec<Arc<ToolSourceSet>>,
+    cleanup: EffectCleanup,
+}
+
+type ClaimKey = (String, String, String);
+
+struct ClaimEntry {
+    seq: u64,
+    claim: Box<dyn ToolClaim>,
+    cleanup: EffectCleanup,
+}
+
+enum RunDispatch {
+    Bare,
+    InBatch(Option<ToolCallPublication>),
+}
+
 pub struct ToolRegistry {
     host: Vec<Arc<ToolContribution>>,
     configured: Option<Vec<String>>,
@@ -277,12 +523,15 @@ pub struct ToolRegistry {
     offered: Mutex<HashMap<String, Offered>>,
     missing: Mutex<HashSet<String>>,
     mode: Mutex<ToolMode>,
-    mode_update: tokio::sync::Mutex<()>,
     session_id: String,
     config: Arc<SessionConfig>,
     refreshing: Mutex<()>,
     sources: Mutex<Sources>,
     state: watch::Sender<ToolSourcesState>,
+    adoptions: Arc<Mutex<HashMap<AdoptionId, AdoptionRecord>>>,
+    claims: Arc<Mutex<HashMap<ClaimKey, ClaimEntry>>>,
+    claim_seq: AtomicU64,
+    closed: CancellationToken,
 }
 
 #[cfg(test)]
@@ -297,23 +546,419 @@ impl ToolRegistry {
             offered: Mutex::default(),
             missing: Mutex::default(),
             mode: Mutex::new(ToolMode::Normal),
-            mode_update: tokio::sync::Mutex::new(()),
             session_id: "test".into(),
             config: Arc::new(SessionConfig::default()),
             refreshing: Mutex::default(),
             sources: Mutex::default(),
             state: watch::Sender::new(ToolSourcesState::default()),
+            adoptions: Arc::default(),
+            claims: Arc::default(),
+            claim_seq: AtomicU64::new(0),
+            closed: CancellationToken::new(),
         }
     }
 }
+
+#[rutis::service(name = "toolRegistry")]
 impl ToolRegistry {
-    pub fn register(&self, ctx: &Ctx, tool: ToolContribution) -> Result<(), Error> {
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        declaration: ToolDefinition,
+        execute: impl Fn(
+            ForeignToolCall,
+            ToolCancelled,
+        ) -> BoxFuture<'static, Result<ToolResult, ToolCallbackError>>
+        + Send
+        + Sync
+        + 'static,
+        options: Option<ToolRegistrationOptions>,
+    ) -> Result<(), ToolError> {
+        if self.closed.is_cancelled() {
+            return Err(ToolError::Closed {
+                message: "toolRegistry is closed".into(),
+            });
+        }
+        if declaration.risk.as_ref().is_none_or(|risk| risk.is_empty()) {
+            return Err(ToolError::Invalid {
+                message: format!("tool {} must declare its risk", declaration.name),
+            });
+        }
+        let concurrency = options
+            .and_then(|options| options.concurrency)
+            .unwrap_or(ToolConcurrency::Exclusive);
+        self.insert_tool(
+            ctx,
+            ToolContribution {
+                definition: declaration,
+                handler: Arc::new(CallbackTool {
+                    execute: Arc::new(execute),
+                    generation: ctx.cancellation_token(),
+                    session_id: self.session_id.clone(),
+                    config: self.config.clone(),
+                    concurrency,
+                }),
+            },
+        )
+    }
+
+    pub fn declarations(&self) -> Declarations {
+        let (tools, sets) = self.snapshot();
+        Declarations {
+            tools,
+            sources: sets
+                .iter()
+                .map(|set| ToolSourceVersion {
+                    key: set.key.clone(),
+                    version: set.version.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn sources(&self) -> ToolSourcesState {
+        self.state.borrow().clone()
+    }
+
+    pub fn visible_declarations(&self) -> Vec<ToolDefinition> {
+        let declared = self.snapshot().0;
+        project(self.effective_of(&declared), &declared).0
+    }
+
+    pub fn delegated_declarations(&self) -> Vec<ToolDefinition> {
+        let declared = self.snapshot().0;
+        project(self.mode(), &declared).1
+    }
+
+    pub fn mode(&self) -> ToolMode {
+        *self.mode.lock().unwrap()
+    }
+
+    pub fn effective_mode(&self) -> ToolMode {
+        let mode = self.mode();
+        let Some(entry) = mode.entry_tool() else {
+            return ToolMode::Normal;
+        };
+        let mounted =
+            self.mounts(entry) && (self.is_host(entry) || self.tools.get(entry).is_some());
+        if mounted {
+            return mode;
+        }
+        let provided = !self.excluded.contains(entry)
+            && self.sources.lock().unwrap().current.values().any(|set| {
+                !is_contributed(&set.key)
+                    && set.tools.iter().any(|tool| tool.definition.name == entry)
+            });
+        if provided { mode } else { ToolMode::Normal }
+    }
+
+    pub fn set_mode(&self, mode: ToolMode) -> Result<(), ToolError> {
+        if self.closed.is_cancelled() {
+            return Err(ToolError::Closed {
+                message: "toolRegistry is closed".into(),
+            });
+        }
+        *self.mode.lock().unwrap() = mode;
+        Ok(())
+    }
+
+    pub fn adopt(
+        &self,
+        ctx: &Ctx,
+        tools: Vec<ToolDefinition>,
+        sources: Vec<ToolSourceVersion>,
+    ) -> Result<Adoption, ToolError> {
+        if self.closed.is_cancelled() {
+            return Err(ToolError::Closed {
+                message: "toolRegistry is closed".into(),
+            });
+        }
+        let mut sets = Vec::with_capacity(sources.len());
+        for source in &sources {
+            let set = self
+                .source_set(&source.key, &source.version)
+                .ok_or_else(|| ToolError::Unavailable {
+                    message: format!(
+                        "tool source {}@{} is unavailable",
+                        source.key, source.version
+                    ),
+                })?;
+            sets.push(set);
+        }
+        let mut handlers = HashMap::with_capacity(tools.len());
+        for definition in &tools {
+            let handler = self
+                .fixed_tool(&definition.name)
+                .filter(|candidate| candidate.definition == *definition)
+                .or_else(|| {
+                    sets.iter()
+                        .flat_map(|set| set.tools.iter())
+                        .find(|candidate| candidate.definition == *definition)
+                        .cloned()
+                })
+                .ok_or_else(|| ToolError::Invalid {
+                    message: format!("tool {} has no handler", definition.name),
+                })?;
+            handlers.insert(definition.name.clone(), handler);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let adoptions = Arc::downgrade(&self.adoptions);
+        let remove_id = id.clone();
+        let disposer = ctx
+            .effect(move || async move {
+                if let Some(adoptions) = adoptions.upgrade() {
+                    let removed = adoptions.lock().unwrap().remove(&remove_id);
+                    drop(removed);
+                }
+                Ok(())
+            })
+            .map_err(|error| ToolError::Closed {
+                message: error.to_string(),
+            })?;
+        let cleanup = EffectCleanup {
+            handle: ctx.handle().clone(),
+            disposer,
+        };
+        let mut adoptions = self.adoptions.lock().unwrap();
+        if self.closed.is_cancelled() {
+            drop(adoptions);
+            cleanup.dispose();
+            return Err(ToolError::Closed {
+                message: "toolRegistry is closed".into(),
+            });
+        }
+        adoptions.insert(
+            id.clone(),
+            AdoptionRecord {
+                tools: handlers,
+                sets,
+                cleanup,
+            },
+        );
+        drop(adoptions);
+        Ok(Adoption { adoption: id })
+    }
+
+    pub fn release(&self, adoption: AdoptionId) -> Released {
+        let removed = self.adoptions.lock().unwrap().remove(&adoption);
+        let released = removed.is_some();
+        if let Some(record) = removed {
+            record.cleanup.dispose();
+        }
+        Released { released }
+    }
+
+    pub async fn run(
+        &self,
+        request: RunCall,
+        cancelled: CancelledFn,
+    ) -> Result<ToolResult, ToolError> {
+        self.run_inner(request, cancelled, RunDispatch::Bare).await
+    }
+
+    pub async fn resolve_write(
+        &self,
+        request: ResolveWrite,
+        cancelled: CancelledFn,
+    ) -> Result<ToolCall, ToolError> {
+        if self.closed.is_cancelled() {
+            return Err(ToolError::Closed {
+                message: "toolRegistry is closed".into(),
+            });
+        }
+        let handler = self.adopted(&request.adoption, &request.call.name)?;
+        let cancel = self.closed.child_token();
+        let _finish = cancel.clone().drop_guard();
+        let task_cancel = cancel.clone();
+        call_until_cancelled(cancelled, cancel.clone(), async move {
+            handler
+                .handler
+                .resolve_write(request.call, task_cancel)
+                .await
+        })
+        .await
+        .map_err(tool_failure)
+    }
+
+    pub fn ordering(
+        &self,
+        adoption: AdoptionId,
+        call: ToolCall,
+    ) -> Result<ToolConcurrency, ToolError> {
+        let handler = self.adopted(&adoption, &call.name)?;
+        Ok(handler.handler.concurrency(&call))
+    }
+
+    pub fn claim(&self, ctx: &Ctx, request: ClaimCalls) -> Result<Claimed, ToolError> {
+        self.claim_inner(ctx, request, &ToolCallPublication::default())
+    }
+
+    pub fn release_claims(&self, request: ReleaseClaims) {
+        let dropped = {
+            let mut claims = self.claims.lock().unwrap();
+            request
+                .call_ids
+                .into_iter()
+                .filter_map(|call_id| {
+                    claims.remove(&(
+                        request.branch_id.clone(),
+                        request.request_id.clone(),
+                        call_id,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        for entry in dropped {
+            entry.cleanup.dispose();
+        }
+    }
+}
+
+impl ToolRegistry {
+    pub fn register_contribution(
+        registry: &Self,
+        ctx: &Ctx,
+        tool: ToolContribution,
+    ) -> Result<(), Error> {
+        registry
+            .insert_tool(ctx, tool)
+            .map_err(|error| match error {
+                ToolError::Invalid { message } | ToolError::Duplicate { message } => {
+                    AgentError::InvalidInput(message).into()
+                }
+                other => Error::msg(other.to_string()),
+            })
+    }
+
+    pub fn register_source(
+        registry: &Self,
+        ctx: &Ctx,
+        name: impl Into<String>,
+        source: Arc<dyn ToolProvider>,
+    ) -> Result<(), Error> {
+        if registry.closed.is_cancelled() {
+            return Err(AgentError::Closed("toolRegistry".into()).into());
+        }
+        let name = name.into();
+        if !valid_tool_name(&name) {
+            return Err(invalid(format!(
+                "tool source name {name} must match [A-Za-z0-9_-]{{1,64}}"
+            )));
+        }
+        registry.providers.register(ctx, name, source).map(|_| ())
+    }
+
+    pub(crate) fn owners_of(
+        registry: &Self,
+        name: &str,
+    ) -> Option<(ToolDefinition, Vec<(String, String)>)> {
+        registry.refresh();
+        let sources = registry.sources.lock().unwrap();
+        let declared = registry.declared(&sources);
+        let definition = declared.iter().find(|tool| tool.name == name)?.clone();
+        let owners = crate::mcp_names::identity(&definition)
+            .map(|(server, original)| {
+                sources
+                    .current
+                    .values()
+                    .flat_map(|set| {
+                        set.tools
+                            .iter()
+                            .filter(|tool| {
+                                crate::mcp_names::identity(&tool.definition)
+                                    == Some((server, original))
+                            })
+                            .map(|tool| (set.key.clone(), tool.definition.name.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some((definition, owners))
+    }
+
+    pub(crate) fn source_of(registry: &Self, name: &str) -> Option<String> {
+        registry
+            .sources
+            .lock()
+            .unwrap()
+            .current
+            .values()
+            .find(|set| set.tools.iter().any(|tool| tool.definition.name == name))
+            .map(|set| set.key.clone())
+    }
+
+    pub(crate) fn adoption_source_tools(
+        registry: &Self,
+        adoption: &str,
+    ) -> Vec<(String, ToolDefinition)> {
+        let adoptions = registry.adoptions.lock().unwrap();
+        let Some(record) = adoptions.get(adoption) else {
+            return Vec::new();
+        };
+        record
+            .sets
+            .iter()
+            .flat_map(|set| {
+                set.tools
+                    .iter()
+                    .map(|tool| (set.key.clone(), tool.definition.clone()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn admission_info(
+        registry: &Self,
+        adoption: &str,
+        call: &ToolCall,
+    ) -> Result<ToolAdmissionInfo, ToolError> {
+        let handler = registry.adopted(adoption, &call.name)?;
+        Ok(ToolAdmissionInfo {
+            risk: handler
+                .handler
+                .risk(call)
+                .map(str::to_owned)
+                .or_else(|| handler.definition.risk.clone()),
+            mcp_origin: handler.handler.mcp_origin(),
+            mcp_owner: handler.handler.mcp_owner(),
+        })
+    }
+
+    pub(crate) fn claim_in_batch(
+        registry: &Self,
+        ctx: &Ctx,
+        request: ClaimCalls,
+        publication: &ToolCallPublication,
+    ) -> Result<Claimed, ToolError> {
+        registry.claim_inner(ctx, request, publication)
+    }
+
+    pub(crate) async fn run_in_batch(
+        registry: &Self,
+        request: RunCall,
+        cancelled: CancelledFn,
+        publication: Option<ToolCallPublication>,
+    ) -> Result<ToolResult, ToolError> {
+        registry
+            .run_inner(request, cancelled, RunDispatch::InBatch(publication))
+            .await
+    }
+
+    fn insert_tool(&self, ctx: &Ctx, tool: ToolContribution) -> Result<(), ToolError> {
+        if self.closed.is_cancelled() {
+            return Err(ToolError::Closed {
+                message: "toolRegistry is closed".into(),
+            });
+        }
         let name = tool.definition.name.clone();
         if !valid_tool_name(&name) {
-            return Err(invalid(format!("invalid tool name {name}")));
+            return Err(ToolError::Invalid {
+                message: format!("invalid tool name {name}"),
+            });
         }
         if self.is_host(&name) {
-            return Err(invalid(format!("tool {name} is a host tool")));
+            return Err(ToolError::Invalid {
+                message: format!("tool {name} is a host tool"),
+            });
         }
         if let Some(metadata) = tool.definition.metadata.as_ref() {
             let mut declared = Vec::new();
@@ -324,38 +969,180 @@ impl ToolRegistry {
                 declared.push("mcpOriginalToolName");
             }
             if !declared.is_empty() {
-                return Err(invalid(format!(
-                    "tool {name} declares {}; MCP identity is supplied by the host's MCP session",
-                    declared.join(" and ")
-                )));
+                return Err(ToolError::Invalid {
+                    message: format!(
+                        "tool {name} declares {}; MCP identity is supplied by the host's MCP session",
+                        declared.join(" and ")
+                    ),
+                });
             }
         }
-        self.tools.register(ctx, name, Arc::new(tool)).map(|_| ())
+        self.tools
+            .register(ctx, name, Arc::new(tool))
+            .map(|_| ())
+            .map_err(|error| match error.kind() {
+                Some(ErrorKind::PluginFailed(_)) => ToolError::Duplicate {
+                    message: error.to_string(),
+                },
+                _ => ToolError::Closed {
+                    message: error.to_string(),
+                },
+            })
     }
-    pub fn register_source(
+
+    fn claim_inner(
         &self,
         ctx: &Ctx,
-        name: impl Into<String>,
-        source: Arc<dyn ToolProvider>,
-    ) -> Result<(), Error> {
-        let name = name.into();
-        if !valid_tool_name(&name) {
-            return Err(invalid(format!(
-                "tool source name {name} must match [A-Za-z0-9_-]{{1,64}}"
-            )));
+        request: ClaimCalls,
+        publication: &ToolCallPublication,
+    ) -> Result<Claimed, ToolError> {
+        if self.closed.is_cancelled() {
+            return Err(ToolError::Closed {
+                message: "toolRegistry is closed".into(),
+            });
         }
-        self.providers.register(ctx, name, source).map(|_| ())
+        let resolved: Vec<(&ToolCall, Arc<ToolContribution>)> = request
+            .calls
+            .iter()
+            .map(|call| {
+                self.adopted(&request.adoption, &call.name)
+                    .map(|handler| (call, handler))
+            })
+            .collect::<Result<_, _>>()?;
+        let mut claimed = Vec::new();
+        let mut inserted = Vec::new();
+        for (call, handler) in resolved {
+            if let Some(claim) = handler
+                .handler
+                .claim_in_batch(call, &request.context, publication)
+            {
+                let seq = self.claim_seq.fetch_add(1, Ordering::Relaxed);
+                let key = (
+                    request.context.branch_id.clone(),
+                    request.context.request_id.clone(),
+                    call.id.clone(),
+                );
+                let claims = Arc::downgrade(&self.claims);
+                let remove_key = key.clone();
+                let disposer = match ctx.effect(move || async move {
+                    if let Some(claims) = claims.upgrade() {
+                        let dropped = remove_claim_seqs(&claims, &[(remove_key, seq)]);
+                        drop(dropped);
+                    }
+                    Ok(())
+                }) {
+                    Ok(disposer) => disposer,
+                    Err(error) => {
+                        drop(claim);
+                        let dropped = remove_claim_seqs(&self.claims, &inserted);
+                        for entry in dropped {
+                            entry.cleanup.dispose();
+                        }
+                        return Err(ToolError::Closed {
+                            message: error.to_string(),
+                        });
+                    }
+                };
+                let entry = ClaimEntry {
+                    seq,
+                    claim,
+                    cleanup: EffectCleanup {
+                        handle: ctx.handle().clone(),
+                        disposer,
+                    },
+                };
+                let displaced = {
+                    let mut claims = self.claims.lock().unwrap();
+                    if self.closed.is_cancelled() {
+                        drop(claims);
+                        entry.cleanup.dispose();
+                        let dropped = remove_claim_seqs(&self.claims, &inserted);
+                        for entry in dropped {
+                            entry.cleanup.dispose();
+                        }
+                        return Err(ToolError::Closed {
+                            message: "toolRegistry is closed".into(),
+                        });
+                    }
+                    claims.insert(key.clone(), entry)
+                };
+                if let Some(displaced) = displaced {
+                    displaced.cleanup.dispose();
+                }
+                inserted.push((key, seq));
+                claimed.push(call.id.clone());
+            }
+        }
+        Ok(Claimed { claimed })
     }
-    pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.snapshot().0
+
+    async fn run_inner(
+        &self,
+        request: RunCall,
+        cancelled: CancelledFn,
+        dispatch: RunDispatch,
+    ) -> Result<ToolResult, ToolError> {
+        if self.closed.is_cancelled() {
+            return Err(ToolError::Closed {
+                message: "toolRegistry is closed".into(),
+            });
+        }
+        let handler = self.adopted(&request.adoption, &request.call.name)?;
+        let claim = self.claims.lock().unwrap().remove(&(
+            request.caller.branch_id.clone(),
+            request.caller.request_id.clone(),
+            request.call.id.clone(),
+        ));
+        let claim = claim.map(|entry| {
+            entry.cleanup.dispose();
+            entry.claim
+        });
+        let cancel = self.closed.child_token();
+        let _finish = cancel.clone().drop_guard();
+        let context = request.caller;
+        let call = request.call;
+        let task_cancel = cancel.clone();
+        call_until_cancelled(cancelled, cancel.clone(), async move {
+            match (claim, dispatch) {
+                (Some(claim), _) => claim.dispatch(call, context, task_cancel).await,
+                (None, RunDispatch::Bare) => {
+                    handler.handler.execute(call, context, task_cancel).await
+                }
+                (None, RunDispatch::InBatch(publication)) => {
+                    handler
+                        .handler
+                        .execute_in_batch(call, context, task_cancel, publication)
+                        .await
+                }
+            }
+        })
+        .await
+        .map_err(tool_failure)
     }
+
+    fn adopted(&self, adoption: &str, name: &str) -> Result<Arc<ToolContribution>, ToolError> {
+        self.adoptions
+            .lock()
+            .unwrap()
+            .get(adoption)
+            .ok_or_else(|| ToolError::Invalid {
+                message: format!("unknown tool adoption {adoption}"),
+            })?
+            .tools
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ToolError::Invalid {
+                message: format!("Unknown tool: {name}"),
+            })
+    }
+
     fn declared(&self, sources: &Sources) -> Vec<ToolDefinition> {
         let mounted: Vec<Arc<ToolContribution>> = match &self.configured {
             Some(names) => names
                 .iter()
                 .filter(|name| !self.excluded.contains(*name))
                 .filter_map(|name| {
-                    self.fixed(name).or_else(|| {
+                    self.fixed_tool(name).or_else(|| {
                         sources
                             .current
                             .get(&format!("{CONTRIBUTED}:{name}"))
@@ -389,6 +1176,7 @@ impl ToolRegistry {
             .map(|tool| tool.definition.clone())
             .collect()
     }
+
     fn mounts(&self, name: &str) -> bool {
         !self.excluded.contains(name)
             && self
@@ -396,16 +1184,19 @@ impl ToolRegistry {
                 .as_ref()
                 .is_none_or(|names| names.iter().any(|mounted| mounted == name))
     }
+
     fn is_host(&self, name: &str) -> bool {
         self.host.iter().any(|tool| tool.definition.name == name)
     }
-    pub fn snapshot(&self) -> (Vec<ToolDefinition>, Vec<Arc<ToolSourceSet>>) {
+
+    fn snapshot(&self) -> (Vec<ToolDefinition>, Vec<Arc<ToolSourceSet>>) {
         self.refresh();
         let sources = self.sources.lock().unwrap();
         let sets: Vec<_> = sources.current.values().cloned().collect();
         (self.declared(&sources), sets)
     }
-    pub fn fixed(&self, name: &str) -> Option<Arc<ToolContribution>> {
+
+    fn fixed_tool(&self, name: &str) -> Option<Arc<ToolContribution>> {
         if !self.mounts(name) {
             return None;
         }
@@ -414,97 +1205,16 @@ impl ToolRegistry {
             .find(|tool| tool.definition.name == name)
             .cloned()
     }
-    pub fn contributed(&self, name: &str) -> Option<Arc<ToolContribution>> {
-        if self.excluded.contains(name) {
-            return None;
-        }
-        let sources = self.sources.lock().unwrap();
-        let set = sources.current.get(&format!("{CONTRIBUTED}:{name}"))?;
-        set.tools.first().cloned()
-    }
-    pub(crate) fn owners_of(&self, name: &str) -> Option<(ToolDefinition, Vec<(String, String)>)> {
-        self.refresh();
-        let sources = self.sources.lock().unwrap();
-        let declared = self.declared(&sources);
-        let definition = declared.iter().find(|tool| tool.name == name)?.clone();
-        let owners = crate::mcp_names::identity(&definition)
-            .map(|(server, original)| {
-                sources
-                    .current
-                    .values()
-                    .flat_map(|set| {
-                        set.tools
-                            .iter()
-                            .filter(|tool| {
-                                crate::mcp_names::identity(&tool.definition)
-                                    == Some((server, original))
-                            })
-                            .map(|tool| (set.key.clone(), tool.definition.name.clone()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Some((definition, owners))
-    }
-    pub(crate) fn source_of(&self, name: &str) -> Option<String> {
-        self.sources
-            .lock()
-            .unwrap()
-            .current
-            .values()
-            .find(|set| set.tools.iter().any(|tool| tool.definition.name == name))
-            .map(|set| set.key.clone())
-    }
-    pub fn sources(&self) -> Vec<Arc<ToolSourceSet>> {
-        self.sources
-            .lock()
-            .unwrap()
-            .current
-            .values()
-            .cloned()
-            .collect()
-    }
-    pub fn effective_of_mode(&self, mode: ToolMode) -> ToolMode {
-        let declared = self.snapshot().0;
-        match mode.entry_tool() {
-            Some(entry) if declared.iter().any(|tool| tool.name == entry) => mode,
-            _ => ToolMode::Normal,
-        }
-    }
-    pub fn tool_mode(&self) -> ToolMode {
-        *self.mode.lock().unwrap()
-    }
-    pub fn effective_tool_mode(&self) -> ToolMode {
-        let declared = self.snapshot().0;
-        self.effective_of(&declared)
-    }
-    pub fn effective_tool_mode_now(&self) -> ToolMode {
-        let sources = self.sources.lock().unwrap();
-        let declared = self.declared(&sources);
-        self.effective_of(&declared)
-    }
+
     fn effective_of(&self, declared: &[ToolDefinition]) -> ToolMode {
-        let mode = self.tool_mode();
+        let mode = self.mode();
         match mode.entry_tool() {
             Some(entry) if declared.iter().any(|tool| tool.name == entry) => mode,
             _ => ToolMode::Normal,
         }
     }
-    pub async fn lock_mode(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.mode_update.lock().await
-    }
-    pub fn set_tool_mode(&self, mode: ToolMode) {
-        *self.mode.lock().unwrap() = mode;
-    }
-    pub fn visible_definitions(&self) -> Vec<ToolDefinition> {
-        let declared = self.snapshot().0;
-        project(self.effective_of(&declared), &declared).0
-    }
-    pub fn delegated_definitions(&self) -> Vec<ToolDefinition> {
-        let declared = self.snapshot().0;
-        project(self.tool_mode(), &declared).1
-    }
-    pub fn source(&self, key: &str, version: &str) -> Option<Arc<ToolSourceSet>> {
+
+    fn source_set(&self, key: &str, version: &str) -> Option<Arc<ToolSourceSet>> {
         let sources = self.sources.lock().unwrap();
         match sources.current.get(key) {
             Some(set) if set.version == version => Some(set.clone()),
@@ -513,9 +1223,6 @@ impl ToolRegistry {
                 .get(&(key.to_owned(), version.to_owned()))
                 .and_then(Weak::upgrade),
         }
-    }
-    pub fn sources_state(&self) -> watch::Receiver<ToolSourcesState> {
-        self.state.subscribe()
     }
 
     fn contributed_sets(&self) -> Vec<Arc<ToolSourceSet>> {
@@ -711,70 +1418,45 @@ impl ToolRegistry {
         }
         Ok(())
     }
-
-    fn register_foreign(
-        &self,
-        ctx: &Ctx,
-        declaration: serde_json::Value,
-        execute: Reference,
-        concurrency: ToolConcurrency,
-    ) -> Result<(), Error> {
-        let definition = foreign_definition(declaration)?;
-        self.register(
-            ctx,
-            ToolContribution {
-                definition,
-                handler: Arc::new(ForeignTool {
-                    execute,
-                    generation: ctx.cancellation_token(),
-                    session_id: self.session_id.clone(),
-                    config: self.config.clone(),
-                    concurrency,
-                }),
-            },
-        )
-    }
 }
 
-fn foreign_concurrency(options: Option<serde_json::Value>) -> Result<ToolConcurrency, Error> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Options {
-        concurrency: Option<String>,
+fn remove_claim_seqs(
+    claims: &Mutex<HashMap<ClaimKey, ClaimEntry>>,
+    keys: &[(ClaimKey, u64)],
+) -> Vec<ClaimEntry> {
+    let mut guard = claims.lock().unwrap();
+    let mut dropped = Vec::new();
+    for (key, seq) in keys {
+        if guard.get(key).is_some_and(|entry| entry.seq == *seq)
+            && let Some(entry) = guard.remove(key)
+        {
+            dropped.push(entry);
+        }
     }
-    let Some(options) = options else {
-        return Ok(ToolConcurrency::Exclusive);
-    };
-    let options: Options = serde_json::from_value(options)
-        .map_err(|error| invalid(format!("invalid tool registration options: {error}")))?;
-    match options.concurrency.as_deref() {
-        None => Ok(ToolConcurrency::Exclusive),
-        Some("concurrent") => Ok(ToolConcurrency::Concurrent),
-        Some(other) => Err(invalid(format!(
-            "unknown tool concurrency `{other}`; the declared values are `concurrent`"
-        ))),
+    dropped
+}
+
+fn tool_failure(error: HostError) -> ToolError {
+    match error {
+        HostError::Cancelled(reason) if reason == CAPABILITY_RELOADING => {
+            ToolError::Reloading { message: reason }
+        }
+        HostError::Failed {
+            kind: HostErrorKind::OwnerClosed,
+            message,
+            ..
+        } => ToolError::Reloading { message },
+        HostError::Cancelled(message) => ToolError::Cancelled { message },
+        HostError::Failed { message, .. } => ToolError::ExecutionFailed {
+            message,
+            cause_code: None,
+            cause_data: None,
+        },
     }
 }
 
 fn invalid(message: String) -> Error {
     AgentError::InvalidInput(message).into()
-}
-
-fn foreign_definition(declaration: serde_json::Value) -> Result<ToolDefinition, Error> {
-    let tool = declaration
-        .get("name")
-        .and_then(|name| name.as_str())
-        .map(|name| format!("tool {name}: "))
-        .unwrap_or_default();
-    let definition: ToolDefinition = serde_json::from_value(declaration)
-        .map_err(|error| invalid(format!("invalid tool declaration: {tool}{error}")))?;
-    if definition.risk.as_ref().is_none_or(|risk| risk.is_empty()) {
-        return Err(invalid(format!(
-            "tool {} must declare its risk",
-            definition.name
-        )));
-    }
-    Ok(definition)
 }
 
 pub fn is_contributed(key: &str) -> bool {
@@ -835,14 +1517,15 @@ impl ToolHandler for HostTool {
     }
 }
 
-struct ForeignTool {
-    execute: Reference,
+struct CallbackTool {
+    execute: ToolExecuteCallback,
     generation: CancellationToken,
     session_id: String,
     config: Arc<SessionConfig>,
     concurrency: ToolConcurrency,
 }
-impl ToolHandler for ForeignTool {
+
+impl ToolHandler for CallbackTool {
     fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
         self.concurrency
     }
@@ -858,90 +1541,25 @@ impl ToolHandler for ForeignTool {
                     "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.",
                 ));
             }
-            let cancel = cancel.child_token();
-            let _finish = cancel.clone().drop_guard();
-            let cancelled = Value::future(async move {
-                cancel.cancelled().await;
-                Ok(Value::Undefined)
-            });
-            let args = json!({
-                "sessionId": self.session_id,
-                "branchId": context.branch_id,
-                "turnId": context.turn_id,
-                "callId": call.id,
-                "arguments": call.input,
-                "config": self.config,
-            });
-            let reply = async {
-                let reply = self
-                    .execute
-                    .call_async(Value::List(vec![args.into(), cancelled]))
-                    .await?;
-                settle(reply).await?.json()
+            let call_cancel = cancel.child_token();
+            let _finish = call_cancel.clone().drop_guard();
+            let request = ForeignToolCall {
+                session_id: self.session_id.clone(),
+                branch_id: context.branch_id,
+                turn_id: context.turn_id,
+                call_id: call.id,
+                arguments: call.input,
+                config: (*self.config).clone(),
             };
-            let result = tokio::select! {
+            let reply = (self.execute)(request, ToolCancelled::new(call_cancel));
+            tokio::select! {
                 biased;
-                _ = self.generation.cancelled() => return Err(HostError::failed("tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.")),
-                result = reply => result,
+                _ = self.generation.cancelled() => Err(HostError::failed(
+                    "tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.",
+                )),
+                result = reply => result.map_err(|error| HostError::failed(error.to_string())),
             }
-            .map_err(|error| HostError::failed(error.to_string()))?;
-            serde_json::from_value(result)
-                .map_err(|error| HostError::failed(format!("invalid tool result: {error}")))
         })
-    }
-}
-
-struct ForeignRegistry(Arc<ToolRegistry>);
-impl HostDispatch for ForeignRegistry {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({ "register": "async" }))
-    }
-    fn invoke(&self, method: &str, args: Value) -> Reply {
-        if method != "register" {
-            return Err(BridgeError::value(format!(
-                "toolRegistry has no method {method}"
-            )));
-        }
-        let caller = rutis_bridge::session::caller_row()
-            .map(|row| row.ctx().clone())
-            .ok_or_else(|| {
-                BridgeError::value(
-                    "register needs the calling row's context: only a row of a language runtime can call it",
-                )
-            })?;
-        let mut args = match args {
-            Value::Undefined => Vec::new(),
-            args => args.list()?,
-        };
-        if args.len() > 3 {
-            return Err(BridgeError::value(format!(
-                "expected at most 3 arguments, received {}",
-                args.len()
-            )));
-        }
-        args.resize(3, Value::Undefined);
-        let mut args = args.into_iter();
-        let declaration = args.next().expect("three arguments").json()?;
-        let Some(Value::Reference(execute)) = args.next().filter(
-            |execute| matches!(execute, Value::Reference(reference) if reference.is_function()),
-        ) else {
-            return Err(BridgeError::value(
-                "register needs the tool's declaration and its execute function",
-            ));
-        };
-        let options = match args.next().expect("three arguments") {
-            Value::Undefined => None,
-            options => Some(options.json()?),
-        };
-        let registered = foreign_concurrency(options)
-            .map_err(|error| BridgeError::value(error.to_string()))
-            .and_then(|concurrency| {
-                self.0
-                    .register_foreign(&caller, declaration, execute, concurrency)
-                    .map_err(|error| BridgeError::value(error.to_string()))
-            })
-            .map(|()| Value::Undefined);
-        Ok(Value::future(async move { registered }))
     }
 }
 
@@ -1056,6 +1674,7 @@ impl DynPlugin for ToolRegistryPlugin {
             {
                 return Err(AgentError::InvalidInput(format!("duplicate tool {name}")).into());
             }
+            let generation = ctx.cancellation_token();
             let registry = Arc::new(ToolRegistry {
                 host: host_tools,
                 configured: config.tools.clone(),
@@ -1065,12 +1684,15 @@ impl DynPlugin for ToolRegistryPlugin {
                 offered: Mutex::default(),
                 missing: Mutex::default(),
                 mode: Mutex::new(config.tool_mode),
-                mode_update: tokio::sync::Mutex::new(()),
                 session_id: identity.session_id().clone(),
                 config: config.clone(),
                 refreshing: Mutex::default(),
                 sources: Mutex::default(),
                 state: watch::Sender::new(ToolSourcesState::default()),
+                adoptions: Arc::default(),
+                claims: Arc::default(),
+                claim_seq: AtomicU64::new(0),
+                closed: generation.clone(),
             });
             let listener = registry.clone();
             ctx.listen::<ToolProviderChanged>()
@@ -1099,32 +1721,27 @@ impl DynPlugin for ToolRegistryPlugin {
                     refresher.refresh();
                 }
             });
+            let closing = registry.clone();
             ctx.effect(move || async move {
                 task.abort();
                 let _ = task.await;
+                let drained_adoptions = std::mem::take(&mut *closing.adoptions.lock().unwrap());
+                let drained_claims = std::mem::take(&mut *closing.claims.lock().unwrap());
+                for (_, record) in drained_adoptions {
+                    record.cleanup.dispose();
+                }
+                for (_, entry) in drained_claims {
+                    entry.cleanup.dispose();
+                }
                 Ok(())
             })?;
             registry.refresh();
             let view = Arc::new(ToolSourcesView {
-                state: registry.sources_state(),
-                generation: ctx.cancellation_token(),
+                state: registry.state.subscribe(),
+                generation,
             });
-            ctx.provide_at(self.view.clone(), view.clone())?;
-            ctx.provide_at::<dyn HostDispatch>(
-                host_key_in(
-                    &dim_agent_runtime::names::name_of::<ToolSourcesView>(),
-                    self.session,
-                ),
-                view,
-            )?;
-            ctx.provide_at::<dyn HostDispatch>(
-                host_key_in(
-                    &dim_agent_runtime::names::name_of::<ToolRegistry>(),
-                    self.session,
-                ),
-                Arc::new(ForeignRegistry(registry.clone())),
-            )?;
-            ctx.provide_at(self.registry.clone(), registry.clone())?;
+            ctx.provide_at(self.view.clone(), view)?;
+            ctx.provide_at(self.registry.clone(), registry)?;
             Ok(Effect::Done)
         })
     }
@@ -1133,7 +1750,7 @@ impl DynPlugin for ToolRegistryPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rutis::host::ErrorKind;
+    use serde_json::json;
 
     struct Noop;
 
@@ -1166,12 +1783,15 @@ mod tests {
             offered: Mutex::default(),
             missing: Mutex::default(),
             mode: Mutex::new(ToolMode::Normal),
-            mode_update: tokio::sync::Mutex::new(()),
             session_id: "session".into(),
             config,
             refreshing: Mutex::default(),
             sources: Mutex::default(),
             state: watch::Sender::new(ToolSourcesState::default()),
+            adoptions: Arc::default(),
+            claims: Arc::default(),
+            claim_seq: AtomicU64::new(0),
+            closed: CancellationToken::new(),
         }
     }
 
@@ -1197,12 +1817,15 @@ mod tests {
             offered: Mutex::default(),
             missing: Mutex::default(),
             mode: Mutex::new(mode),
-            mode_update: tokio::sync::Mutex::new(()),
             session_id: "session".into(),
             config,
             refreshing: Mutex::default(),
             sources: Mutex::default(),
             state: watch::Sender::new(ToolSourcesState::default()),
+            adoptions: Arc::default(),
+            claims: Arc::default(),
+            claim_seq: AtomicU64::new(0),
+            closed: CancellationToken::new(),
         };
         let names = |definitions: Vec<dim_agent_types::ToolDefinition>| {
             definitions
@@ -1211,8 +1834,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         (
-            names(registry.visible_definitions()),
-            names(registry.delegated_definitions()),
+            names(registry.visible_declarations()),
+            names(registry.delegated_declarations()),
         )
     }
 
@@ -1287,15 +1910,14 @@ mod tests {
     #[test]
     fn an_excluded_tool_is_absent_from_the_all_tools_mount() {
         let registry = registry(None, vec!["codemode".into()]);
-        assert!(registry.definitions().is_empty());
-        assert!(registry.fixed("codemode").is_none());
-        assert!(registry.contributed("codemode").is_none());
+        assert!(registry.declarations().tools.is_empty());
+        assert!(registry.fixed_tool("codemode").is_none());
     }
 
     #[test]
     fn an_excluded_tool_is_absent_from_an_explicit_mount() {
         let registry = registry(Some(vec!["codemode".into()]), vec!["codemode".into()]);
-        assert!(registry.definitions().is_empty());
+        assert!(registry.declarations().tools.is_empty());
     }
 
     #[test]
@@ -1372,9 +1994,12 @@ mod tests {
             ),
         ] {
             let message = invalid_input(
-                registry
-                    .register(&root, contribution(name, Some(metadata)))
-                    .unwrap_err(),
+                ToolRegistry::register_contribution(
+                    &registry,
+                    &root,
+                    contribution(name, Some(metadata)),
+                )
+                .unwrap_err(),
             );
             for field in declared {
                 assert!(
@@ -1382,7 +2007,7 @@ mod tests {
                     "the refusal names {field}: {message}"
                 );
             }
-            let declarations = registry.definitions();
+            let declarations = registry.declarations().tools;
             assert!(
                 declarations.iter().all(|tool| tool.name != name),
                 "{name} is registered: {declarations:?}"
@@ -1394,10 +2019,8 @@ mod tests {
     async fn a_registration_without_mcp_identity_is_registered() {
         let root = Ctx::root().unwrap();
         let registry = registry(None, vec![]);
-        registry
-            .register(&root, contribution("plain", None))
-            .unwrap();
-        let declarations = registry.definitions();
+        ToolRegistry::register_contribution(&registry, &root, contribution("plain", None)).unwrap();
+        let declarations = registry.declarations().tools;
         assert!(
             declarations.iter().any(|tool| tool.name == "plain"),
             "{declarations:?}"
@@ -1406,20 +2029,32 @@ mod tests {
 
     #[test]
     fn a_registration_option_names_the_class_and_an_unknown_one_is_refused() {
+        let concurrent: Option<ToolRegistrationOptions> =
+            serde_json::from_value(json!({ "concurrency": "concurrent" })).unwrap();
         assert_eq!(
-            foreign_concurrency(None).unwrap(),
-            ToolConcurrency::Exclusive
+            concurrent.unwrap().concurrency,
+            Some(ToolConcurrency::Concurrent)
         );
+        let empty: Option<ToolRegistrationOptions> = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty.unwrap().concurrency, None);
+        let none: Option<ToolRegistrationOptions> =
+            serde_json::from_value(serde_json::Value::Null).unwrap();
+        assert!(none.is_none());
+        let exclusive: Option<ToolRegistrationOptions> =
+            serde_json::from_value(json!({ "concurrency": "exclusive" })).unwrap();
         assert_eq!(
-            foreign_concurrency(Some(json!({}))).unwrap(),
-            ToolConcurrency::Exclusive
+            exclusive.unwrap().concurrency,
+            Some(ToolConcurrency::Exclusive)
         );
-        assert_eq!(
-            foreign_concurrency(Some(json!({ "concurrency": "concurrent" }))).unwrap(),
-            ToolConcurrency::Concurrent
+        assert!(
+            serde_json::from_value::<ToolRegistrationOptions>(json!({ "concurrency": "parallel" }))
+                .is_err()
         );
-        assert!(foreign_concurrency(Some(json!({ "concurrency": "parallel" }))).is_err());
-        assert!(foreign_concurrency(Some(json!({ "concurrency": 1 }))).is_err());
-        assert!(foreign_concurrency(Some(json!({ "other": true }))).is_err());
+        assert!(
+            serde_json::from_value::<ToolRegistrationOptions>(json!({ "concurrency": 1 })).is_err()
+        );
+        assert!(
+            serde_json::from_value::<ToolRegistrationOptions>(json!({ "other": true })).is_err()
+        );
     }
 }

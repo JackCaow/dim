@@ -1,21 +1,23 @@
 use crate::{
     document::{MAX_PROMPT_BYTES, canonical_instant, format_instant},
-    engine::sessions,
-    methods::{Shared, face_arguments, face_call, face_failure},
+    methods::Shared,
     runs::SchedulerError,
-    session::{
-        LoopListParams, LoopNextParams, LoopStartParams, LoopStopParams, loop_list_scope,
-        loop_next_target, loop_start_request, loop_stop_target,
-    },
 };
-use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
-use dim_agent_types::markup::escaped;
-use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
+use dim_agent_capabilities::{
+    input_queue::{PendingReply, PendingRequest},
+    session_broadcast::{SessionNotice, notify},
+};
+use dim_agent_types::{
+    AgentEvent, ContentBlock, InputBlock, InputMessageData, InputMode, UserInput, markup::escaped,
+};
+use dim_app_server::{
+    CallRequest, Sessions, SessionsError,
+    plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange},
+};
 use jiff::{SignedDuration, Timestamp};
 use rutis::{Ctx, host::CtxHost};
-use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value as BridgeValue};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub const LOOPS_FILE: &str = "scheduler/loops.json";
@@ -248,8 +250,7 @@ fn encode(loops: Vec<Loop>) -> String {
 }
 
 pub async fn read(files: &PluginFiles) -> Result<Vec<Loop>, SchedulerError> {
-    let caller =
-        Ctx::root().map_err(|_| SchedulerError::new("storage", "scheduler has no runtime"))?;
+    let caller = Ctx::root().map_err(|_| SchedulerError::storage("scheduler has no runtime"))?;
     let value = files
         .with_lock(
             &caller,
@@ -265,8 +266,8 @@ pub async fn read(files: &PluginFiles) -> Result<Vec<Loop>, SchedulerError> {
                                 .map_err(|error| PluginFileError::Io(error.to_string()))?,
                         })),
                         Err(error) => Err(PluginFileError::Rejected {
-                            reason: "scheduler".into(),
-                            message: error.to_string(),
+                            reason: error.stored_reason().into(),
+                            message: error.message().to_owned(),
                         }),
                     }
                 })
@@ -279,14 +280,9 @@ pub async fn read(files: &PluginFiles) -> Result<Vec<Loop>, SchedulerError> {
 
 fn scheduler_error(error: PluginFileError) -> SchedulerError {
     match error {
-        PluginFileError::Rejected { reason, message } => SchedulerError::new(
-            match reason.as_str() {
-                "loop_limit" => "loop_limit",
-                "loop_not_found" => "loop_not_found",
-                _ => "invalid_data",
-            },
-            message,
-        ),
+        PluginFileError::Rejected { reason, message } => {
+            SchedulerError::from_stored(&reason, message)
+        }
         PluginFileError::InvalidData => {
             SchedulerError::invalid_data("the loop records are not a version 1 record")
         }
@@ -302,8 +298,7 @@ async fn update<R: Send + 'static>(
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let slot = result.clone();
     let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
-    let caller =
-        Ctx::root().map_err(|_| SchedulerError::new("storage", "scheduler has no runtime"))?;
+    let caller = Ctx::root().map_err(|_| SchedulerError::storage("scheduler has no runtime"))?;
     files
         .with_lock(
             &caller,
@@ -318,8 +313,8 @@ async fn update<R: Send + 'static>(
                         Ok(loops) => loops,
                         Err(error) => {
                             return Err(PluginFileError::Rejected {
-                                reason: "scheduler".into(),
-                                message: error.to_string(),
+                                reason: error.stored_reason().into(),
+                                message: error.message().to_owned(),
                             });
                         }
                     };
@@ -328,8 +323,8 @@ async fn update<R: Send + 'static>(
                         Ok((false, value)) => (None, value),
                         Err(error) => {
                             return Err(PluginFileError::Rejected {
-                                reason: "scheduler".into(),
-                                message: error.to_string(),
+                                reason: error.stored_reason().into(),
+                                message: error.message().to_owned(),
                             });
                         }
                     };
@@ -373,29 +368,36 @@ pub struct StartRequest {
     pub first_delay_seconds: Option<i64>,
 }
 
-const LOOP_NOT_FOUND: &str = "loop_not_found";
-const LOOP_LIMIT: &str = "loop_limit";
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoopNotice<'a> {
+    branch_id: &'a str,
+    loop_id: &'a str,
+    state: &'a str,
+    round: u64,
+    next_at: Option<&'a str>,
+}
 
-#[derive(Clone)]
 pub struct Loops {
     pub(crate) shared: Arc<Shared>,
 }
 
 impl Loops {
     fn notice(&self, record: &Loop) {
+        let payload = LoopNotice {
+            branch_id: &record.branch_id,
+            loop_id: &record.loop_id,
+            state: record.state.name(),
+            round: record.round,
+            next_at: record.next_at.as_deref(),
+        };
         notify(
             &self.shared.ctx,
             &record.session_id,
             SessionNotice {
                 source: "Scheduler".into(),
                 kind: "loop".into(),
-                data: json!({
-                    "branchId": record.branch_id,
-                    "loopId": record.loop_id,
-                    "state": record.state.name(),
-                    "round": record.round,
-                    "nextAt": record.next_at,
-                }),
+                data: serde_json::to_value(payload).expect("loop notice serializes"),
             },
         );
     }
@@ -421,8 +423,7 @@ impl Loops {
         };
         let cadence = match request.every_seconds {
             Some(seconds) => Cadence::Every {
-                every_seconds: fixed_seconds(seconds)
-                    .map_err(|message| SchedulerError::new("loop_invalid", message))?,
+                every_seconds: fixed_seconds(seconds).map_err(SchedulerError::loop_invalid)?,
                 anchor: stamp(first_at),
             },
             None => Cadence::SelfPaced,
@@ -452,10 +453,9 @@ impl Loops {
                 .filter(|item| item.session_id == created.session_id && item.state.is_live())
                 .count();
             if live >= MAX_LOOPS_PER_SESSION {
-                return Err(SchedulerError::new(
-                    LOOP_LIMIT,
-                    format!("a Session holds at most {MAX_LOOPS_PER_SESSION} loops"),
-                ));
+                return Err(SchedulerError::loop_limit(format!(
+                    "a Session holds at most {MAX_LOOPS_PER_SESSION} loops"
+                )));
             }
             loops.push(created);
             Ok((true, record))
@@ -562,10 +562,7 @@ impl Loops {
                 .iter_mut()
                 .find(|record| record.loop_id == loop_id && record.session_id == session_id)
             else {
-                return Err(SchedulerError::new(
-                    LOOP_NOT_FOUND,
-                    format!("no loop {loop_id}"),
-                ));
+                return Err(SchedulerError::loop_not_found(format!("no loop {loop_id}")));
             };
             let (changed, answer) = change(record)?;
             if record.state.is_terminal() && record.settled_at.is_none() {
@@ -680,27 +677,30 @@ enum Pending {
     Gone(String),
 }
 
-async fn pending(service: &dyn HostDispatch, record: &Loop, input_id: &str) -> Pending {
-    let request = json!({
-        "sessionId": record.session_id,
-        "lineId": record.branch_id,
-        "service": "inputQueue",
-        "method": "pending",
-        "args": [{"inputId": input_id}],
-    });
-    match sessions(service, "call", request).await {
-        Ok(Ok(Some(reply))) => {
-            if reply.get("pending").and_then(|pending| pending.as_bool()) == Some(true) {
-                Pending::Held
-            } else {
-                Pending::Consumed
-            }
-        }
-        Ok(Ok(None)) => Pending::Unknown,
-        Ok(Err(refusal)) if crate::engine::target_gone(&refusal) => {
-            Pending::Gone(refusal.recorded().to_owned())
-        }
-        Ok(Err(_)) | Err(_) => Pending::Unknown,
+async fn pending(service: &Sessions, record: &Loop, input_id: &str) -> Pending {
+    let request = PendingRequest {
+        input_id: input_id.to_owned(),
+        published_cutoff: None,
+    };
+    match service
+        .call(CallRequest::line(
+            &record.session_id,
+            &record.branch_id,
+            "inputQueue",
+            "pending",
+            vec![serde_json::to_value(&request).expect("pending request serializes")],
+        ))
+        .await
+        .into_option()
+    {
+        Ok(Some(value)) => match serde_json::from_value::<PendingReply>(value) {
+            Ok(reply) if reply.pending => Pending::Held,
+            Ok(_) => Pending::Consumed,
+            Err(_) => Pending::Unknown,
+        },
+        Ok(None) => Pending::Unknown,
+        Err(error) if error.target_gone() => Pending::Gone(error.kind().as_str().to_owned()),
+        Err(_) => Pending::Unknown,
     }
 }
 
@@ -715,15 +715,12 @@ pub(crate) enum Lookup {
     NextMinute,
 }
 
-pub(crate) fn retry_for(
-    answer: &Result<Result<Option<serde_json::Value>, crate::engine::Refusal>, String>,
-) -> Lookup {
+pub(crate) fn retry_for(answer: &Result<Option<Value>, SessionsError>) -> Lookup {
     match answer {
-        Ok(Err(refusal)) if crate::engine::uncertain(refusal) => Lookup::NextTick,
-        Ok(Err(refusal)) if crate::engine::target_gone(refusal) => Lookup::Settled,
-        Ok(Err(_)) => Lookup::NextMinute,
-        Err(_) => Lookup::NextTick,
-        Ok(Ok(_)) => Lookup::Settled,
+        Err(error) if error.uncertain() => Lookup::NextTick,
+        Err(error) if error.target_gone() => Lookup::Settled,
+        Err(_) => Lookup::NextMinute,
+        Ok(_) => Lookup::Settled,
     }
 }
 
@@ -736,7 +733,7 @@ fn merge(left: Lookup, right: Lookup) -> Lookup {
 }
 
 impl Loops {
-    pub async fn evaluate(&self) -> Result<(), SchedulerError> {
+    pub(crate) async fn evaluate(&self) -> Result<(), SchedulerError> {
         if !self.any_live() {
             return Ok(());
         }
@@ -841,12 +838,21 @@ impl Loops {
             if marked.is_err() {
                 continue;
             }
-            let input = json!({
-                "submission_id": submission(&record.loop_id, round),
-                "mode": "queue",
-                "blocks": [{"type": "raw", "text": marker(&record.loop_id, round)}],
-                "user": {"content": [{"type": "text", "text": record.prompt}]},
-            });
+            let input = InputMessageData {
+                submission_id: Some(submission(&record.loop_id, round)),
+                mode: Some(InputMode::Queue),
+                blocks: vec![InputBlock::Raw {
+                    text: marker(&record.loop_id, round),
+                    key: None,
+                    retire: false,
+                }],
+                user: Some(UserInput {
+                    content: vec![ContentBlock::Text {
+                        text: record.prompt.clone(),
+                    }],
+                }),
+                ..Default::default()
+            };
             match crate::engine::write_published(
                 self.shared.sessions.as_ref(),
                 &record.session_id,
@@ -855,17 +861,15 @@ impl Loops {
             )
             .await
             {
-                Ok(Ok((input_id, _sequence))) => {
+                Ok((input_id, _sequence)) => {
                     changes.push(Change::delivered(&record, round, Some(input_id), now));
                 }
-                Ok(Err(refusal)) if crate::engine::target_gone(&refusal) => {
-                    changes.push(Change::settle(
-                        &record.loop_id,
-                        LoopState::Stopped,
-                        Some(refusal.recorded().to_owned()),
-                    ))
-                }
-                _ => {}
+                Err(error) if error.target_gone() => changes.push(Change::settle(
+                    &record.loop_id,
+                    LoopState::Stopped,
+                    Some(error.kind().as_str().to_owned()),
+                )),
+                Err(_) => {}
             }
         }
 
@@ -916,14 +920,20 @@ impl Loops {
                 .as_ref()
                 .is_some_and(|holds| holds.take_lookup_failure())
             {
-                Err("lookup reply lost".to_owned())
+                Err(SessionsError::Routed {
+                    name: "BridgeError".into(),
+                    owner_code: None,
+                    message: "lookup reply lost".into(),
+                    data: None,
+                    retryable: false,
+                })
             } else {
                 crate::engine::line(
                     self.shared.sessions.as_ref(),
                     &record.session_id,
                     &record.branch_id,
                     "lookup",
-                    vec![json!(submission_id)],
+                    vec![Value::String(submission_id)],
                 )
                 .await
             };
@@ -933,7 +943,7 @@ impl Loops {
                 &record.session_id,
                 &record.branch_id,
                 "lookup",
-                vec![json!(submission_id)],
+                vec![Value::String(submission_id)],
             )
             .await;
             let retry = retry_for(&answer);
@@ -941,14 +951,23 @@ impl Loops {
                 cadence = merge(cadence, retry);
             }
             match answer {
-                Ok(Ok(Some(value))) => {
-                    if let Some(event) = value.as_object() {
-                        let input_id = event
-                            .get("id")
-                            .and_then(|id| id.as_str())
-                            .map(str::to_owned);
-                        changes.push(Change::delivered(record, round, input_id, now));
-                    } else {
+                Ok(Some(Value::Null)) => {
+                    changes.push(Change {
+                        loop_id: record.loop_id.clone(),
+                        state: None,
+                        stopped_reason: None,
+                        next_at: None,
+                        delivering_round: Some(None),
+                        last_round_at: None,
+                        last_input_id: None,
+                        round: None,
+                    });
+                }
+                Ok(Some(value)) => match serde_json::from_value::<AgentEvent>(value) {
+                    Ok(event) => {
+                        changes.push(Change::delivered(record, round, Some(event.id), now));
+                    }
+                    Err(_) => {
                         changes.push(Change {
                             loop_id: record.loop_id.clone(),
                             state: None,
@@ -960,38 +979,20 @@ impl Loops {
                             round: None,
                         });
                     }
-                }
-                Ok(Err(refusal)) if crate::engine::target_gone(&refusal) => {
-                    changes.push(Change::settle(
-                        &record.loop_id,
-                        LoopState::Stopped,
-                        Some(refusal.recorded().to_owned()),
-                    ))
-                }
-                Ok(Err(refusal)) => {
-                    let code = refusal.recorded();
-                    if retry == Lookup::NextTick {
-                        tracing::debug!(
-                            loop_id = %record.loop_id,
-                            round,
-                            %code,
-                            "scheduler loop lookup left the round unsettled"
-                        );
-                    } else {
-                        tracing::warn!(
-                            loop_id = %record.loop_id,
-                            round,
-                            %code,
-                            "scheduler loop lookup left the round unsettled"
-                        );
-                    }
-                }
-                Ok(Ok(None)) => {}
+                },
+                Ok(None) => {}
+                Err(error) if error.target_gone() => changes.push(Change::settle(
+                    &record.loop_id,
+                    LoopState::Stopped,
+                    Some(error.kind().as_str().to_owned()),
+                )),
                 Err(error) => {
+                    let code = error.kind().as_str();
                     if retry == Lookup::NextTick {
                         tracing::debug!(
                             loop_id = %record.loop_id,
                             round,
+                            %code,
                             %error,
                             "scheduler loop lookup left the round unsettled"
                         );
@@ -999,6 +1000,7 @@ impl Loops {
                         tracing::warn!(
                             loop_id = %record.loop_id,
                             round,
+                            %code,
                             %error,
                             "scheduler loop lookup left the round unsettled"
                         );
@@ -1056,101 +1058,18 @@ pub(crate) fn wire_loop(record: &Loop) -> serde_json::Value {
     })
 }
 
-pub(crate) struct LoopsFace(pub(crate) Arc<Loops>);
-
-impl HostDispatch for LoopsFace {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({ "start": "async", "next": "async", "list": "async", "stop": "async" }))
-    }
-
-    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
-        let loops = self.0.clone();
-        let shared = loops.shared.clone();
-        let operation = match method {
-            "start" => {
-                let (request, cancelled) =
-                    match face_arguments::<LoopStartParams>(args, "invalid_params") {
-                        Ok(args) => args,
-                        Err(error) => return face_failure(error),
-                    };
-                let resolving = shared.clone();
-                face_call(&shared, cancelled, false, async move {
-                    let request = loop_start_request(&resolving, request).await?;
-                    let record = loops.start(request).await?;
-                    Ok(wire_loop(&record))
-                })
-            }
-            "next" => {
-                let (request, cancelled) =
-                    match face_arguments::<LoopNextParams>(args, "invalid_params") {
-                        Ok(args) => args,
-                        Err(error) => return face_failure(error),
-                    };
-                let (session_id, loop_id, delay) = match loop_next_target(request) {
-                    Ok(target) => target,
-                    Err(error) => {
-                        return face_failure(SchedulerError::new("invalid_params", error.message));
-                    }
-                };
-                face_call(&shared, cancelled, false, async move {
-                    let record = loops.next(&session_id, &loop_id, delay).await?;
-                    Ok(wire_loop(&record))
-                })
-            }
-            "list" => {
-                let (request, cancelled) =
-                    match face_arguments::<LoopListParams>(args, "invalid_params") {
-                        Ok(args) => args,
-                        Err(error) => return face_failure(error),
-                    };
-                let resolving = shared.clone();
-                face_call(&shared, cancelled, true, async move {
-                    let (session_id, branch) = loop_list_scope(&resolving, request).await?;
-                    let records = loops.list(&session_id, &branch).await?;
-                    Ok(json!({ "loops": records.iter().map(wire_loop).collect::<Vec<_>>() }))
-                })
-            }
-            "stop" => {
-                let (request, cancelled) =
-                    match face_arguments::<LoopStopParams>(args, "invalid_params") {
-                        Ok(args) => args,
-                        Err(error) => return face_failure(error),
-                    };
-                let (session_id, loop_id) = match loop_stop_target(request) {
-                    Ok(target) => target,
-                    Err(error) => {
-                        return face_failure(SchedulerError::new("invalid_params", error.message));
-                    }
-                };
-                face_call(&shared, cancelled, false, async move {
-                    let (record, settled) = loops.stop(&session_id, &loop_id).await?;
-                    let mut answer = wire_loop(&record);
-                    if !settled {
-                        answer["settled"] = json!(false);
-                    }
-                    Ok(answer)
-                })
-            }
-            _ => {
-                return Err(BridgeError::value(format!("unknown loops method {method}")));
-            }
-        };
-        Ok(operation)
-    }
-}
-
 #[cfg(test)]
 mod code_tests {
     use super::*;
 
     #[test]
     fn business_codes_survive_the_store_rejection() {
-        for code in [LOOP_LIMIT, LOOP_NOT_FOUND] {
+        for code in ["loop_limit", "loop_not_found"] {
             let error = scheduler_error(PluginFileError::Rejected {
                 reason: code.into(),
                 message: "business refusal".into(),
             });
-            assert_eq!(error.code, code);
+            assert_eq!(error.code(), code);
         }
     }
 }

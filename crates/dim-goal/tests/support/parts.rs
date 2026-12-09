@@ -9,7 +9,7 @@ use dim_agent_capabilities::{
     defaults,
     file_storage::FileStoragePlugin,
     methods::SessionMethods,
-    prompt_guide::{GuideEntries, PromptGuidePlugin},
+    prompt_guide::{GuideComposeRequest, GuideEntries, PromptGuidePlugin},
     timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
     tool_registry::{ToolRegistry, ToolRegistryPlugin},
 };
@@ -1300,7 +1300,13 @@ impl Env {
                         .lock()
                         .unwrap()
                         .as_ref()
-                        .is_some_and(|tools| tools.contributed("goal_update").is_some())
+                        .is_some_and(|tools| {
+                            tools
+                                .declarations()
+                                .tools
+                                .iter()
+                                .any(|tool| tool.name == "goal_update")
+                        })
                 {
                     break;
                 }
@@ -1376,34 +1382,52 @@ impl Env {
     }
 
     pub async fn tool(&self, branch: &str, input: Value) -> ToolResult {
-        self.probe
-            .tools()
-            .contributed("goal_update")
-            .expect("goal_update is registered")
-            .handler
-            .execute(
-                ToolCall {
-                    id: "goal-call".into(),
-                    name: "goal_update".into(),
-                    input: input.as_object().cloned().unwrap_or_default(),
+        let tools = self.probe.tools();
+        let declarations = tools.declarations();
+        let root = rutis::Ctx::root().unwrap();
+        let adoption = tools
+            .adopt(&root, declarations.tools, declarations.sources)
+            .expect("goal_update is adopted")
+            .adoption;
+        tools
+            .run(
+                dim_agent_capabilities::tool_registry::RunCall {
+                    adoption,
+                    call: ToolCall {
+                        id: "goal-call".into(),
+                        name: "goal_update".into(),
+                        input: input.as_object().cloned().unwrap_or_default(),
+                    },
+                    caller: ToolExecutionContext {
+                        turn_id: "turn".into(),
+                        request_id: "request".into(),
+                        branch_id: branch.into(),
+                    },
                 },
-                ToolExecutionContext {
-                    turn_id: "turn".into(),
-                    request_id: "request".into(),
-                    branch_id: branch.into(),
-                },
-                CancellationToken::new(),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
             )
             .await
             .expect("the tool runs")
     }
 
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.probe.tools().definitions()
+        self.probe.tools().declarations().tools
     }
 
     pub fn guide(&self, branch: &str) -> String {
-        self.probe.guide().compose(branch)
+        match self.probe.guide().compose(GuideComposeRequest {
+            branch: branch.into(),
+            base: None,
+        }) {
+            dim_agent_types::SystemPrompt::Text(text) => text,
+            dim_agent_types::SystemPrompt::Parts(parts) => parts
+                .into_iter()
+                .map(|part| match part {
+                    dim_agent_types::SystemPromptPart::Text { text, .. } => text,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        }
     }
 
     pub async fn keys(&self, branch: &str) -> Vec<(String, String)> {

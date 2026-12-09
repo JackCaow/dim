@@ -3435,7 +3435,8 @@ impl DynPlugin for BranchToolPlugin {
             let tree = ctx.require_at(&self.tree)?;
             let scope = ctx.require_at(&self.scope)?;
             let tools = ctx.require_at(&self.tools)?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: branch_definition(

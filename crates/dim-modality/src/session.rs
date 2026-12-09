@@ -72,7 +72,8 @@ impl DynPlugin for ModalitySessionPlugin {
                 facts: self.facts.clone(),
                 ctx: ctx.clone(),
             });
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: tool_definition(),

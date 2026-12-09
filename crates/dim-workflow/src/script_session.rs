@@ -79,7 +79,8 @@ impl DynPlugin for WorkflowSession {
                     text: GUIDE_ENTRY.into(),
                 },
             )?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: declaration(),

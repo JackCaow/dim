@@ -2,10 +2,10 @@ use super::*;
 use crate::mcp_identity::ToolIdentities;
 use crate::session_tree::ended_head;
 use crate::tree_protocol as wire;
-use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles};
+use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles, cancelled_on};
 use dim_agent_capabilities::images::RequestImageBudget;
 use dim_agent_capabilities::input_queue::{
-    CheckInterrupted, SubmitCheckRequest, SubmitChecks, SubmitDecision, SubmitEntry, append_blocks,
+    SubmitCheckAnswer, SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry,
 };
 use dim_agent_capabilities::prompt::Prompt;
 use dim_agent_capabilities::timeline_tree::TimelineTree;
@@ -34,14 +34,21 @@ impl Connection {
         rpc: &RpcService,
         session: &Session,
         request: SubmitCheckRequest,
-    ) -> Result<SubmitDecision, RpcError> {
+    ) -> Result<SubmitCheckAnswer, RpcError> {
         let checks = session
             .session_service::<SubmitChecks>()
             .map_err(RpcError::from)?;
         checks
-            .check(&request, &rpc.unloading.child_token())
+            .check(request, cancelled_on(&rpc.unloading.child_token()))
             .await
-            .map_err(|CheckInterrupted| RpcError::reloading())
+            .map_err(|error| match error {
+                SubmitCheckError::Blocked { message } => {
+                    RpcError::app(-32000, "input_blocked", message)
+                }
+                SubmitCheckError::Interrupted { .. } | SubmitCheckError::Closed { .. } => {
+                    RpcError::reloading()
+                }
+            })
     }
 
     pub(super) async fn submit(
@@ -232,15 +239,8 @@ impl Connection {
                 },
             )
             .await?;
-        let checked = match checked {
-            SubmitDecision::Block { message } => {
-                return Err(RpcError::app(-32000, "input_blocked", message));
-            }
-            SubmitDecision::Proceed { blocks, warnings } => {
-                append_blocks(&mut data.user, blocks);
-                warnings
-            }
-        };
+        data.user = checked.user;
+        let checked = checked.warnings;
         let written = self
             .line_ended_aware(&session, &branch)?
             .context()
@@ -1049,23 +1049,11 @@ impl Connection {
                 },
             )
             .await?;
-        let warnings = match checked {
-            SubmitDecision::Block { message } => {
-                return Err(RpcError::app(-32000, "input_blocked", message));
-            }
-            SubmitDecision::Proceed { blocks, warnings } => {
-                if !blocks.is_empty() {
-                    tracing::warn!(
-                        contexts = blocks.len(),
-                        "submit check contexts dropped: a branch's first input is its prompt"
-                    );
-                }
-                warnings
-                    .into_iter()
-                    .filter(|_| self.protocol_version() >= 3)
-                    .collect()
-            }
-        };
+        let warnings = checked
+            .warnings
+            .into_iter()
+            .filter(|_| self.protocol_version() >= 3)
+            .collect();
         let tree = crate::session_tree::tree(&session)?;
         let id = tree
             .create(

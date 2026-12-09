@@ -84,7 +84,7 @@ async fn a_delete_racing_a_subscribe_leaves_no_subscription() {
     subscribing.await.unwrap().unwrap();
     deleting.await.unwrap();
     assert!(
-        fixture.subscriptions(Some("branch")).await.is_empty(),
+        fixture.subscriptions(Some("branch")).is_empty(),
         "the delete removed the record the subscribe stored"
     );
 }
@@ -188,11 +188,7 @@ async fn a_limit_refusal_retires_the_guide_the_subscribe_wrote() {
     )
     .unwrap();
     fixture.host.loader().restart("eventhub").await.unwrap();
-    assert_eq!(
-        fixture.subscriptions(None).await.len(),
-        1023,
-        "the seeded view"
-    );
+    assert_eq!(fixture.subscriptions(None).len(), 1023, "the seeded view");
 
     let (first, second) = tokio::join!(
         fixture.subscribe("a", &["im.*"], None),
@@ -207,13 +203,7 @@ async fn a_limit_refusal_retires_the_guide_the_subscribe_wrote() {
         (_, Err(error)) | (Err(error), _) => error,
         _ => unreachable!(),
     };
-    assert_eq!(
-        loser_error
-            .data
-            .as_ref()
-            .map(|data| data.app_error.as_str()),
-        Some("limit_reached")
-    );
+    assert_eq!(loser_error.code(), "limit_reached", "{loser_error:?}");
 
     let calls = fixture.sessions.calls();
     let loser: Vec<_> = calls
@@ -243,7 +233,7 @@ async fn a_limit_refusal_retires_the_guide_the_subscribe_wrote() {
     assert_eq!(winner[0].key_use(), Some("live"), "{winner:?}");
 
     assert_eq!(
-        fixture.subscriptions(None).await.len(),
+        fixture.subscriptions(None).len(),
         1024,
         "only the winner's subscription was stored"
     );
@@ -279,7 +269,7 @@ async fn a_delivery_in_flight_updates_the_view_the_next_generation_reads() {
     );
 
     assert!(
-        fixture.subscriptions(None).await.is_empty(),
+        fixture.subscriptions(None).is_empty(),
         "the next generation lists no subscription the file dropped"
     );
     let receipt = fixture.producer.publish(event("after")).await.unwrap();
@@ -368,18 +358,18 @@ async fn a_changed_guide_is_written_before_the_next_event() {
 async fn a_subscription_matches_an_empty_attribute_value() {
     let fixture = LoaderFixture::mount().await;
     fixture.producer.declare(im_declaration()).await.unwrap();
-    let reply = fixture
-        .call(
-            "eventhub.subscribe",
-            json!({
-                "types": ["im.*"],
-                "match": {"channel": ""},
-                "target": {"sessionId": "branch", "branchId": "main"},
-            }),
+    let subscription = fixture
+        .subscribe_with_matches(
+            "branch",
+            &["im.*"],
+            Some(std::collections::BTreeMap::from([(
+                "channel".to_owned(),
+                String::new(),
+            )])),
         )
         .await
         .unwrap();
-    assert!(reply["subscriptionId"].is_string(), "{reply}");
+    assert!(!subscription.is_empty(), "{subscription}");
 
     let mut filled = event("filled");
     filled.attributes = [("channel".to_owned(), "general".to_owned())]
@@ -410,7 +400,7 @@ async fn a_declaration_cannot_name_one_type_twice() {
     let mut duplicate = im_declaration();
     duplicate.types.push(duplicate.types[0].clone());
     let error = fixture.producer.declare(duplicate).await.unwrap_err();
-    assert_eq!(error.code, "invalid_declaration", "{}", error.message);
+    assert_eq!(error.code(), "invalid_declaration", "{}", error.message());
     fixture.producer.declare(im_declaration()).await.unwrap();
 }
 
@@ -560,7 +550,7 @@ async fn an_owner_closed_answer_fails_the_delivery_and_keeps_the_subscription() 
         "{receipt}"
     );
     assert_eq!(
-        fixture.subscriptions(None).await.len(),
+        fixture.subscriptions(None).len(),
         1,
         "a closed Session keeps its subscription"
     );

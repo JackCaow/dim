@@ -1,11 +1,10 @@
-mod face;
 mod ios_execution;
 pub(crate) use ios_execution::read_configuration;
 mod pending;
 mod recovery;
 
 use crate::{
-    host::{HostFuture, ProviderConnectionResolver, SessionFiles},
+    host::{CancelledFn, HostError, ProviderConnectionResolver, SessionFiles, cancelled_on},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TimelineTree,
 };
@@ -14,7 +13,7 @@ use dim_agent_runtime::{
     SessionScope, StateCell, Timeline,
 };
 use dim_agent_types::*;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -346,7 +345,7 @@ pub struct InputQueue {
     branch: Arc<BranchLifecycle>,
     tasks: TaskTracker,
     resolver: Option<Arc<ProviderConnectionResolver>>,
-    scope: Arc<dim_agent_runtime::SessionScope>,
+    checks: Arc<SubmitChecks>,
 }
 
 struct WithdrawalWaiter<'a> {
@@ -476,28 +475,17 @@ impl InputQueue {
             user: user.clone(),
             mode,
         };
-        let call = self.scope.call(dim_agent_runtime::SessionCall::new(
-            "submitChecksFace",
-            "check",
-            vec![
-                serde_json::to_value(&check)
-                    .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?,
-            ],
-        ));
-        let reply = tokio::select! {
-            biased;
-            _ = self.lifecycle.cancelled() => return Err(AgentError::Closed("InputQueue".into())),
-            reply = call => reply?,
-        };
-        match serde_json::from_value(reply.unwrap_or_default())
-            .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?
-        {
-            SubmitDecision::Block { message } => Err(AgentError::InputBlocked(message)),
-            SubmitDecision::Proceed { blocks, warnings } => {
-                append_blocks(user, blocks);
-                Ok(warnings)
-            }
-        }
+        let answer = self
+            .checks
+            .check(check, cancelled_on(&self.lifecycle))
+            .await
+            .map_err(|error| match error {
+                SubmitCheckError::Blocked { message } => AgentError::InputBlocked(message),
+                SubmitCheckError::Interrupted { message } => AgentError::Cancelled(message),
+                SubmitCheckError::Closed { message } => AgentError::Reloading(message),
+            })?;
+        *user = answer.user;
+        Ok(answer.warnings)
     }
 
     async fn update_outcome(&self, request: InputUpdateRequest) -> Result<InputUpdateOutcome> {
@@ -774,9 +762,9 @@ pub struct InputQueuePlugin {
     queue: Key<InputQueue>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
-    scope: Key<dim_agent_runtime::SessionScope>,
     branch: Key<BranchLifecycle>,
     resolver: Key<ProviderConnectionResolver>,
+    checks: Key<SubmitChecks>,
 }
 impl InputQueuePlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -785,9 +773,9 @@ impl InputQueuePlugin {
             queue: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
-            scope: names.key()?,
             branch: names.key()?,
             resolver: names.key()?,
+            checks: names.key()?,
         })
     }
 }
@@ -799,20 +787,20 @@ impl DynPlugin for InputQueuePlugin {
         vec![
             self.timeline.erase(),
             self.dispatcher.erase(),
-            self.scope.erase(),
             self.branch.erase(),
+            self.checks.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            let scope = ctx.require_at(&self.scope)?;
+            let checks = ctx.require_at(&self.checks)?;
             let queue = Arc::new(InputQueue {
                 state: Mutex::new(QueueState::default()),
                 observable: Arc::new(StateCell::new(InputSnapshot::default())),
                 pending_snapshot: Mutex::new(None),
-                scope,
+                checks,
                 timeline,
                 dispatcher: dispatcher.clone(),
                 answers: Mutex::new(HashMap::new()),
@@ -899,7 +887,7 @@ pub struct SubmitCheckRequest {
     pub mode: InputMode,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SubmitCheckReply {
     Proceed {
@@ -911,111 +899,256 @@ pub enum SubmitCheckReply {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum SubmitDecision {
-    Proceed {
-        blocks: Vec<String>,
-        warnings: Vec<SubmitWarning>,
-    },
-    Block {
-        message: String,
-    },
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitCheckAnswer {
+    pub user: Option<UserInput>,
+    pub warnings: Vec<SubmitWarning>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SubmitCheckError {
+    #[error("{message}")]
+    Blocked { message: String },
+    #[error("{message}")]
+    Interrupted { message: String },
+    #[error("{message}")]
+    Closed { message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SubmitCheckRegistrationError {
+    #[error("submit check {name} is registered already")]
+    Duplicate { name: String },
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("{message}")]
+    Closed { message: String },
 }
 
 #[derive(Clone)]
-pub struct SubmitChecksFace(Arc<SubmitChecks>);
+pub struct CheckCancelled {
+    token: CancellationToken,
+}
 
-#[rutis::service(name = "submitChecksFace")]
-impl SubmitChecksFace {
-    pub async fn check(
-        &self,
-        request: SubmitCheckRequest,
-    ) -> std::result::Result<SubmitDecision, AgentError> {
-        let cancel = CancellationToken::new();
-        let _finish = cancel.clone().drop_guard();
-        self.0
-            .check(&request, &cancel)
-            .await
-            .map_err(|_| AgentError::Cancelled("checks were interrupted".into()))
+impl CheckCancelled {
+    pub fn new(token: CancellationToken) -> Self {
+        Self { token }
+    }
+
+    pub fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+
+    pub async fn cancelled(&self) {
+        self.token.cancelled().await;
     }
 }
 
-pub trait CheckSubmission: Send + Sync + 'static {
-    fn check(
+impl serde::Serialize for CheckCancelled {
+    fn serialize<S: serde::Serializer>(
         &self,
-        request: SubmitCheckRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, SubmitCheckReply>;
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let token = self.token.clone();
+        let dynamic =
+            rutis_bridge::session::Dynamic(rutis_bridge::session::Value::callback(move |_| {
+                let token = token.clone();
+                Ok(rutis_bridge::session::Value::future(async move {
+                    token.cancelled().await;
+                    Ok(rutis_bridge::session::Value::Undefined)
+                }))
+            }));
+        dynamic.serialize(serializer)
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CheckInterrupted;
+type CheckCallback = Arc<
+    dyn Fn(
+            SubmitCheckRequest,
+            CheckCancelled,
+        ) -> BoxFuture<'static, std::result::Result<SubmitCheckReply, HostError>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone, Default)]
 pub struct SubmitChecks {
-    checks: Arc<Registrations<Arc<dyn CheckSubmission>>>,
+    checks: Arc<Registrations<CheckCallback>>,
+    closed: CancellationToken,
 }
+
+impl SubmitChecks {
+    fn with_closing(closed: CancellationToken) -> Self {
+        Self {
+            checks: Arc::default(),
+            closed,
+        }
+    }
+}
+
+#[rutis::service]
 impl SubmitChecks {
     pub fn register(
         &self,
         ctx: &Ctx,
-        name: &str,
-        check: Arc<dyn CheckSubmission>,
-    ) -> std::result::Result<(), Error> {
-        self.checks.register(ctx, name, check).map(|_| ())
+        name: String,
+        check: impl Fn(
+            SubmitCheckRequest,
+            CheckCancelled,
+        ) -> BoxFuture<'static, std::result::Result<SubmitCheckReply, HostError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::result::Result<(), SubmitCheckRegistrationError> {
+        if self.closed.is_cancelled() {
+            return Err(SubmitCheckRegistrationError::Closed {
+                message: "submit checks are closed".into(),
+            });
+        }
+        if name.is_empty() {
+            return Err(SubmitCheckRegistrationError::Invalid {
+                message: "submit check name must not be empty".into(),
+            });
+        }
+        self.checks
+            .register(ctx, name.clone(), Arc::new(check))
+            .map(|_| ())
+            .map_err(|error| match error.kind() {
+                Some(ErrorKind::PluginFailed(_)) => {
+                    SubmitCheckRegistrationError::Duplicate { name }
+                }
+                _ => SubmitCheckRegistrationError::Closed {
+                    message: error.to_string(),
+                },
+            })
     }
 
     pub async fn check(
         &self,
-        request: &SubmitCheckRequest,
-        cancel: &CancellationToken,
-    ) -> std::result::Result<SubmitDecision, CheckInterrupted> {
-        let mut blocks = Vec::new();
-        let mut warnings = Vec::new();
-        for registration in self.checks.all() {
-            if cancel.is_cancelled() {
-                return Err(CheckInterrupted);
-            }
-            match registration
-                .value
-                .check(request.clone(), cancel.clone())
+        request: SubmitCheckRequest,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<SubmitCheckAnswer, SubmitCheckError> {
+        if self.closed.is_cancelled() {
+            return Err(SubmitCheckError::Closed {
+                message: "submit checks are closed".into(),
+            });
+        }
+        let mut wait = cancelled();
+        let already_cancelled =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(wait.as_mut().poll(cx).is_ready()))
+                .await;
+        if already_cancelled {
+            return Err(SubmitCheckError::Interrupted {
+                message: "submit checks were interrupted".into(),
+            });
+        }
+        let cancel = self.closed.child_token();
+        let _finish = cancel.clone().drop_guard();
+        let run = async {
+            let mut blocks = Vec::new();
+            let mut warnings = Vec::new();
+            for registration in self.checks.all() {
+                if self.closed.is_cancelled() {
+                    return Err(SubmitCheckError::Closed {
+                        message: "submit checks are closed".into(),
+                    });
+                }
+                if cancel.is_cancelled() {
+                    return Err(SubmitCheckError::Interrupted {
+                        message: "submit checks were interrupted".into(),
+                    });
+                }
+                match (registration.value)(
+                    request.clone(),
+                    CheckCancelled::new(cancel.child_token()),
+                )
                 .await
-            {
-                Ok(SubmitCheckReply::Proceed {
-                    blocks: added,
-                    warnings: raised,
-                }) => {
-                    for block in added {
-                        if !markup::runtime_context(1, &block) {
-                            tracing::warn!(
-                                check = %registration.name,
-                                "submit check context dropped: it is not a runtime marker element"
-                            );
-                            continue;
+                {
+                    Ok(SubmitCheckReply::Proceed {
+                        blocks: added,
+                        warnings: raised,
+                    }) => {
+                        for block in added {
+                            if !markup::runtime_context(1, &block) {
+                                tracing::warn!(
+                                    check = %registration.name,
+                                    "submit check context dropped: it is not a runtime marker element"
+                                );
+                                continue;
+                            }
+                            blocks.push(block);
                         }
-                        blocks.push(block);
+                        warnings.extend(raised.into_iter().map(|message| SubmitWarning {
+                            check: registration.name.clone(),
+                            message,
+                        }));
                     }
-                    warnings.extend(raised.into_iter().map(|message| SubmitWarning {
-                        check: registration.name.clone(),
-                        message,
-                    }));
+                    Ok(SubmitCheckReply::Block { message }) => {
+                        if self.closed.is_cancelled() {
+                            return Err(SubmitCheckError::Closed {
+                                message: "submit checks are closed".into(),
+                            });
+                        }
+                        if cancel.is_cancelled() {
+                            return Err(SubmitCheckError::Interrupted {
+                                message: "submit checks were interrupted".into(),
+                            });
+                        }
+                        return Err(SubmitCheckError::Blocked { message });
+                    }
+                    Err(_) if self.closed.is_cancelled() => {
+                        return Err(SubmitCheckError::Closed {
+                            message: "submit checks are closed".into(),
+                        });
+                    }
+                    Err(_) if cancel.is_cancelled() => {
+                        return Err(SubmitCheckError::Interrupted {
+                            message: "submit checks were interrupted".into(),
+                        });
+                    }
+                    Err(_) => {}
                 }
-                Ok(SubmitCheckReply::Block { message }) => {
-                    return Ok(SubmitDecision::Block { message });
-                }
-                Err(_) if cancel.is_cancelled() => return Err(CheckInterrupted),
-                Err(_) => {}
             }
+            if self.closed.is_cancelled() {
+                return Err(SubmitCheckError::Closed {
+                    message: "submit checks are closed".into(),
+                });
+            }
+            if cancel.is_cancelled() {
+                return Err(SubmitCheckError::Interrupted {
+                    message: "submit checks were interrupted".into(),
+                });
+            }
+            let mut user = request.user;
+            match request.entry {
+                SubmitEntry::Branch => {
+                    if !blocks.is_empty() {
+                        tracing::warn!(
+                            contexts = blocks.len(),
+                            "submit check contexts dropped: a branch's first input is its prompt"
+                        );
+                    }
+                }
+                SubmitEntry::Submit | SubmitEntry::Steer => place_blocks(&mut user, blocks),
+            }
+            Ok(SubmitCheckAnswer { user, warnings })
+        };
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = &mut wait => {
+                cancel.cancel();
+                run.await
+            }
+            result = &mut run => result,
         }
-        if cancel.is_cancelled() {
-            return Err(CheckInterrupted);
-        }
-        Ok(SubmitDecision::Proceed { blocks, warnings })
     }
 }
 
-pub fn append_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
+fn place_blocks(user: &mut Option<UserInput>, blocks: Vec<String>) {
     let Some(user) = user.as_mut().filter(|user| user.has_operator_content()) else {
         if !blocks.is_empty() {
             tracing::warn!("submit check contexts dropped: the input has no operator content");
@@ -1057,7 +1190,6 @@ struct WithdrawParams {
 }
 
 pub struct InputMethodsPlugin {
-    session: rutis::host::InstanceId,
     tree: Key<TimelineTree>,
     scope: Key<SessionScope>,
     methods: Key<SessionMethods>,
@@ -1067,7 +1199,6 @@ pub struct InputMethodsPlugin {
 impl InputMethodsPlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
         Ok(Self {
-            session: names.instance(dim_agent_runtime::SESSION_GROUP)?,
             tree: names.key()?,
             scope: names.key()?,
             methods: names.key()?,
@@ -1092,16 +1223,8 @@ impl DynPlugin for InputMethodsPlugin {
             let scope = ctx.require_at(&self.scope)?;
             let methods = ctx.require_at(&self.methods)?;
             let files = self.files.as_ref().and_then(|key| ctx.get_at(key));
-            let checks = Arc::new(SubmitChecks::default());
-            ctx.provide_at(self.checks.clone(), checks.clone())?;
-            ctx.provide_at(
-                rutis::host::Key::<SubmitChecksFace>::of().instance(self.session),
-                Arc::new(SubmitChecksFace(checks.clone())),
-            )?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key_in("submitChecks", self.session),
-                checks.clone(),
-            )?;
+            let checks = Arc::new(SubmitChecks::with_closing(ctx.cancellation_token()));
+            ctx.provide_at(self.checks.clone(), checks)?;
             SessionMethods::register_handler(
                 &methods,
                 ctx,
@@ -1296,6 +1419,7 @@ mod tests {
     use std::sync::Mutex;
     use tokio::sync::Notify;
 
+    #[derive(Clone)]
     enum Answer {
         Proceed(Vec<String>),
         ProceedWith {
@@ -1310,68 +1434,59 @@ mod tests {
         },
     }
 
-    struct TestCheck {
-        label: &'static str,
-        log: Arc<Mutex<Vec<&'static str>>>,
-        answer: Answer,
-    }
-    impl CheckSubmission for TestCheck {
-        fn check(
-            &self,
-            _: SubmitCheckRequest,
-            cancel: CancellationToken,
-        ) -> HostFuture<'_, SubmitCheckReply> {
-            self.log.lock().unwrap().push(self.label);
-            match &self.answer {
-                Answer::Proceed(blocks) => {
-                    let blocks = blocks.clone();
-                    Box::pin(async move {
-                        Ok(SubmitCheckReply::Proceed {
-                            blocks,
-                            warnings: Vec::new(),
-                        })
-                    })
-                }
-                Answer::ProceedWith { blocks, warnings } => {
-                    let (blocks, warnings) = (blocks.clone(), warnings.clone());
-                    Box::pin(async move { Ok(SubmitCheckReply::Proceed { blocks, warnings }) })
-                }
-                Answer::Block(message) => {
-                    let message = message.clone();
-                    Box::pin(async move { Ok(SubmitCheckReply::Block { message }) })
-                }
-                Answer::Fail => Box::pin(async move { Err(HostError::failed("the check failed")) }),
-                Answer::Gate { entered, cancelled } => {
-                    let (entered, cancelled) = (entered.clone(), cancelled.clone());
-                    Box::pin(async move {
-                        entered.notify_one();
-                        cancel.cancelled().await;
-                        *cancelled.lock().unwrap() = true;
-                        Err(HostError::failed("cancelled while running"))
-                    })
-                }
-            }
-        }
-    }
-
-    fn request() -> SubmitCheckRequest {
+    fn request(user: Option<UserInput>) -> SubmitCheckRequest {
         SubmitCheckRequest {
             entry: SubmitEntry::Submit,
             branch_id: "main".into(),
-            user: None,
+            user,
             mode: InputMode::Queue,
         }
+    }
+
+    fn operator(text: &str) -> Option<UserInput> {
+        Some(UserInput {
+            content: vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+        })
+    }
+
+    fn placed(text: &str, blocks: &[&str]) -> Option<UserInput> {
+        let mut user = operator(text).expect("operator content");
+        for block in marked(blocks) {
+            user.content.push(ContentBlock::Text { text: block });
+        }
+        Some(user)
     }
 
     fn check(
         log: &Arc<Mutex<Vec<&'static str>>>,
         label: &'static str,
         answer: Answer,
-    ) -> Arc<dyn CheckSubmission> {
-        Arc::new(TestCheck {
-            label,
-            log: log.clone(),
-            answer,
+    ) -> CheckCallback {
+        let log = log.clone();
+        Arc::new(move |_: SubmitCheckRequest, cancel: CheckCancelled| {
+            log.lock().unwrap().push(label);
+            let answer = answer.clone();
+            Box::pin(async move {
+                match answer {
+                    Answer::Proceed(blocks) => Ok(SubmitCheckReply::Proceed {
+                        blocks,
+                        warnings: Vec::new(),
+                    }),
+                    Answer::ProceedWith { blocks, warnings } => {
+                        Ok(SubmitCheckReply::Proceed { blocks, warnings })
+                    }
+                    Answer::Block(message) => Ok(SubmitCheckReply::Block { message }),
+                    Answer::Fail => Err(HostError::failed("the check failed")),
+                    Answer::Gate { entered, cancelled } => {
+                        entered.notify_one();
+                        cancel.cancelled().await;
+                        *cancelled.lock().unwrap() = true;
+                        Err(HostError::failed("cancelled while running"))
+                    }
+                }
+            })
         })
     }
     fn proceed(blocks: &[&str]) -> Answer {
@@ -1395,7 +1510,7 @@ mod tests {
 
     struct ChecksPart {
         checks: Arc<SubmitChecks>,
-        entries: Vec<(&'static str, Arc<dyn CheckSubmission>)>,
+        entries: Vec<(&'static str, CheckCallback)>,
     }
     impl Plugin for ChecksPart {
         type Deps = ();
@@ -1404,7 +1519,11 @@ mod tests {
         }
         async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
             for (name, check) in &self.entries {
-                self.checks.register(ctx, name, check.clone())?;
+                let check = check.clone();
+                self.checks
+                    .register(ctx, (*name).to_owned(), move |request, cancelled| {
+                        check(request, cancelled)
+                    })?;
             }
             Ok(())
         }
@@ -1413,7 +1532,7 @@ mod tests {
     async fn mount(
         root: &Ctx,
         checks: &Arc<SubmitChecks>,
-        entries: Vec<(&'static str, Arc<dyn CheckSubmission>)>,
+        entries: Vec<(&'static str, CheckCallback)>,
     ) -> FiberView {
         let part = root.plugin(ChecksPart {
             checks: checks.clone(),
@@ -1443,8 +1562,13 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Block {
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Err(SubmitCheckError::Blocked {
                 message: "no prompts".into()
             })
         );
@@ -1469,9 +1593,14 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: marked(&["1", "2", "3"]),
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &["1", "2", "3"]),
                 warnings: Vec::new(),
             })
         );
@@ -1501,9 +1630,14 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: marked(&["1"]),
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &["1"]),
                 warnings: vec![
                     SubmitWarning {
                         check: "alpha".into(),
@@ -1542,9 +1676,14 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: marked(&["kept"]),
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &["kept"]),
                 warnings: Vec::new(),
             })
         );
@@ -1567,9 +1706,14 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: marked(&["b"]),
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &["b"]),
                 warnings: Vec::new(),
             })
         );
@@ -1591,10 +1735,12 @@ mod tests {
         .await;
         let cancel = CancellationToken::new();
         cancel.cancel();
-        assert_eq!(
-            checks.check(&request(), &cancel).await,
-            Err(CheckInterrupted)
-        );
+        assert!(matches!(
+            checks
+                .check(request(operator("hi")), cancelled_on(&cancel))
+                .await,
+            Err(SubmitCheckError::Interrupted { .. })
+        ));
         assert!(log.lock().unwrap().is_empty());
         part.shutdown().await.unwrap();
         root.shutdown().await.unwrap();
@@ -1627,14 +1773,21 @@ mod tests {
         let running = tokio::spawn({
             let checks = checks.clone();
             let cancel = cancel.clone();
-            async move { checks.check(&request(), &cancel).await }
+            async move {
+                checks
+                    .check(request(operator("hi")), cancelled_on(&cancel))
+                    .await
+            }
         });
         entered.notified().await;
         cancel.cancel();
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), running)
             .await
             .expect("the interrupted call did not return");
-        assert_eq!(outcome.unwrap(), Err(CheckInterrupted));
+        assert!(matches!(
+            outcome.unwrap(),
+            Err(SubmitCheckError::Interrupted { .. })
+        ));
         assert!(
             *cancelled.lock().unwrap(),
             "the check did not see its token cancelled"
@@ -1647,7 +1800,7 @@ mod tests {
     async fn a_second_check_under_a_name_fails_until_its_part_unloads() {
         struct DuplicatePart {
             checks: Arc<SubmitChecks>,
-            second: Arc<Mutex<Option<bool>>>,
+            second: Arc<Mutex<Option<SubmitCheckRegistrationError>>>,
         }
         impl Plugin for DuplicatePart {
             type Deps = ();
@@ -1655,14 +1808,18 @@ mod tests {
                 "DuplicateChecks"
             }
             async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
-                let check: Arc<dyn CheckSubmission> = Arc::new(TestCheck {
-                    label: "dup",
-                    log: Arc::new(Mutex::new(Vec::new())),
-                    answer: proceed(&[]),
-                });
-                self.checks.register(ctx, "dup", check.clone())?;
-                *self.second.lock().unwrap() =
-                    Some(self.checks.register(ctx, "dup", check).is_err());
+                let first = check(&Arc::new(Mutex::new(Vec::new())), "dup", proceed(&[]));
+                let second = first.clone();
+                self.checks
+                    .register(ctx, "dup".to_owned(), move |request, cancelled| {
+                        first(request, cancelled)
+                    })?;
+                *self.second.lock().unwrap() = self
+                    .checks
+                    .register(ctx, "dup".to_owned(), move |request, cancelled| {
+                        second(request, cancelled)
+                    })
+                    .err();
                 Ok(())
             }
         }
@@ -1676,7 +1833,7 @@ mod tests {
         (&part).await.unwrap();
         assert_eq!(
             *second.lock().unwrap(),
-            Some(true),
+            Some(SubmitCheckRegistrationError::Duplicate { name: "dup".into() }),
             "a second duplicate name registered"
         );
         part.shutdown().await.unwrap();
@@ -1689,9 +1846,14 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: Vec::new(),
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &[]),
                 warnings: Vec::new(),
             })
         );
@@ -1715,16 +1877,26 @@ mod tests {
         )
         .await;
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Block {
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Err(SubmitCheckError::Blocked {
                 message: "no prompts".into()
             })
         );
         part.shutdown().await.unwrap();
         assert_eq!(
-            checks.check(&request(), &CancellationToken::new()).await,
-            Ok(SubmitDecision::Proceed {
-                blocks: Vec::new(),
+            checks
+                .check(
+                    request(operator("hi")),
+                    cancelled_on(&CancellationToken::new())
+                )
+                .await,
+            Ok(SubmitCheckAnswer {
+                user: placed("hi", &[]),
                 warnings: Vec::new(),
             })
         );

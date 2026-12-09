@@ -5714,7 +5714,9 @@ impl DynPlugin for SchemaPlugin {
                 emitter: Some((ctx.clone(), self.session)),
             });
             ctx.provide_at(self.key.clone(), source.clone())?;
-            tools.register_source(ctx, "schema", source)?;
+            dim_agent_capabilities::tool_registry::ToolRegistry::register_source(
+                &tools, ctx, "schema", source,
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -6136,6 +6138,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
                 mode: Some(InputMode::Queue),
                 web_search: Some(true),
                 submission_id: None,
+                ios_execution_policy: None,
                 handover: None,
             })
             .into(),
@@ -6260,6 +6263,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
                 mode: Some(InputMode::Queue),
                 web_search: None,
                 submission_id: None,
+                ios_execution_policy: None,
                 handover: None,
             })
             .into(),

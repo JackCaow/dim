@@ -4,7 +4,10 @@ use crate::{
     approval::{AdmitError, AdmitRequest, Approval},
     host::*,
     tool_binding::ToolBinding,
-    tool_registry::{ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution},
+    tool_registry::{
+        AdoptionId, ReleaseClaims, ResolveWrite, RunCall, ToolCallPublication, ToolConcurrency,
+        ToolError, ToolRegistry,
+    },
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison,
@@ -49,6 +52,7 @@ pub struct ToolExecutor {
     tasks: TaskTracker,
     errors: Mutex<Vec<AgentError>>,
     binding: Arc<ToolBinding>,
+    registry: Arc<ToolRegistry>,
     approval: Arc<Approval>,
     timeline: Arc<Timeline>,
 }
@@ -164,6 +168,7 @@ async fn run_child(
         async {
             let admitted = match admit(
                 &executor.binding,
+                &executor.registry,
                 &executor.approval,
                 call.clone(),
                 &context,
@@ -180,7 +185,14 @@ async fn run_child(
             };
             let publication = ToolCallPublication::default();
             publication.assign(&executor.timeline, batch.sequence);
-            run(admitted, context.clone(), cancel, Some(publication)).await
+            run(
+                &executor.registry,
+                admitted,
+                context.clone(),
+                cancel,
+                Some(publication),
+            )
+            .await
         },
     ))
     .catch_unwind()
@@ -271,6 +283,7 @@ pub struct ToolExecutorPlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     binding: Key<ToolBinding>,
+    registry: Key<ToolRegistry>,
     approval: Key<Approval>,
     lifecycle: Key<BranchLifecycle>,
 }
@@ -282,6 +295,7 @@ impl ToolExecutorPlugin {
             timeline: names.key()?,
             dispatcher: names.key()?,
             binding: names.key()?,
+            registry: names.key()?,
             approval: names.key()?,
             lifecycle: names.key()?,
         })
@@ -297,6 +311,7 @@ impl DynPlugin for ToolExecutorPlugin {
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.binding.erase(),
+            self.registry.erase(),
             self.approval.erase(),
         ]
     }
@@ -305,6 +320,7 @@ impl DynPlugin for ToolExecutorPlugin {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let binding = ctx.require_at(&self.binding)?;
+            let registry = ctx.require_at(&self.registry)?;
             let approval = ctx.require_at(&self.approval)?;
             let branch = ctx.require_at(&self.lifecycle)?;
             let emit_progress = self.emit_progress;
@@ -313,6 +329,7 @@ impl DynPlugin for ToolExecutorPlugin {
                 tasks: TaskTracker::new(),
                 errors: Mutex::new(Vec::new()),
                 binding: binding.clone(),
+                registry: registry.clone(),
                 approval: approval.clone(),
                 timeline: timeline.clone(),
             });
@@ -360,6 +377,7 @@ impl DynPlugin for ToolExecutorPlugin {
                     let lifecycle = lifecycle.clone();
                     let branch = branch.clone();
                     let binding = binding.clone();
+                    let registry = registry.clone();
                     let approval = approval.clone();
                     let lifecycle = lifecycle.clone();
                     Box::pin(async move {
@@ -429,11 +447,21 @@ impl DynPlugin for ToolExecutorPlugin {
                         let timeline = timeline.clone();
                         let faults = faults.clone();
                         let binding = binding.clone();
+                        let registry = registry.clone();
                         let approval = approval.clone();
                         let _lifecycle = lifecycle.clone();
                         owner.tasks.spawn(async move {
                             let outcome = AssertUnwindSafe(async {
                                 if cancel.is_cancelled() {
+                                    registry.release_claims(ReleaseClaims {
+                                        branch_id: branch.identity().branch_id,
+                                        request_id: batch.request_id.clone(),
+                                        call_ids: batch
+                                            .calls
+                                            .iter()
+                                            .map(|call| call.id.clone())
+                                            .collect(),
+                                    });
                                     let results = batch.calls.iter().map(|call| (ToolCallResult {
                                         call_id: call.id.clone(),
                                         result: ToolResult::error("Tool cancelled before execution"),
@@ -441,16 +469,20 @@ impl DynPlugin for ToolExecutorPlugin {
                                     return Ok((results, Vec::new()));
                                 }
                                 let count = batch.calls.len();
+                                let adoption = binding.adoption(&batch.request_id).ok();
                                 let classes = batch.calls.iter().map(|call| {
-                                    binding
-                                        .handler(&batch.request_id, &call.name)
-                                        .map(|tool| tool.handler.concurrency(call))
+                                    adoption
+                                        .as_ref()
+                                        .and_then(|adoption| {
+                                            registry.ordering(adoption.clone(), call.clone()).ok()
+                                        })
                                         .unwrap_or(ToolConcurrency::Exclusive)
                                 });
                                 let (turn, segment_of, mut waiters) = Turn::new(classes, count);
                                 let calls = batch.calls.iter().cloned().enumerate().map(
                                     |(index, call)| {
                                     let binding = binding.clone();
+                                    let registry = registry.clone();
                                     let approval = approval.clone();
                                     let timeline = timeline.clone();
                                     let cancel = cancel.clone();
@@ -469,6 +501,12 @@ impl DynPlugin for ToolExecutorPlugin {
                                     };
                                     async move {
                                         let _settled = Settled { turn, segment };
+                                        let mut claim_guard = ClaimGuard::new(
+                                            &registry,
+                                            &context.branch_id,
+                                            &context.request_id,
+                                            &call.id,
+                                        );
                                         if cancel.is_cancelled() {
                                             return (
                                                 index,
@@ -509,6 +547,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                         } else {
                                             let admitted = AssertUnwindSafe(admit(
                                                 &binding,
+                                                &registry,
                                                 &approval,
                                                 call.clone(),
                                                 &context,
@@ -536,7 +575,9 @@ impl DynPlugin for ToolExecutorPlugin {
                                                         if !ready {
                                                             (ToolResult::error("Tool cancelled before execution"), "interrupted")
                                                         } else {
+                                                            claim_guard.disarm();
                                                             let outcome = AssertUnwindSafe(run(
+                                                                &registry,
                                                                 admitted,
                                                                 context.clone(),
                                                                 cancel.clone(),
@@ -549,7 +590,9 @@ impl DynPlugin for ToolExecutorPlugin {
                                                             (call.0, call.1)
                                                         }
                                                     } else {
+                                                        claim_guard.disarm();
                                                         let outcome = AssertUnwindSafe(run(
+                                                            &registry,
                                                             admitted,
                                                             context.clone(),
                                                             cancel.clone(),
@@ -724,9 +767,44 @@ impl DynPlugin for ToolExecutorPlugin {
     }
 }
 
+struct ClaimGuard<'a> {
+    registry: &'a ToolRegistry,
+    branch_id: String,
+    request_id: String,
+    call_id: String,
+    armed: bool,
+}
+
+impl<'a> ClaimGuard<'a> {
+    fn new(registry: &'a ToolRegistry, branch_id: &str, request_id: &str, call_id: &str) -> Self {
+        Self {
+            registry,
+            branch_id: branch_id.to_owned(),
+            request_id: request_id.to_owned(),
+            call_id: call_id.to_owned(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ClaimGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.release_claims(ReleaseClaims {
+                branch_id: self.branch_id.clone(),
+                request_id: self.request_id.clone(),
+                call_ids: vec![self.call_id.clone()],
+            });
+        }
+    }
+}
+
 struct Admitted {
-    tool: Arc<ToolContribution>,
-    claim: Option<Box<dyn ToolClaim>>,
+    adoption: AdoptionId,
     call: ToolCall,
 }
 
@@ -742,6 +820,7 @@ impl From<HostError> for AdmissionFailure {
 
 async fn admit(
     binding: &ToolBinding,
+    registry: &ToolRegistry,
     approval: &Approval,
     call: ToolCall,
     context: &ToolExecutionContext,
@@ -758,16 +837,22 @@ async fn admit(
                 AdmissionFailure::Unoffered(message)
             }
         })?;
-    let tool = match binding.handler(&context.request_id, &call.name) {
-        Ok(tool) => tool,
-        Err(message) => return Err(AdmissionFailure::Failed(HostError::failed(message))),
-    };
-    let claim = binding.take_claim(&context.request_id, &call.id);
-    let risk = tool.handler.risk(&call).or(tool.definition.risk.as_deref());
-    let mcp_origin = tool.handler.mcp_origin();
-    let mcp_owner = tool.handler.mcp_owner();
-    let call = if risk == Some("write_filesystem") {
-        tool.handler.resolve_write(call, cancel.clone()).await?
+    let adoption = binding
+        .adoption(&context.request_id)
+        .map_err(|message| AdmissionFailure::Failed(HostError::failed(message)))?;
+    let info = ToolRegistry::admission_info(registry, &adoption, &call)
+        .map_err(|error| AdmissionFailure::Failed(error.into_host_error()))?;
+    let call = if info.risk.as_deref() == Some("write_filesystem") {
+        registry
+            .resolve_write(
+                ResolveWrite {
+                    adoption: adoption.clone(),
+                    call,
+                },
+                cancelled_on(&cancel),
+            )
+            .await
+            .map_err(ToolError::into_host_error)?
     } else {
         call
     };
@@ -784,10 +869,10 @@ async fn admit(
                     request_id: context.request_id.clone(),
                     call_id: call.id.clone(),
                 },
-                risk,
+                info.risk.as_deref(),
             ),
-            mcp_origin,
-            mcp_owner,
+            info.mcp_origin,
+            info.mcp_owner,
             pinned_legacy,
             &cancel,
         )
@@ -799,25 +884,29 @@ async fn admit(
                 HostError::classified(HostErrorKind::OwnerClosed, CAPABILITY_RELOADING)
             }
         })?;
-    Ok(Admitted { tool, claim, call })
+    Ok(Admitted { adoption, call })
 }
 
 async fn run(
+    registry: &ToolRegistry,
     admitted: Admitted,
     context: ToolExecutionContext,
     cancel: CancellationToken,
     publication: Option<ToolCallPublication>,
 ) -> Result<ToolResult, HostError> {
-    match admitted.claim {
-        Some(claim) => claim.dispatch(admitted.call, context, cancel).await,
-        None => {
-            admitted
-                .tool
-                .handler
-                .execute_in_batch(admitted.call, context, cancel, publication)
-                .await
+    let request = RunCall {
+        adoption: admitted.adoption,
+        call: admitted.call,
+        caller: context,
+    };
+    let cancelled = cancelled_on(&cancel);
+    match publication {
+        Some(publication) => {
+            ToolRegistry::run_in_batch(registry, request, cancelled, Some(publication)).await
         }
+        None => registry.run(request, cancelled).await,
     }
+    .map_err(ToolError::into_host_error)
 }
 
 struct Turn {

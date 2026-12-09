@@ -78,9 +78,12 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<timeline_tree::TimelineTree>(catalog, session);
     catalog.register_shared_instance("timelineTree", SESSION_GROUP);
     register::<tool_registry::ToolRegistry>(catalog, session);
+    catalog.register_shared_instance("toolRegistry", SESSION_GROUP);
+    register::<tool_registry::ToolSourcesView>(catalog, session);
     catalog.register_shared_instance("toolSourcesView", SESSION_GROUP);
     register::<history::HistoryRenderer>(catalog, session);
     register::<prompt_guide::GuideEntries>(catalog, session);
+    catalog.register_shared_instance("guideEntries", SESSION_GROUP);
     register::<prompt_sources::PromptSources>(catalog, session);
     catalog.register_shared_instance("promptSources", SESSION_GROUP);
     register::<prompt_sources::SessionLanguage>(catalog, session);
@@ -100,7 +103,6 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<hooks::HookSourcesHost>(catalog, session);
     register::<hooks::HooksRuntime>(catalog, session);
     register::<input_queue::SubmitChecks>(catalog, session);
-    catalog.register_shared_instance("submitChecksFace", SESSION_GROUP);
     catalog.register_shared_instance("submitChecks", SESSION_GROUP);
     register::<session_grants::SessionGrantsHost>(catalog, session);
     register::<file_access::FileAccessFacts>(catalog, session);
@@ -170,6 +172,7 @@ impl PublicService for wait::Wait {}
 impl PublicService for skills::SkillsBranch {}
 impl PublicService for skills::SkillsCatalog {}
 impl PublicService for prompt::Prompt {}
+impl PublicService for prompt_guide::GuideEntries {}
 impl PublicService for prompt_sources::PromptSources {}
 impl PublicService for prompt_sources::SessionLanguage {}
 impl PublicService for tool_registry::ToolSourcesView {}

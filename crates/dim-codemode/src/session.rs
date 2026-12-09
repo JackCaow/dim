@@ -57,7 +57,8 @@ impl DynPlugin for CodeModeSessionPlugin {
         Box::pin(async move {
             let tools = ctx.require_at(&self.tools)?;
             let identity = ctx.require_at(&self.identity)?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: codemode_definition(),

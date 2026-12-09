@@ -417,7 +417,7 @@ impl DynPlugin for BindingPlugin {
             })?;
             let prefix = format!("temporary_mcp_{}", self.id.simple());
             let sets = Arc::new(Mutex::new(Vec::new()));
-            registry.register_source(ctx, &prefix, Arc::new(Tools(sets.clone())))?;
+            ToolRegistry::register_source(&registry, ctx, &prefix, Arc::new(Tools(sets.clone())))?;
             let mut connections = Vec::new();
             for (name, configuration) in &self.servers {
                 let id = format!("temporary:{}:{name}", self.id);
@@ -512,7 +512,7 @@ impl DynPlugin for BindingPlugin {
                             ctx.emit(changed).map_err(|_| failed())?;
                             previous = Some(lists);
                         }
-                        snapshotter.snapshot();
+                        let _ = snapshotter.declarations();
                         ready.send_replace(Some(Ok(())));
                         tokio::select! {
                             () = stop.cancelled()=>return Ok(()),

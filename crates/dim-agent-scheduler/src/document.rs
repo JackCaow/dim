@@ -140,6 +140,21 @@ fn default_branch_id() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobView {
+    pub id: String,
+    pub name: String,
+    pub schedule: Schedule,
+    pub prompt: String,
+    pub target: Option<Target>,
+    pub disabled_reason: Option<DisabledReason>,
+    pub enabled: bool,
+    pub enabled_at: Option<String>,
+    pub revision: u64,
+    pub created_by: Origin,
+    pub schedule_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Job {
     pub id: String,
@@ -370,20 +385,20 @@ impl Job {
         self.schedule.validate()
     }
 
-    pub fn reported(&self) -> serde_json::Value {
-        serde_json::json!({
-            "id": self.id,
-            "name": self.name,
-            "schedule": self.schedule,
-            "prompt": self.prompt,
-            "target": self.effective_target(),
-            "disabled_reason": self.disabled_reason,
-            "enabled": self.enabled,
-            "enabled_at": self.enabled_at,
-            "revision": self.revision,
-            "created_by": self.created_by,
-            "schedule_text": self.schedule.canonical_text(),
-        })
+    pub fn reported(&self) -> JobView {
+        JobView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            schedule: self.schedule.clone(),
+            prompt: self.prompt.clone(),
+            target: self.effective_target(),
+            disabled_reason: self.disabled_reason.clone(),
+            enabled: self.enabled,
+            enabled_at: self.enabled_at.clone(),
+            revision: self.revision,
+            created_by: self.created_by.clone(),
+            schedule_text: self.schedule.canonical_text(),
+        }
     }
 
     pub fn latest_window(&self, now: Timestamp) -> Result<Option<Timestamp>, String> {

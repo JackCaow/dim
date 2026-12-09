@@ -356,7 +356,8 @@ impl DynPlugin for MarkerTool {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            registry.register(
+            ToolRegistry::register_contribution(
+                &registry,
                 ctx,
                 ToolContribution {
                     definition: dim_agent_capabilities::tool_registry::definition(
@@ -403,7 +404,8 @@ impl DynPlugin for RegisteredTool {
                 serde_json::json!({"type": "object"}),
             );
             definition.risk = Some("execute_process".into());
-            registry.register(
+            ToolRegistry::register_contribution(
+                &registry,
                 ctx,
                 ToolContribution {
                     definition,
@@ -464,7 +466,7 @@ impl DynPlugin for ServedSource {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            registry.register_source(ctx, "served", Arc::new(Served))?;
+            ToolRegistry::register_source(&registry, ctx, "served", Arc::new(Served))?;
             Ok(Effect::Done)
         })
     }
@@ -538,7 +540,8 @@ impl DynPlugin for SquatterTool {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            registry.register(
+            ToolRegistry::register_contribution(
+                &registry,
                 ctx,
                 ToolContribution {
                     definition: dim_agent_capabilities::tool_registry::definition(
@@ -670,7 +673,8 @@ impl DynPlugin for CodeModeChildTool {
                 serde_json::json!({"type": "object"}),
             );
             definition.risk = Some("session".into());
-            registry.register(
+            ToolRegistry::register_contribution(
+                &registry,
                 ctx,
                 ToolContribution {
                     definition,
@@ -1074,7 +1078,8 @@ impl Env {
             .clone()
             .expect("the registry probe");
         let tools: Vec<ToolDefinition> = registry
-            .definitions()
+            .declarations()
+            .tools
             .into_iter()
             .filter(|tool| names.contains(&tool.name.as_str()))
             .collect();
@@ -3235,37 +3240,34 @@ async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reloaded_entry_serves_the_current_check_table() {
+    use dim_agent_capabilities::{
+        host::cancelled_on,
+        input_queue::{SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry},
+    };
     let env = Env::new().await;
     let session = env.session().await;
     let (old, release) = held_input(&env, &session).await;
     env.sources.set(document(serde_json::json!({
         "UserPromptSubmit": [command(serde_json::json!({"type": "command", "command": "exit 2"}))],
     })));
-    let scope = env
-        .agent
-        .routed_session(session.id())
-        .expect("the Session is loaded")
-        .scope()
-        .clone();
-    let request = serde_json::json!({"entry": "steer", "branchId": "main",
-        "user": {"content": [{"type": "text", "text": "checked replacement"}]},
-        "mode": "steer"});
-    let decision = |request: serde_json::Value| {
-        let scope = scope.clone();
-        async move {
-            scope
-                .call(SessionCall::new("submitChecksFace", "check", vec![request]))
-                .await
-        }
+    let request = SubmitCheckRequest {
+        entry: SubmitEntry::Steer,
+        branch_id: "main".into(),
+        user: Some(UserInput {
+            content: vec![ContentBlock::Text {
+                text: "checked replacement".into(),
+            }],
+        }),
+        mode: InputMode::Steer,
     };
-    let blocked = |reply: &Option<serde_json::Value>| {
-        reply
-            .as_ref()
-            .is_some_and(|decision| decision["kind"] == "block")
-    };
-    let before = decision(request.clone()).await.expect("the check runs");
+    let old_checks = session
+        .session_service::<SubmitChecks>()
+        .expect("the Session provides submitChecks");
+    let before = old_checks
+        .check(request.clone(), cancelled_on(&CancellationToken::new()))
+        .await;
     assert!(
-        blocked(&before),
+        matches!(before, Err(SubmitCheckError::Blocked { .. })),
         "the check blocks before the reload: {before:?}"
     );
 
@@ -3297,12 +3299,22 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
         .await
         .expect("the part restarts");
 
+    let stale = old_checks
+        .check(request.clone(), cancelled_on(&CancellationToken::new()))
+        .await;
+    assert!(
+        matches!(stale, Err(SubmitCheckError::Closed { .. })),
+        "an unloaded generation's handle refuses checks: {stale:?}"
+    );
+
     let deadline = Instant::now() + Duration::from_secs(10);
     let after = loop {
-        if let Ok(Some(decision)) = decision(request.clone()).await
-            && blocked(&Some(decision.clone()))
+        if let Ok(current) = session.session_service::<SubmitChecks>()
+            && let Err(SubmitCheckError::Blocked { message }) = current
+                .check(request.clone(), cancelled_on(&CancellationToken::new()))
+                .await
         {
-            break decision;
+            break message;
         }
         assert!(
             Instant::now() < deadline,
@@ -3310,7 +3322,7 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert!(blocked(&Some(after.clone())), "{after:?}");
+    assert!(!after.is_empty(), "blocked reply carries a reason");
     let after_generation = env
         .agent
         .root()

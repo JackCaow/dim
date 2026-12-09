@@ -265,7 +265,8 @@ impl DynPlugin for WebSessionPlugin {
                 Ok(())
             })?;
             let runner = state.clone();
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: definition(
@@ -305,7 +306,7 @@ impl DynPlugin for WebSessionPlugin {
                 };
             let source = SearchSource::new(state.clone(), needed);
             source.set_available(available);
-            tools.register_source(ctx, SOURCE, source.clone())?;
+            ToolRegistry::register_source(&tools, ctx, SOURCE, source.clone())?;
             let task_cancel = cancel;
             let task_ctx = ctx.clone();
             let session = self.session;

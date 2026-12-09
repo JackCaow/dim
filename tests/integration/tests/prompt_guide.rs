@@ -1963,7 +1963,8 @@ impl DynPlugin for GuideToolProbe {
                     text: PROBE_ENTRY.into(),
                 },
             )?;
-            tools.register_source(
+            ToolRegistry::register_source(
+                &tools,
                 ctx,
                 "probe",
                 Arc::new(ProbeSource {

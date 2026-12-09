@@ -1493,3 +1493,195 @@ async fn a_tool_reply_carries_the_prompt_of_the_calling_branch_only() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+async fn next_loop_notice(client: &mut Client, session_id: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let dim_client::Message::Notice { method, params } = client.next().await.unwrap()
+                && method == "session.notice"
+                && params["sessionId"] == session_id
+                && params["source"] == "Scheduler"
+                && params["kind"] == "loop"
+            {
+                break params["data"].clone();
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a Scheduler loop notice")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_state_changes_emit_scheduler_session_notices() {
+    let home = home();
+    let model = Arc::new(Script::default());
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path(), &["loop"], true).await;
+    client
+        .rpc("session.attach", json!({"sessionId": session}))
+        .await
+        .unwrap();
+
+    model.push(vec![ToolCall {
+        id: "call-start".into(),
+        name: "loop".into(),
+        input: json!({"action": "start", "delay_seconds": 600, "prompt": "check the deploy"})
+            .as_object()
+            .cloned()
+            .unwrap(),
+    }]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "start the loop"}),
+        )
+        .await
+        .unwrap();
+    let started = next_loop_notice(&mut client, &session).await;
+    let loop_id = started["loopId"].as_str().unwrap().to_owned();
+    assert_eq!(started["branchId"], json!("main"), "{started}");
+    assert_eq!(started["state"], json!("running"), "{started}");
+    assert_eq!(started["round"], json!(1), "{started}");
+    let first_due = started["nextAt"]
+        .as_str()
+        .expect("start notice carries nextAt")
+        .parse::<jiff::Timestamp>()
+        .unwrap();
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+
+    model.push(vec![ToolCall {
+        id: "call-next".into(),
+        name: "loop".into(),
+        input: json!({"action": "next", "delay_seconds": 120})
+            .as_object()
+            .cloned()
+            .unwrap(),
+    }]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "run it sooner"}),
+        )
+        .await
+        .unwrap();
+    let updated = next_loop_notice(&mut client, &session).await;
+    assert_eq!(updated["branchId"], json!("main"), "{updated}");
+    assert_eq!(updated["loopId"], json!(loop_id), "{updated}");
+    assert_eq!(updated["state"], json!("running"), "{updated}");
+    assert_eq!(updated["round"], json!(1), "{updated}");
+    let updated_due = updated["nextAt"]
+        .as_str()
+        .expect("next notice carries nextAt")
+        .parse::<jiff::Timestamp>()
+        .unwrap();
+    assert!(
+        updated_due < first_due,
+        "next notice moves nextAt earlier: {updated}"
+    );
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+
+    let clock = dim_agent_scheduler::testing::clock(home.path());
+    clock.advance_to(updated_due);
+    dim_agent_scheduler::testing::step(home.path(), 1).await;
+    let delivered = next_loop_notice(&mut client, &session).await;
+    assert_eq!(
+        delivered,
+        json!({
+            "branchId": "main",
+            "loopId": loop_id,
+            "state": "waiting",
+            "round": 2,
+            "nextAt": Value::Null,
+        })
+    );
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+
+    client
+        .rpc(
+            "session.loop.stop",
+            json!({"sessionId": session, "loopId": loop_id}),
+        )
+        .await
+        .unwrap();
+    let stopped = next_loop_notice(&mut client, &session).await;
+    assert_eq!(
+        stopped,
+        json!({
+            "branchId": "main",
+            "loopId": loop_id,
+            "state": "stopped",
+            "round": 2,
+            "nextAt": Value::Null,
+        })
+    );
+
+    model.push(vec![ToolCall {
+        id: "call-expire".into(),
+        name: "loop".into(),
+        input: json!({"action": "start", "delay_seconds": 600, "prompt": "expire check"})
+            .as_object()
+            .cloned()
+            .unwrap(),
+    }]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "start expiring loop"}),
+        )
+        .await
+        .unwrap();
+    let expiring = next_loop_notice(&mut client, &session).await;
+    let expiring_id = expiring["loopId"].as_str().unwrap().to_owned();
+    assert_eq!(expiring["state"], json!("running"), "{expiring}");
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+    let expires_at = stored_loops(home.path())
+        .into_iter()
+        .find(|record| record["loop_id"] == json!(expiring_id))
+        .expect("expiring loop is persisted")["expires_at"]
+        .as_str()
+        .unwrap()
+        .parse::<jiff::Timestamp>()
+        .unwrap();
+    clock.advance_to(expires_at);
+    dim_agent_scheduler::testing::step(home.path(), 1).await;
+    let expired = next_loop_notice(&mut client, &session).await;
+    assert_eq!(
+        expired,
+        json!({
+            "branchId": "main",
+            "loopId": expiring_id,
+            "state": "expired",
+            "round": 1,
+            "nextAt": Value::Null,
+        })
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

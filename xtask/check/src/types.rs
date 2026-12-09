@@ -824,6 +824,14 @@ fn declarations(root: &Path) -> Result<String> {
             "string",
         )
         .declared(
+            "dim_agent_capabilities::input_queue::CheckCancelled",
+            "() => Promise<void>",
+        )
+        .declared(
+            "dim_agent_capabilities::tool_registry::ToolCancelled",
+            "Promise<void>",
+        )
+        .declared(
             "dim_agent_types::RecoverySnapshot",
             "import('./plugin.js').TimelineRecoverySnapshot",
         )

@@ -2981,7 +2981,8 @@ impl DynPlugin for RotationServed {
     ) -> Pin<Box<dyn Future<Output = rutis::Result<Effect>> + Send + 'a>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            registry.register_source(
+            dim_agent_capabilities::tool_registry::ToolRegistry::register_source(
+                &registry,
                 ctx,
                 "served",
                 Arc::new(MutableServed {
@@ -3007,7 +3008,7 @@ impl ModelDriver for RotatingModel {
     ) -> HostFuture<'_, ModelStream> {
         self.rotated.store(true, Ordering::SeqCst);
         if let Some(registry) = self.registry.lock().unwrap().as_ref() {
-            registry.definitions();
+            let _ = registry.declarations();
         }
         dim_agent_capabilities::adapters::EchoModel.invoke(request, connection, cancel)
     }

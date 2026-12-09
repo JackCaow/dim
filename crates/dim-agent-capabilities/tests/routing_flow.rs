@@ -537,7 +537,7 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
     let session = rig.open().await;
     let scope = rig.scope(&session);
 
-    for service in ["sessionMethods", "toolRegistry", "guideEntries"] {
+    for service in ["sessionMethods", "submitChecks"] {
         assert_eq!(
             scope
                 .call(SessionCall::new(service, "register", vec![]))
@@ -549,6 +549,69 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
             "{service} is a registration point"
         );
     }
+    for (service, method) in [
+        ("guideEntries", "register"),
+        ("guideEntries", "observe"),
+        ("toolSourcesView", "observe"),
+        ("toolRegistry", "register"),
+        ("toolRegistry", "adopt"),
+        ("toolRegistry", "claim"),
+        ("toolRegistry", "resolveWrite"),
+        ("toolRegistry", "run"),
+    ] {
+        assert_eq!(
+            scope
+                .call(SessionCall::new(service, method, vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: service.into(),
+                method: method.into(),
+            },
+            "{service}.{method} is lifecycle-bound and not routed"
+        );
+    }
+    let composed = scope
+        .call(SessionCall::new(
+            "guideEntries",
+            "compose",
+            vec![serde_json::json!({"branch": "main"})],
+        ))
+        .await
+        .expect("guideEntries.compose is routable")
+        .expect("compose returns the system prompt");
+    assert!(
+        composed
+            .as_str()
+            .is_some_and(|text| text.contains("dim-state"))
+    );
+    assert!(
+        scope
+            .call(SessionCall::new("toolSourcesView", "get", vec![]))
+            .await
+            .expect("toolSourcesView.get is routable")
+            .is_some()
+    );
+    let declarations = scope
+        .call(SessionCall::new("toolRegistry", "declarations", vec![]))
+        .await
+        .expect("toolRegistry.declarations is routable")
+        .expect("declarations reply");
+    assert!(declarations.get("tools").is_some());
+    assert_eq!(
+        scope
+            .call(SessionCall::new("toolRegistry", "mode", vec![]))
+            .await
+            .expect("toolRegistry.mode is routable"),
+        Some(serde_json::json!("normal"))
+    );
+    assert_eq!(
+        scope
+            .call(SessionCall::new("toolRegistry", "effectiveMode", vec![]))
+            .await
+            .expect("toolRegistry.effectiveMode is routable"),
+        Some(serde_json::json!("normal"))
+    );
     for service in ["sessionLifecycle", "branchLifecycle"] {
         assert_eq!(
             scope
@@ -633,11 +696,7 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
         },
         "the Session's own scope is not one of the faces it resolves"
     );
-    for (service, group) in [
-        ("sessionMethods", "session"),
-        ("toolRegistry", "session"),
-        ("guideEntries", "session"),
-    ] {
+    for (service, group) in [("sessionMethods", "session"), ("submitChecks", "session")] {
         assert_eq!(
             scope
                 .call(SessionCall::new(service, "register", vec![]))

@@ -498,7 +498,7 @@ impl DynPlugin for McpSessionPlugin {
                 Ok(())
             })?;
             ctx.provide_at(self.mcp.clone(), owner.clone())?;
-            tools.register_source(ctx, "mcp", Arc::new(Sources(owner.clone())))?;
+            ToolRegistry::register_source(&tools, ctx, "mcp", Arc::new(Sources(owner.clone())))?;
             let workers = tasks.clone();
             tasks.spawn(async move {
                 tokio::select! {

@@ -31,7 +31,7 @@ pub(crate) fn live(session: &Session, branch: &str) -> Option<Arc<ToolIdentities
         ));
     }
     let registry = session.session_service::<ToolRegistry>().ok()?;
-    Some(Arc::new(from_definitions(&registry.definitions())))
+    Some(Arc::new(from_definitions(&registry.declarations().tools)))
 }
 
 pub(crate) fn identity(

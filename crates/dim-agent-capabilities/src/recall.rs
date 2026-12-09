@@ -65,7 +65,8 @@ impl DynPlugin for RecallPlugin {
         Box::pin(async move {
             let tree = ctx.require_at(&self.tree)?;
             let tools = ctx.require_at(&self.tools)?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: recall_definition(),

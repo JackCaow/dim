@@ -202,6 +202,12 @@ async fn jobs_are_saved_with_revisions_toggled_and_deleted_through_the_namespace
         format!("{missing}").contains("schedule_not_found"),
         "{missing}"
     );
+    let watch = client.rpc("schedule.watch", json!({})).await.unwrap_err();
+    assert_eq!(
+        dim_client::app_error(&watch),
+        Some("unknown_method"),
+        "{watch}"
+    );
 
     drop(client);
     server.shutdown();

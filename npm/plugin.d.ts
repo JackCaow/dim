@@ -359,6 +359,13 @@ export type {
   McpErrorThrown,
   CodeModeLine, RunProgram, CodeModeError, CodeModeErrorThrown,
   CodeModeSlots, CodeModeSlotsError, CodeModeSlotsErrorThrown,
+  SubmitCheckAnswer, SubmitCheckReply, SubmitCheckError, SubmitCheckErrorThrown,
+  SubmitCheckRegistrationError, SubmitCheckRegistrationErrorThrown,
+  GuideComposeRequest, GuideEntryErrorThrown, GuideObserveError, GuideObserveErrorThrown,
+  SystemPrompt,
+  ToolSourcesObserveError, ToolSourcesObserveErrorThrown,
+  Declarations, Adoption, Released, Claimed, RunCall, ResolveWrite, ClaimCalls, ReleaseClaims,
+  ToolConcurrency, ToolMode, ToolError, ToolErrorThrown,
 } from './branch-services.js';
 export type {
   Prompt, PromptConfigure, PromptSourceAdoption, ConfigureOutcome, ConfigureUpdate,
@@ -411,90 +418,240 @@ export interface Sessions {
   ): Promise<SessionsResult<import('./branch-services.js').ReplyOf<C>>>;
 }
 
-/** One type an `eventHub` source declares (design A.1). */
 export interface EventHubType {
   type: string;
   description: string;
   mode: 'queue' | 'steer' | 'append';
 }
-/** `eventHub.declare`: a source whose declaration lasts while the calling row
- * is loaded (design A.1). */
 export interface EventHubDeclaration {
   source: string;
   guide: string;
   types: EventHubType[];
 }
-/** One explicit target of a publish (design A.2). */
+export interface EventHubSource {
+  source: string;
+  guide: string;
+  types: EventHubType[];
+}
+export interface EventHubSourcesReply {
+  sources: EventHubSource[];
+}
+export type EventHubOrigin = 'tool' | 'client';
+export interface EventHubSubscribeTarget {
+  sessionId: string;
+  branchId?: string;
+}
+export interface EventHubSubscribeRequest {
+  origin: EventHubOrigin;
+  types: string[];
+  match?: Record<string, string>;
+  target: EventHubSubscribeTarget;
+  mode?: 'queue' | 'steer' | 'append';
+}
+export interface EventHubSubscribeReply {
+  subscriptionId: string;
+}
+export interface EventHubUnsubscribeRequest {
+  sessionId: string;
+  subscriptionId: string;
+}
+export interface EventHubListRequest {
+  sessionId?: string;
+}
+export interface EventHubLastFailure {
+  code: string;
+  at: string;
+}
+export interface EventHubSubscription {
+  id: string;
+  types: string[];
+  match?: Record<string, string>;
+  target: { sessionId: string; branchId: string };
+  mode?: 'queue' | 'steer' | 'append';
+  origin: EventHubOrigin;
+  createdAt: string;
+  lastFailure?: EventHubLastFailure;
+}
+export interface EventHubSubscriptionsReply {
+  subscriptions: EventHubSubscription[];
+}
 export interface EventHubTarget {
   sessionId: string;
-  /** Defaults to the Session's current default branch. */
   branchId?: string;
   mode?: 'queue' | 'steer' | 'append';
 }
-/** `eventHub.publish` (design A.2). */
 export interface EventHubPublishRequest {
   source: string;
   type: string;
-  /** At most 128 bytes; absent: a UUID. Retrying with the same id is idempotent per branch. */
   id?: string;
   title?: string;
   body: string;
   attributes?: Record<string, string>;
   to?: EventHubTarget[];
 }
-/** One target branch's outcome of a publish (design 2.3). */
+export type EventHubGoneCode = 'branch_missing' | 'branch_ended';
+export type EventHubFailedCode =
+  | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading'
+  | 'rejected' | 'ambiguous' | 'publication_unknown' | 'transport' | 'failed';
 export type EventHubDelivery =
   | { status: 'delivered'; sessionId: string; branchId: string; subscriptionIds: string[];
-      inputId: string; sequence: number; truncated?: boolean; repeated?: boolean }
+      inputId: string; sequence: number | bigint; truncated?: boolean; repeated?: boolean }
   | { status: 'gone'; sessionId: string; branchId: string; subscriptionIds: string[];
-      code: 'branch_missing' | 'branch_ended' }
+      code: EventHubGoneCode }
   | { status: 'failed'; sessionId: string;
-      /** Absent when an omitted branch could not be resolved: the target names no line. */
       branchId?: string; subscriptionIds: string[];
-      code: 'session_closed' | 'reloading' | 'rejected' | 'ambiguous' |
-        'publication_unknown' | 'transport' | 'failed'; message: string };
-/** `publish`'s reply, after every target has an outcome (design A.2). */
+      code: EventHubFailedCode; message: string };
 export interface EventHubPublishReply { eventId: string; deliveries: EventHubDelivery[] }
-/** The codes the `eventHub` service throws (design Appendix C): its own and
- * the `sessions` codes it answers unchanged. */
-export type EventHubErrorThrown = import('./branch-services.js').RustError<'EventHubError',
-  'invalid_params' | 'invalid_event' | 'invalid_declaration' | 'duplicate_source' |
-  'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' |
-  'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' |
-  'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown', undefined>;
-/** Process service `eventHub`, provided by EventHub to producer rows. A
- * `definePlugin` row injects `eventHub` and reads it with
- * `ctx.use<EventHub>('eventHub')`: the row loads only while EventHub runs,
- * and declares at `apply`. */
+export type EventHubErrorCode =
+  | 'duplicate_source' | 'invalid_declaration' | 'invalid_event' | 'invalid_params'
+  | 'limit_reached' | 'subscription_unknown' | 'service_reloading' | 'cancelled' | 'no_caller_row'
+  | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' | 'transport' | 'failed'
+  | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'rejected'
+  | 'ambiguous' | 'publication_unknown';
+export interface EventHubError {
+  code: EventHubErrorCode;
+  message: string;
+}
+export type EventHubErrorThrown = import('./branch-services.js').RustError<
+  'EventHubError',
+  EventHubErrorCode,
+  EventHubError
+>;
 export interface EventHub {
   declare(declaration: EventHubDeclaration): Promise<void>;
   publish(request: EventHubPublishRequest): Promise<EventHubPublishReply>;
+  sources(): Promise<EventHubSourcesReply>;
+  subscribe(request: EventHubSubscribeRequest): Promise<EventHubSubscribeReply>;
+  unsubscribe(request: EventHubUnsubscribeRequest): Promise<void>;
+  list(request: EventHubListRequest): Promise<EventHubSubscriptionsReply>;
 }
 
-/** `eventSubscriptions.subscribe`: the subscription the calling row creates
- * for one Session (design A.3, §3.3). */
-export interface EventSubscriptionCall {
+export interface ScheduleJobCaller {
   sessionId: string;
-  types: string[];
-  match?: Record<string, string>;
-  mode?: 'queue' | 'steer' | 'append';
-  /** Defaults to the Session's current default branch. */
-  branchId?: string;
+  branchId: string;
 }
-/** `eventSubscriptions.unsubscribe` (design A.3). */
-export interface EventUnsubscribeCall {
-  sessionId: string;
-  subscriptionId: string;
+export type ScheduleJobSchedule =
+  | { cron: string; tz?: string | null }
+  | { every_minutes: number }
+  | { at: string };
+export type ScheduleJobTargetInput =
+  | { kind: 'session'; session_id: string; branch_id?: string | null; input_mode?: 'queue' | 'steer' | 'append' }
+  | { kind: 'launch'; cwd: string; agent_id?: string | null; model?: ModelId; reasoning_effort?: string; policy?: PermissionPreset | null; max_run_minutes?: number };
+export type ScheduleJobListRequest = Record<string, never>;
+export interface ScheduleJobRequest {
+  jobId: string;
 }
-/** Process service `eventSubscriptions`, EventHub's subscription core: a row
- * of any language manages the subscriptions of the Session it names, as
- * `eventhub.subscribe`, `eventhub.unsubscribe` and `eventhub.subscriptions`
- * do (design Appendix F). */
-export interface EventSubscriptions {
-  sources(): Promise<unknown>;
-  subscribe(call: EventSubscriptionCall): Promise<unknown>;
-  unsubscribe(call: EventUnsubscribeCall): Promise<unknown>;
-  list(call: { sessionId: string }): Promise<unknown>;
+export interface ScheduleJobSetEnabledRequest {
+  jobId: string;
+  enabled: boolean;
+}
+export interface ScheduleJobHistoryRequest {
+  jobId: string;
+  limit?: number | null;
+}
+export interface ScheduleJobWriteRequest {
+  caller?: ScheduleJobCaller | null;
+  jobId?: string | null;
+  revision?: number | bigint | null;
+  name?: string | null;
+  schedule?: ScheduleJobSchedule | null;
+  prompt?: string | null;
+  inputMode?: 'queue' | 'steer' | 'append' | null;
+  target?: ScheduleJobTargetInput | null;
+  enabled?: boolean | null;
+}
+export type SchedulerErrorCode =
+  | 'schedule_invalid' | 'schedule_not_found' | 'schedule_conflict' | 'invalid_data'
+  | 'invalid_params' | 'loop_invalid' | 'loop_limit' | 'loop_not_found'
+  | 'session_closed' | 'service_reloading' | 'service_unavailable'
+  | 'io' | 'unsynced' | 'storage' | 'cancelled';
+export interface SchedulerError {
+  code: SchedulerErrorCode;
+  message: string;
+}
+export type SchedulerErrorThrown = import('./branch-services.js').RustError<
+  'SchedulerError',
+  SchedulerErrorCode,
+  SchedulerError
+>;
+export type ScheduleJobOrigin =
+  | 'user'
+  | { tool: { session_id: string; branch_id: string } };
+export type ScheduleJobTarget =
+  | { kind: 'session'; session_id: string; branch_id: string; input_mode: 'queue' | 'steer' | 'append' }
+  | { kind: 'launch'; cwd: string; agent_id?: string; model?: ModelId; reasoning_effort?: string; policy?: PermissionPreset; max_run_minutes: number };
+export interface ScheduleJobDisabledReason {
+  code: string;
+  at: string;
+}
+export interface ScheduleJobView {
+  id: string;
+  name: string;
+  schedule: ScheduleJobSchedule;
+  prompt: string;
+  target: ScheduleJobTarget | null;
+  disabled_reason: ScheduleJobDisabledReason | null;
+  enabled: boolean;
+  enabled_at: string | null;
+  revision: number | bigint;
+  created_by: ScheduleJobOrigin;
+  schedule_text: string;
+}
+export type ScheduleDeliveryState =
+  | 'delivering' | 'delivered' | 'failed' | 'lost' | 'missed' | 'skipped'
+  | 'launching' | 'submitted' | 'running' | 'completed' | 'cancelled' | 'timed_out';
+export type ScheduleSessionOrigin = 'launch' | 'reuse';
+export interface ScheduleReportTo {
+  session_id: string;
+  branch_id: string;
+}
+export interface ScheduleDelivery {
+  run_id: string;
+  job_id: string;
+  window: string;
+  state: ScheduleDeliveryState;
+  deadline_at?: string;
+  session_id?: string;
+  branch_id?: string;
+  session_origin?: ScheduleSessionOrigin;
+  policy?: PermissionPolicy;
+  input_event_id?: string;
+  submission_id: string;
+  report_to?: ScheduleReportTo;
+  created_at: string;
+  ended_at?: string;
+  detail: string;
+  attempts?: number;
+  released?: boolean;
+  job_revision?: number | bigint;
+}
+export interface ScheduleJobListItem extends ScheduleJobView {
+  next_window: string | null;
+  schedule_error?: string;
+  last_run: ScheduleDelivery | null;
+}
+export interface ScheduleJobListReply {
+  jobs: ScheduleJobListItem[];
+  launch_model_overrides: boolean;
+}
+export interface ScheduleJobReply {
+  job: ScheduleJobView;
+}
+export interface ScheduleJobDeleteReply {
+  job_id: string;
+}
+export interface ScheduleJobHistoryReply {
+  runs: ScheduleDelivery[];
+}
+export interface ScheduleJobs {
+  list(request: ScheduleJobListRequest, cancelled: () => void | Promise<void>): Promise<ScheduleJobListReply>;
+  get(request: ScheduleJobRequest, cancelled: () => void | Promise<void>): Promise<ScheduleJobReply>;
+  create(request: ScheduleJobWriteRequest): Promise<ScheduleJobReply>;
+  update(request: ScheduleJobWriteRequest): Promise<ScheduleJobReply>;
+  delete(request: ScheduleJobRequest): Promise<ScheduleJobDeleteReply>;
+  setEnabled(request: ScheduleJobSetEnabledRequest): Promise<ScheduleJobReply>;
+  runNow(request: ScheduleJobRequest): Promise<ScheduleDelivery>;
+  history(request: ScheduleJobHistoryRequest, cancelled: () => void | Promise<void>): Promise<ScheduleJobHistoryReply>;
 }
 
 /** The host's creation-time snapshot (`sessionConfig.get()`, `ToolCall.config`);
@@ -614,20 +771,34 @@ export interface ToolResult {
   effects?: ToolEffect[];
 }
 /** How a registered tool runs a call; `cancelled` settles when the call is cancelled. */
-export type ToolExecute = (call: ToolCall, cancelled: Promise<void>) => Promise<ToolResult>;
+export type ToolExecute = (call: ToolCall, cancelled: Promise<void>) => ToolResult | Promise<ToolResult>;
 /** What a registration says besides its declaration and its function. It is an
  * execution property of the bound handler, not part of the persisted
  * `ToolDefinition`. */
 export interface ToolRegistrationOptions {
   /** `'concurrent'` lets this tool's calls share a step with the calls around
-   * them. Absent means the tool's calls run alone, in the order the model wrote
-   * them, which is what a tool whose effects are not declared needs. */
-  concurrency?: 'concurrent';
+   * them. Absent or `'exclusive'` runs the tool's calls alone, in the order the
+   * model wrote them. */
+  concurrency?: import('./branch-services.js').ToolConcurrency | null;
 }
 /** Session service `toolRegistry`: a Session row registers each of its tools,
  * which stays registered until the row unloads. The declaration must name its risk. */
 export interface ToolRegistry {
-  register(declaration: ToolDefinition, execute: ToolExecute, options?: ToolRegistrationOptions): Promise<void>;
+  register(declaration: ToolDefinition, execute: ToolExecute, options?: ToolRegistrationOptions | null): Promise<void>;
+  declarations(): Promise<import('./branch-services.js').Declarations>;
+  sources(): Promise<ToolSourcesState>;
+  visibleDeclarations(): Promise<import('./branch-services.js').ToolDefinition[]>;
+  delegatedDeclarations(): Promise<import('./branch-services.js').ToolDefinition[]>;
+  mode(): Promise<import('./branch-services.js').ToolMode>;
+  effectiveMode(): Promise<import('./branch-services.js').ToolMode>;
+  setMode(mode: import('./branch-services.js').ToolMode): Promise<void>;
+  adopt(tools: import('./branch-services.js').ToolDefinition[], sources: import('./branch-services.js').ToolSourceVersion[]): Promise<import('./branch-services.js').Adoption>;
+  release(adoption: string): Promise<import('./branch-services.js').Released>;
+  run(request: import('./branch-services.js').RunCall, cancelled: () => void | Promise<void>): Promise<ToolResult>;
+  resolveWrite(request: import('./branch-services.js').ResolveWrite, cancelled: () => void | Promise<void>): Promise<{ id: string; name: string; input: { [key: string]: unknown } }>;
+  ordering(adoption: string, call: { id: string; name: string; input: { [key: string]: unknown } }): Promise<import('./branch-services.js').ToolConcurrency>;
+  claim(request: import('./branch-services.js').ClaimCalls): Promise<import('./branch-services.js').Claimed>;
+  releaseClaims(request: import('./branch-services.js').ReleaseClaims): Promise<void>;
 }
 
 /** One entry of the input guide: the markers it explains, its position among
@@ -639,17 +810,16 @@ export interface GuideEntry {
 }
 /** Where an entry applies: every branch of the Session, or one branch by id. */
 export type GuideScope = 'session' | { branch: string };
-/** What a refused registration throws; the codes are the ones the registry
- * carries, `closed` when the effect cannot outlive its caller, and
- * `no_caller_row` for a call made outside a row. */
+/** What a refused registration throws. */
 export interface GuideEntryError extends Error {
-  code: 'invalid_entry' | 'duplicate_marker' | 'too_large' | 'closed' | 'no_caller_row';
+  code: 'invalid_entry' | 'duplicate_marker' | 'too_large' | 'closed';
 }
 /** Session service `guideEntries`: a Session row registers the entry for a
- * marker it writes, which stays registered until the row unloads. The call
- * resolves with no value; a refusal throws a `GuideEntryError`. */
+ * marker it writes, composes the System prompt, or observes changes. */
 export interface GuideEntries {
   register(scope: GuideScope, entry: GuideEntry): Promise<void>;
+  compose(request: import('./branch-services.js').GuideComposeRequest): Promise<import('./branch-services.js').SystemPrompt>;
+  observe(request: import('./branch-services.js').GuideComposeRequest, callback: (system: import('./branch-services.js').SystemPrompt) => void | Promise<void>): Promise<void>;
 }
 
 export type MethodCall = import('./branch-services.js').ForeignMethodCall;
@@ -678,8 +848,8 @@ export type SubmitCheckRequest = {
 export type SubmitCheckResult<W> = { kind: 'proceed'; blocks: string[]; warnings: W[] }
   | { kind: 'block'; message: string };
 export interface SubmitChecks {
-  register(name: string, check: (request: SubmitCheckRequest, cancelled: () => Promise<void>) => Promise<SubmitCheckResult<string>>): Promise<void>;
-  check(request: SubmitCheckRequest, cancelled: () => Promise<void>): Promise<SubmitCheckResult<{check: string; message: string}>>;
+  register(name: string, check: (request: SubmitCheckRequest, cancelled: () => Promise<void>) => SubmitCheckResult<string> | Promise<SubmitCheckResult<string>>): Promise<void>;
+  check(request: SubmitCheckRequest, cancelled: () => void | Promise<void>): Promise<import('./branch-services.js').SubmitCheckAnswer>;
 }
 
 export type CallChannelErrorCode = import('./branch-services.js').CallChannelError['code'];
@@ -834,9 +1004,9 @@ export type HookSourceSnapshot = {
 
 /** The ToolRegistry owner's read-only source status view. */
 export interface ToolSourceRejection { version: string; reason: string }
-export interface ToolSourceStatus { adopted: string | null; rejected: ToolSourceRejection | null }
+export interface ToolSourceStatus { adopted?: string | null; rejected?: ToolSourceRejection | null }
 export type ToolSourcesState = Record<string, ToolSourceStatus>
 export interface ToolSourcesView {
-  get(request: Record<string, never>): ToolSourcesState
-  observe(request: Record<string, never>, onState: (state: ToolSourcesState) => void | Promise<void>): Promise<void>
+  get(): Promise<ToolSourcesState>
+  observe(onState: (state: ToolSourcesState) => void | Promise<void>): Promise<void>
 }

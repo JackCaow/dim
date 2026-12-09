@@ -135,7 +135,8 @@ impl DynPlugin for ShellToolsPlugin {
             let scope = ctx.require_at(&self.scope)?;
             let mut definition = execute_definition(&host);
             definition.risk = Some("execute_process".into());
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition,

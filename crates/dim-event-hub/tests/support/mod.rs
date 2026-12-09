@@ -8,7 +8,10 @@ use dim_agent_types::*;
 use dim_app_server::session_typescript::SessionTypeScriptConfig;
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_client::{Client, ConnectionConfig, Server};
-use dim_event_hub::{DeclareRequest, EventHub, EventHubError, PublishRequest};
+use dim_event_hub::{
+    DeclareRequest, EventHub, EventHubError, ListSubscriptionsRequest, Origin, PublishRequest,
+    SubscribeRequest, SubscribeTarget,
+};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
@@ -147,14 +150,15 @@ impl ProducerState {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let hub = self
             .hub()
-            .ok_or_else(|| EventHubError::new("no_caller_row", "eventHub is not installed"))?;
+            .ok_or_else(|| EventHubError::no_caller_row("eventHub is not installed"))?;
         hub.declare(&self.ctx(), request).await
     }
     pub async fn publish(&self, request: PublishRequest) -> Result<Value, EventHubError> {
         let hub = self
             .hub()
-            .ok_or_else(|| EventHubError::new("no_caller_row", "eventHub is not installed"))?;
-        hub.publish(&self.ctx(), request).await
+            .ok_or_else(|| EventHubError::no_caller_row("eventHub is not installed"))?;
+        let receipt = hub.publish(&self.ctx(), request).await?;
+        Ok(serde_json::to_value(&receipt).expect("a publish receipt serializes"))
     }
 }
 
@@ -460,31 +464,42 @@ pub fn im_event(id: &str) -> PublishRequest {
     }
 }
 
+pub fn hub(server: &RunningServer) -> Arc<EventHub> {
+    server
+        .service::<EventHub>()
+        .expect("EventHub provides its face")
+}
+
 pub async fn subscribe(
-    client: &mut Client,
+    server: &RunningServer,
     session: &str,
     types: Vec<&str>,
     mode: Option<&str>,
 ) -> String {
-    subscribe_on(client, session, "main", types, mode).await
+    subscribe_on(server, session, "main", types, mode).await
 }
 
 pub async fn subscribe_on(
-    client: &mut Client,
+    server: &RunningServer,
     session: &str,
     branch: &str,
     types: Vec<&str>,
     mode: Option<&str>,
 ) -> String {
-    let mut params = json!({
-        "types": types,
-        "target": {"sessionId": session, "branchId": branch},
-    });
-    if let Some(mode) = mode {
-        params["mode"] = json!(mode);
-    }
-    let reply = client.rpc("eventhub.subscribe", params).await.unwrap();
-    reply["subscriptionId"].as_str().unwrap().to_owned()
+    let reply = hub(server)
+        .subscribe(SubscribeRequest {
+            origin: Origin::Client,
+            types: types.into_iter().map(str::to_owned).collect(),
+            matches: None,
+            target: SubscribeTarget {
+                session_id: session.to_owned(),
+                branch_id: Some(branch.to_owned()),
+            },
+            mode: mode.and_then(|mode| serde_json::from_value(json!(mode)).ok()),
+        })
+        .await
+        .unwrap();
+    reply.subscription_id
 }
 
 pub async fn open_branch(server: &RunningServer, client: &mut Client, session: &str) -> String {
@@ -522,12 +537,11 @@ pub async fn unload(agent: &dim_agent_runtime::Agent, session: &str) {
     .unwrap_or_else(|_| panic!("{session} unloads"));
 }
 
-pub async fn listed(client: &mut Client, session: &str) -> Vec<Value> {
-    let reply: Value = client
-        .rpc("eventhub.subscriptions", json!({"sessionId": session}))
-        .await
-        .unwrap();
-    reply["subscriptions"]
+pub async fn listed(server: &RunningServer, session: &str) -> Vec<Value> {
+    let reply = hub(server).list(ListSubscriptionsRequest {
+        session_id: Some(session.to_owned()),
+    });
+    serde_json::to_value(&reply).unwrap()["subscriptions"]
         .as_array()
         .cloned()
         .unwrap_or_default()

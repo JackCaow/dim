@@ -6,12 +6,12 @@ use crate::{
         HookEvent, HookHandler, HookSourceId, HookSourcesHost, HookSourcesSnapshot, OnFailure,
         handlers,
     },
-    host::{HostError, HostFuture},
+    host::HostError,
     host_platform::{
         HostInfo, HostPlatform, HostPlatformError, Os, OutputLimits, SpawnWithStdinReply,
         SpawnWithStdinRequest, SpawnWithStdinStatus,
     },
-    input_queue::{CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
+    input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
     permission::{AdviceReply, AdviceRequest, Decision, Permission},
     tool_binding::ToolBinding,
     tool_registry::ToolRegistry,
@@ -847,13 +847,14 @@ fn permission_decision(run: &HookRun) -> Option<ApprovalDecision> {
 struct PromptSubmitCheck {
     runtime: Arc<HooksRuntime>,
 }
-impl CheckSubmission for PromptSubmitCheck {
-    fn check(
+impl PromptSubmitCheck {
+    async fn check(
         &self,
         request: SubmitCheckRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, SubmitCheckReply> {
-        Box::pin(async move { self.runtime.submit_check(&request, &cancel).await })
+        cancelled: CheckCancelled,
+    ) -> Result<SubmitCheckReply, HostError> {
+        let cancel = cancelled.token();
+        self.runtime.submit_check(&request, &cancel).await
     }
 }
 
@@ -923,10 +924,13 @@ impl DynPlugin for HooksSessionPlugin {
                 closing.tasks.wait().await;
                 Ok(())
             })?;
-            let check = PromptSubmitCheck {
+            let check = Arc::new(PromptSubmitCheck {
                 runtime: runtime.clone(),
-            };
-            checks.register(ctx, "hooks", Arc::new(check))?;
+            });
+            checks.register(ctx, "hooks".to_owned(), move |request, cancelled| {
+                let check = check.clone();
+                Box::pin(async move { check.check(request, cancelled).await })
+            })?;
             ctx.provide_at(self.runtime.clone(), runtime)?;
             Ok(Effect::Done)
         })
@@ -1327,18 +1331,18 @@ impl Branch {
             return aliases.get(name).cloned().unwrap_or_default();
         }
         self.registry
-            .fixed(name)
-            .or_else(|| self.registry.contributed(name))
+            .declarations()
+            .tools
+            .into_iter()
+            .find(|tool| tool.name == name)
             .map(|tool| {
                 alias(
-                    &tool.definition.name,
-                    tool.definition.risk.as_deref(),
-                    tool.definition
-                        .metadata
+                    &tool.name,
+                    tool.risk.as_deref(),
+                    tool.metadata
                         .as_ref()
                         .and_then(|m| m.mcp_server_id.as_deref()),
-                    tool.definition
-                        .metadata
+                    tool.metadata
                         .as_ref()
                         .and_then(|m| m.mcp_original_tool_name.as_deref()),
                 )

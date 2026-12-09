@@ -1,26 +1,6 @@
 {
   "allow": [
     {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/input_queue/face.rs",
-      "item": "SubmitChecks"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/prompt_guide.rs",
-      "item": "ForeignGuideEntries"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/tool_registry.rs",
-      "item": "ForeignRegistry"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/tool_registry.rs",
-      "item": "ToolSourcesView"
-    },
-    {
       "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/core/timeline.rs",
       "item": "Timeline::append_batch_registered"
@@ -39,26 +19,6 @@
       "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/core/timeline.rs",
       "item": "Timeline::checkpoint"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-scheduler/src/loops.rs",
-      "item": "LoopsFace"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-scheduler/src/methods.rs",
-      "item": "ScheduleJobsFace"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-event-hub/src/bridge.rs",
-      "item": "ForeignEventHub"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-event-hub/src/bridge.rs",
-      "item": "ForeignEventSubscriptions"
     },
     {
       "kind": "host-dispatch",
@@ -220,10 +180,12 @@
     "collaborationDirectory",
     "commandRules",
     "configureControl",
+    "eventSubscriptions",
     "executionSettingsHost",
     "initialPromptConfiguration",
     "localId",
     "loopState",
+    "loops",
     "managedSearch",
     "modelSelectionHost",
     "promptHost",
@@ -238,7 +200,9 @@
     "settingsService",
     "skillsConfig",
     "skillsInstructionsSettingsHost",
+    "submitChecksFace",
     "summaryPromptSettingsHost",
-    "timelineIdentity"
+    "timelineIdentity",
+    "wakeups"
   ]
 }

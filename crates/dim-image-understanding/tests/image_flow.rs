@@ -8,7 +8,7 @@ use dim_agent_capabilities::{
         MediaRouteRequest, PreferencesRequest, ProviderOperations, ProviderService, ResolveRequest,
         RetainStartupRequest, SelectableReply, SelectableRequest, cancelled_on,
     },
-    tool_registry::{ToolContribution, ToolRegistry, definition},
+    tool_registry::{AdoptionId, RunCall, ToolRegistry, definition},
 };
 use dim_agent_runtime::{BranchLifecycle, testing::branch_events, *};
 use dim_agent_types::*;
@@ -592,10 +592,15 @@ impl Fixture {
             .await
             .unwrap()
     }
-    fn tool(&self, session: &Session) -> Arc<ToolContribution> {
-        self.tools.lock().unwrap()[session.id()]
-            .contributed("image_understand")
+    fn adopt(&self, session: &Session) -> (Arc<ToolRegistry>, rutis::Ctx, AdoptionId) {
+        let registry = self.tools.lock().unwrap()[session.id()].clone();
+        let declarations = registry.declarations();
+        let root = rutis::Ctx::root().unwrap();
+        let adoption = registry
+            .adopt(&root, declarations.tools, declarations.sources)
             .unwrap()
+            .adoption;
+        (registry, root, adoption)
     }
     async fn ask(&self, session: &Session, branch: &str, id: &str, input: Value) -> ToolResult {
         self.script.push(&[("image_understand", id, input)]);
@@ -1471,7 +1476,7 @@ async fn concurrent_image_waiters_cancel_independently_and_last_drop_releases_pr
     attach(&fixture, &session, "main").await;
     let gate = CancellationToken::new();
     *fixture.script.gate.lock().unwrap() = Some(gate.clone());
-    let tool = fixture.tool(&session);
+    let (registry, _root, adoption) = fixture.adopt(&session);
     let context = || ToolExecutionContext {
         branch_id: "main".into(),
         request_id: "fixture".into(),
@@ -1483,12 +1488,22 @@ async fn concurrent_image_waiters_cancel_independently_and_last_drop_releases_pr
         input: question().as_object().unwrap().clone(),
     };
     let first_cancel = CancellationToken::new();
-    let first = tool
-        .handler
-        .execute(call(), context(), first_cancel.clone());
-    let second = tool
-        .handler
-        .execute(call(), context(), CancellationToken::new());
+    let first = registry.run(
+        RunCall {
+            adoption: adoption.clone(),
+            call: call(),
+            caller: context(),
+        },
+        dim_agent_capabilities::host::cancelled_on(&first_cancel),
+    );
+    let second = registry.run(
+        RunCall {
+            adoption: adoption.clone(),
+            call: call(),
+            caller: context(),
+        },
+        dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+    );
     tokio::pin!(first, second);
     tokio::time::timeout(Duration::from_secs(10), async {
         while fixture.script.auxiliary.lock().unwrap().is_empty() {
@@ -1512,27 +1527,37 @@ async fn concurrent_image_waiters_cancel_independently_and_last_drop_releases_pr
     .expect("the second call finishes its current-target owner read and waits for the answer");
     assert_eq!(fixture.script.auxiliary.lock().unwrap().len(), 1);
     first_cancel.cancel();
-    assert!(matches!(first.await, Err(HostError::Cancelled(_))));
+    assert!(matches!(
+        first.await,
+        Err(dim_agent_capabilities::tool_registry::ToolError::Cancelled { .. })
+    ));
     gate.cancel();
     assert_eq!(text(&second.await.unwrap()), "answer from alpha");
     assert_eq!(fixture.script.auxiliary.lock().unwrap().len(), 1);
     assert_eq!(fixture.script.dropped.load(Ordering::SeqCst), 0);
     *fixture.script.gate.lock().unwrap() = Some(CancellationToken::new());
-    let mut third = tool
-        .handler
-        .execute(call(), context(), CancellationToken::new());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            assert!(futures_util::poll!(&mut third).is_pending());
-            if fixture.script.auxiliary.lock().unwrap().len() == 2 {
-                break;
+    {
+        let third = registry.run(
+            RunCall {
+                adoption,
+                call: call(),
+                caller: context(),
+            },
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+        );
+        tokio::pin!(third);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                assert!(futures_util::poll!(&mut third).is_pending());
+                if fixture.script.auxiliary.lock().unwrap().len() == 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    drop(third);
+        })
+        .await
+        .unwrap();
+    }
     tokio::time::timeout(Duration::from_secs(10), async {
         while fixture.script.dropped.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
@@ -1804,7 +1829,7 @@ async fn an_answer_in_flight_is_not_shared_with_a_route_that_cannot_take_the_ima
     fixture.configure_to(ROUTED_PROVIDER, Some("routed")).await;
     let gate = CancellationToken::new();
     *fixture.script.gate.lock().unwrap() = Some(gate.clone());
-    let tool = fixture.tool(&session);
+    let (registry, _root, adoption) = fixture.adopt(&session);
     let context = || ToolExecutionContext {
         branch_id: "main".into(),
         request_id: "fixture".into(),
@@ -1815,9 +1840,14 @@ async fn an_answer_in_flight_is_not_shared_with_a_route_that_cannot_take_the_ima
         name: "image_understand".into(),
         input: gif_question().as_object().unwrap().clone(),
     };
-    let first = tool
-        .handler
-        .execute(call(), context(), CancellationToken::new());
+    let first = registry.run(
+        RunCall {
+            adoption: adoption.clone(),
+            call: call(),
+            caller: context(),
+        },
+        dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+    );
     tokio::pin!(first);
     tokio::time::timeout(Duration::from_secs(10), async {
         while fixture.script.auxiliary.lock().unwrap().is_empty() {
@@ -1829,9 +1859,14 @@ async fn an_answer_in_flight_is_not_shared_with_a_route_that_cannot_take_the_ima
     .expect("the first call reaches the route and waits for its answer");
     fixture.move_route("gemini").await;
     let selections = fixture.script.selections.load(Ordering::SeqCst);
-    let second = tool
-        .handler
-        .execute(call(), context(), CancellationToken::new());
+    let second = registry.run(
+        RunCall {
+            adoption: adoption.clone(),
+            call: call(),
+            caller: context(),
+        },
+        dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+    );
     tokio::pin!(second);
     let second = tokio::time::timeout(Duration::from_secs(10), async {
         loop {

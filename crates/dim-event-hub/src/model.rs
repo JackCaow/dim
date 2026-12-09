@@ -1,4 +1,4 @@
-use crate::{error::EventHubError, text::one_line};
+use crate::{catalog::SourceReport, error::EventHubError, store::Subscription, text::one_line};
 use dim_agent_types::InputMode;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +54,7 @@ pub struct ToTarget {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubscribeRequest {
+    pub origin: Origin,
     pub types: Vec<String>,
     #[serde(default, rename = "match")]
     pub matches: Option<BTreeMap<String, String>>,
@@ -74,7 +75,7 @@ pub struct SubscribeTarget {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ListRequest {
+pub struct ListSubscriptionsRequest {
     #[serde(default)]
     pub session_id: Option<String>,
 }
@@ -82,6 +83,25 @@ pub struct ListRequest {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UnsubscribeRequest {
+    pub session_id: String,
+    pub subscription_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcesReply {
+    pub sources: Vec<SourceReport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionsReply {
+    pub subscriptions: Vec<Subscription>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeReply {
     pub subscription_id: String,
 }
 
@@ -141,55 +161,47 @@ pub fn pattern_matches(pattern: &str, source: &str, event_type: &str) -> bool {
 
 pub fn validate_declaration(request: &DeclareRequest) -> Result<(), EventHubError> {
     if !valid_source(&request.source) {
-        return Err(EventHubError::new(
-            "invalid_declaration",
-            format!("source {} is not a name", request.source),
-        ));
+        return Err(EventHubError::invalid_declaration(format!(
+            "source {} is not a name",
+            request.source
+        )));
     }
     if request.guide.len() > MAX_GUIDE_BYTES {
-        return Err(EventHubError::new(
-            "invalid_declaration",
-            format!("guide is longer than {MAX_GUIDE_BYTES} bytes"),
-        ));
+        return Err(EventHubError::invalid_declaration(format!(
+            "guide is longer than {MAX_GUIDE_BYTES} bytes"
+        )));
     }
     if request.types.is_empty() || request.types.len() > 64 {
-        return Err(EventHubError::new(
-            "invalid_declaration",
+        return Err(EventHubError::invalid_declaration(
             "a declaration has 1 to 64 types",
         ));
     }
     let mut named = BTreeSet::new();
     for declared in &request.types {
         if !valid_type(&declared.r#type) {
-            return Err(EventHubError::new(
-                "invalid_declaration",
-                format!("type {} is not a name", declared.r#type),
-            ));
+            return Err(EventHubError::invalid_declaration(format!(
+                "type {} is not a name",
+                declared.r#type
+            )));
         }
         let prefix = declared.r#type.split_once('.').map(|(source, _)| source);
         if prefix != Some(request.source.as_str()) {
-            return Err(EventHubError::new(
-                "invalid_declaration",
-                format!(
-                    "type {} is not of source {}",
-                    declared.r#type, request.source
-                ),
-            ));
+            return Err(EventHubError::invalid_declaration(format!(
+                "type {} is not of source {}",
+                declared.r#type, request.source
+            )));
         }
         if declared.description.len() > 512 {
-            return Err(EventHubError::new(
-                "invalid_declaration",
-                format!(
-                    "the description of {} is longer than 512 bytes",
-                    declared.r#type
-                ),
-            ));
+            return Err(EventHubError::invalid_declaration(format!(
+                "the description of {} is longer than 512 bytes",
+                declared.r#type
+            )));
         }
         if !named.insert(declared.r#type.as_str()) {
-            return Err(EventHubError::new(
-                "invalid_declaration",
-                format!("type {} is declared twice", declared.r#type),
-            ));
+            return Err(EventHubError::invalid_declaration(format!(
+                "type {} is declared twice",
+                declared.r#type
+            )));
         }
     }
     Ok(())
@@ -197,10 +209,9 @@ pub fn validate_declaration(request: &DeclareRequest) -> Result<(), EventHubErro
 
 pub fn validate_publish(request: &PublishRequest) -> Result<(), EventHubError> {
     if request.body.len() > MAX_BODY_BYTES {
-        return Err(EventHubError::new(
-            "too_large",
-            format!("body is longer than {MAX_BODY_BYTES} bytes"),
-        ));
+        return Err(EventHubError::too_large(format!(
+            "body is longer than {MAX_BODY_BYTES} bytes"
+        )));
     }
     if !valid_type(&request.r#type) {
         return Err(EventHubError::invalid_event(format!(

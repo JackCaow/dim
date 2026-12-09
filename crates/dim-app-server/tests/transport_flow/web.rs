@@ -428,7 +428,7 @@ impl DynPlugin for GatedSourcePlugin {
         let gate = self.gate.clone();
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
-            registry.register_source(ctx, "gate", Arc::new(GatedSource(gate)))?;
+            ToolRegistry::register_source(&registry, ctx, "gate", Arc::new(GatedSource(gate)))?;
             Ok(Effect::Done)
         })
     }

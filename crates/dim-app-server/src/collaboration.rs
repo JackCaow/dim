@@ -507,7 +507,7 @@ impl Collaboration {
         config.cwd = leader.config().cwd.clone();
         config.tool_mode = leader
             .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
-            .map(|registry| registry.tool_mode())
+            .map(|registry| registry.mode())
             .map_err(|error| member_create_failed(error.to_string()))?;
         config.permission_policy = permission;
         config.collaboration_role = CollaborationRole::Member;
@@ -3657,7 +3657,8 @@ impl DynPlugin for CollaborationSessionPlugin {
                         && tools.iter().any(|name| name == MEMBER_APPROVAL_REJECT)
                 }),
             });
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: agent_definition(

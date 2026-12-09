@@ -165,7 +165,7 @@ impl DynPlugin for SourcePlugin {
                 emitter: Some((ctx.clone(), self.session)),
             });
             ctx.provide_at(self.key.clone(), source.clone())?;
-            tools.register_source(ctx, self.name, source)?;
+            ToolRegistry::register_source(&tools, ctx, self.name, source)?;
             Ok(Effect::Done)
         })
     }
@@ -416,7 +416,8 @@ impl DynPlugin for OptionalContributor {
                 hold: self.hold.clone(),
             });
             self.provided.lock().unwrap().push(Arc::downgrade(&handler));
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: definition(
@@ -1116,21 +1117,21 @@ async fn a_name_freed_in_the_same_refresh_admits_the_rejected_set() {
         set("mcp:a", "a1", &["lookup"], &log, None),
         set("mcp:z", "z1", &["lookup"], &log, None),
     ]);
-    let mut rejected = session
-        .session_service::<ToolSourcesView>()
-        .unwrap()
-        .subscribe();
-    settled(
-        "the named source was rejected",
-        rejected.wait_for(|state| {
-            state
+    let view = session.session_service::<ToolSourcesView>().unwrap();
+    settled("the named source was rejected", async {
+        loop {
+            if view
+                .get()
                 .0
                 .get("mcp:a")
                 .is_some_and(|status| status.rejected.is_some())
-        }),
-    )
-    .await
-    .unwrap();
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     source.offer(vec![
         set("mcp:a", "a1", &["lookup"], &log, None),
         set("mcp:z", "z2", &["other"], &log, None),
@@ -1366,14 +1367,22 @@ async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_ass
             .unwrap();
         let before = timeline.sequence();
         let seen = timeline.publication_state().published;
-        let mut sources = registry.sources_state();
         source.offer(vec![set("mcp:a", "v2", &["lookup"], &log, None)]);
-        tokio::time::timeout(
-            FLOW_GUARD,
-            sources.wait_for(|state| state.0["mcp:a"].adopted.as_deref() == Some("v2")),
-        )
+        tokio::time::timeout(FLOW_GUARD, async {
+            loop {
+                if registry
+                    .sources()
+                    .0
+                    .get("mcp:a")
+                    .and_then(|status| status.adopted.as_deref())
+                    == Some("v2")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
         let premature = tokio::time::timeout(Duration::from_millis(150), async {
             while timeline.publication_state().published == seen {
@@ -1508,10 +1517,20 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
         .unwrap();
         offered(&state)
     }
-    let mut sources = session
-        .session_service::<ToolSourcesView>()
-        .unwrap()
-        .subscribe();
+    let view = session.session_service::<ToolSourcesView>().unwrap();
+    let (tx, mut sources) = tokio::sync::watch::channel(view.get());
+    let observer_ctx = rutis::Ctx::root().unwrap();
+    let observer = tokio::spawn(async move {
+        let _ = view
+            .observe(&observer_ctx, move |state| {
+                let tx = tx.clone();
+                Box::pin(async move {
+                    tx.send_replace(state);
+                    Ok(())
+                })
+            })
+            .await;
+    });
     let first = follow(&mut sources, |version| version.is_some()).await;
 
     disable(&agent).await;
@@ -1535,6 +1554,7 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
             .unwrap()
             .unwrap();
     });
+    let _ = observer.await;
     assert_eq!(
         offered(&sources.borrow()),
         second,
@@ -1663,9 +1683,36 @@ async fn a_persisted_contributed_version_names_one_generation_across_restores() 
         .unwrap();
     assert_ne!(after, before);
     let registry = registry.lock().unwrap().clone().unwrap();
-    assert!(registry.source("#contributed:optional", &before).is_none());
-    let current = registry.source("#contributed:optional", &after).unwrap();
-    assert_eq!(current.tools[0].definition.name, "optional");
+    let declarations = registry.declarations();
+    let optional = declarations
+        .tools
+        .iter()
+        .find(|tool| tool.name == "optional")
+        .expect("optional tool declared")
+        .clone();
+    let root = rutis::Ctx::root().unwrap();
+    assert!(matches!(
+        registry.adopt(
+            &root,
+            vec![optional.clone()],
+            vec![ToolSourceVersion {
+                key: "#contributed:optional".into(),
+                version: before,
+            }],
+        ),
+        Err(dim_agent_capabilities::tool_registry::ToolError::Unavailable { .. })
+    ));
+    let adopted = registry
+        .adopt(
+            &root,
+            vec![optional],
+            vec![ToolSourceVersion {
+                key: "#contributed:optional".into(),
+                version: after,
+            }],
+        )
+        .expect("current contributed version can be adopted");
+    assert!(registry.release(adopted.adoption).released);
     assert_eq!(
         adopted_version(&restored, "main", "mcp:a").await.as_deref(),
         Some("v1")

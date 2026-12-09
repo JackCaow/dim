@@ -964,8 +964,7 @@ impl LoadPrompt for Sources {
                             &info,
                             &self.config.cwd,
                             &self.policy,
-                            self.tools.effective_tool_mode_now()
-                                == dim_agent_types::ToolMode::Shell,
+                            self.tools.effective_mode() == dim_agent_types::ToolMode::Shell,
                         )),
                         PromptDelivery::State,
                         200,

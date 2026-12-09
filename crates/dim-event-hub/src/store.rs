@@ -236,7 +236,7 @@ impl Store {
                                     .map_err(|error| PluginFileError::Io(error.to_string()))?,
                             })),
                             Err(error) => Err(PluginFileError::Rejected {
-                                reason: "eventhub".into(),
+                                reason: String::new(),
                                 message: error,
                             }),
                         }
@@ -287,7 +287,7 @@ impl Store {
                             Ok(document) => document,
                             Err(error) => {
                                 return Err(PluginFileError::Rejected {
-                                    reason: "eventhub".into(),
+                                    reason: String::new(),
                                     message: error,
                                 });
                             }
@@ -300,8 +300,8 @@ impl Store {
                             Ok((false, value)) => (None, value),
                             Err(error) => {
                                 return Err(PluginFileError::Rejected {
-                                    reason: error.code.into(),
-                                    message: error.message,
+                                    reason: error.code().into(),
+                                    message: error.message().to_owned(),
                                 });
                             }
                         };
@@ -324,13 +324,9 @@ impl Store {
 
 fn storage_error(error: PluginFileError) -> EventHubError {
     match error {
-        PluginFileError::Rejected { reason, message } => match reason.as_str() {
-            "limit_reached" => EventHubError::new("limit_reached", message),
-            "subscription_unknown" => EventHubError::new("subscription_unknown", message),
-            "invalid_params" => EventHubError::invalid_params(message),
-            "invalid_event" => EventHubError::invalid_event(message),
-            _ => EventHubError::storage(message),
-        },
+        PluginFileError::Rejected { reason, message } => {
+            EventHubError::from_stored(&reason, message)
+        }
         error => EventHubError::storage(error.to_string()),
     }
 }

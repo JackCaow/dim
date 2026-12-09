@@ -8,22 +8,198 @@ use serde::{Deserialize, Serialize};
 pub const RUNS_FILE: &str = "scheduler/runs.json";
 const FORMAT_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[error("{message}")]
-pub struct SchedulerError {
-    pub code: &'static str,
-    pub message: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SchedulerError {
+    #[error("{message}")]
+    ScheduleInvalid { message: String },
+    #[error("{message}")]
+    ScheduleNotFound { message: String },
+    #[error("{message}")]
+    ScheduleConflict { message: String },
+    #[error("{message}")]
+    InvalidData { message: String },
+    #[error("{message}")]
+    InvalidParams { message: String },
+    #[error("{message}")]
+    LoopInvalid { message: String },
+    #[error("{message}")]
+    LoopLimit { message: String },
+    #[error("{message}")]
+    LoopNotFound { message: String },
+    #[error("{message}")]
+    SessionClosed { message: String },
+    #[error("{message}")]
+    ServiceReloading { message: String },
+    #[error("{message}")]
+    ServiceUnavailable { message: String },
+    #[error("{message}")]
+    Io { message: String },
+    #[error("{message}")]
+    Unsynced { message: String },
+    #[error("{message}")]
+    Storage { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
 }
 
 impl SchedulerError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::ScheduleInvalid { .. } => "schedule_invalid",
+            Self::ScheduleNotFound { .. } => "schedule_not_found",
+            Self::ScheduleConflict { .. } => "schedule_conflict",
+            Self::InvalidData { .. } => "invalid_data",
+            Self::InvalidParams { .. } => "invalid_params",
+            Self::LoopInvalid { .. } => "loop_invalid",
+            Self::LoopLimit { .. } => "loop_limit",
+            Self::LoopNotFound { .. } => "loop_not_found",
+            Self::SessionClosed { .. } => "session_closed",
+            Self::ServiceReloading { .. } => "service_reloading",
+            Self::ServiceUnavailable { .. } => "service_unavailable",
+            Self::Io { .. } => "io",
+            Self::Unsynced { .. } => "unsynced",
+            Self::Storage { .. } => "storage",
+            Self::Cancelled { .. } => "cancelled",
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::ScheduleInvalid { message }
+            | Self::ScheduleNotFound { message }
+            | Self::ScheduleConflict { message }
+            | Self::InvalidData { message }
+            | Self::InvalidParams { message }
+            | Self::LoopInvalid { message }
+            | Self::LoopLimit { message }
+            | Self::LoopNotFound { message }
+            | Self::SessionClosed { message }
+            | Self::ServiceReloading { message }
+            | Self::ServiceUnavailable { message }
+            | Self::Io { message }
+            | Self::Unsynced { message }
+            | Self::Storage { message }
+            | Self::Cancelled { message } => message,
+        }
+    }
+
+    pub fn schedule_invalid(message: impl Into<String>) -> Self {
+        Self::ScheduleInvalid {
             message: message.into(),
         }
     }
+
+    pub fn schedule_not_found(message: impl Into<String>) -> Self {
+        Self::ScheduleNotFound {
+            message: message.into(),
+        }
+    }
+
+    pub fn schedule_conflict(message: impl Into<String>) -> Self {
+        Self::ScheduleConflict {
+            message: message.into(),
+        }
+    }
+
     pub fn invalid_data(message: impl Into<String>) -> Self {
-        Self::new("invalid_data", message)
+        Self::InvalidData {
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        Self::InvalidParams {
+            message: message.into(),
+        }
+    }
+
+    pub fn loop_invalid(message: impl Into<String>) -> Self {
+        Self::LoopInvalid {
+            message: message.into(),
+        }
+    }
+
+    pub fn loop_limit(message: impl Into<String>) -> Self {
+        Self::LoopLimit {
+            message: message.into(),
+        }
+    }
+
+    pub fn loop_not_found(message: impl Into<String>) -> Self {
+        Self::LoopNotFound {
+            message: message.into(),
+        }
+    }
+
+    pub fn session_closed(message: impl Into<String>) -> Self {
+        Self::SessionClosed {
+            message: message.into(),
+        }
+    }
+
+    pub fn service_reloading(message: impl Into<String>) -> Self {
+        Self::ServiceReloading {
+            message: message.into(),
+        }
+    }
+
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::ServiceUnavailable {
+            message: message.into(),
+        }
+    }
+
+    pub fn io(message: impl Into<String>) -> Self {
+        Self::Io {
+            message: message.into(),
+        }
+    }
+
+    pub fn unsynced(message: impl Into<String>) -> Self {
+        Self::Unsynced {
+            message: message.into(),
+        }
+    }
+
+    pub fn storage(message: impl Into<String>) -> Self {
+        Self::Storage {
+            message: message.into(),
+        }
+    }
+
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self::Cancelled {
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn stored_reason(&self) -> &'static str {
+        match self {
+            Self::InvalidData { .. } => "scheduler",
+            other => other.code(),
+        }
+    }
+
+    pub fn from_stored(reason: &str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        match reason {
+            "schedule_invalid" => Self::ScheduleInvalid { message },
+            "schedule_not_found" => Self::ScheduleNotFound { message },
+            "schedule_conflict" => Self::ScheduleConflict { message },
+            "invalid_params" => Self::InvalidParams { message },
+            "loop_invalid" => Self::LoopInvalid { message },
+            "loop_limit" => Self::LoopLimit { message },
+            "loop_not_found" => Self::LoopNotFound { message },
+            "session_closed" => Self::SessionClosed { message },
+            "service_reloading" => Self::ServiceReloading { message },
+            "service_unavailable" => Self::ServiceUnavailable { message },
+            "io" => Self::Io { message },
+            "unsynced" => Self::Unsynced { message },
+            "storage" => Self::Storage { message },
+            "cancelled" => Self::Cancelled { message },
+            _ => Self::InvalidData { message },
+        }
     }
 }
 
@@ -31,19 +207,12 @@ impl From<PluginFileError> for SchedulerError {
     fn from(error: PluginFileError) -> Self {
         match error {
             PluginFileError::InvalidData => Self::invalid_data(error.to_string()),
-            PluginFileError::Io(_) => Self::new("io", error.to_string()),
-            PluginFileError::Cancelled => Self::new("cancelled", error.to_string()),
-            PluginFileError::Rejected { reason, message } => SchedulerError::new(
-                match reason.as_str() {
-                    "loop_limit" => "loop_limit",
-                    "loop_not_found" => "loop_not_found",
-                    _ => "invalid_data",
-                },
-                message,
-            ),
-            PluginFileError::Unsynced(_) => Self::new("unsynced", error.to_string()),
+            PluginFileError::Io(_) => Self::io(error.to_string()),
+            PluginFileError::Cancelled => Self::cancelled(error.to_string()),
+            PluginFileError::Rejected { reason, message } => Self::from_stored(&reason, message),
+            PluginFileError::Unsynced(_) => Self::unsynced(error.to_string()),
             PluginFileError::Closed | PluginFileError::InvalidPath => {
-                Self::new("service_unavailable", error.to_string())
+                Self::service_unavailable(error.to_string())
             }
         }
     }
@@ -67,23 +236,6 @@ pub enum DeliveryState {
 }
 
 impl DeliveryState {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Delivering => "delivering",
-            Self::Delivered => "delivered",
-            Self::Failed => "failed",
-            Self::Lost => "lost",
-            Self::Missed => "missed",
-            Self::Skipped => "skipped",
-            Self::Launching => "launching",
-            Self::Submitted => "submitted",
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-            Self::TimedOut => "timed_out",
-        }
-    }
-
     pub fn is_terminal(self) -> bool {
         !matches!(
             self,
@@ -316,8 +468,8 @@ pub async fn read(files: &PluginFiles) -> Result<Vec<Delivery>, SchedulerError> 
                                 .map_err(|error| PluginFileError::Io(error.to_string()))?,
                         })),
                         Err(error) => Err(PluginFileError::Rejected {
-                            reason: "scheduler".into(),
-                            message: error.to_string(),
+                            reason: error.stored_reason().into(),
+                            message: error.message().to_owned(),
                         }),
                     }
                 })
@@ -330,14 +482,9 @@ pub async fn read(files: &PluginFiles) -> Result<Vec<Delivery>, SchedulerError> 
 
 fn scheduler_error(error: PluginFileError) -> SchedulerError {
     match error {
-        PluginFileError::Rejected { reason, message } => SchedulerError::new(
-            match reason.as_str() {
-                "loop_limit" => "loop_limit",
-                "loop_not_found" => "loop_not_found",
-                _ => "invalid_data",
-            },
-            message,
-        ),
+        PluginFileError::Rejected { reason, message } => {
+            SchedulerError::from_stored(&reason, message)
+        }
         PluginFileError::InvalidData => {
             SchedulerError::invalid_data("the delivery history is not a version 1 record")
         }
@@ -369,8 +516,8 @@ pub async fn update<R: Send + 'static>(
                         Ok(runs) => runs,
                         Err(error) => {
                             return Err(PluginFileError::Rejected {
-                                reason: "scheduler".into(),
-                                message: error.to_string(),
+                                reason: error.stored_reason().into(),
+                                message: error.message().to_owned(),
                             });
                         }
                     };
@@ -379,8 +526,8 @@ pub async fn update<R: Send + 'static>(
                         Ok((false, value)) => (None, value),
                         Err(error) => {
                             return Err(PluginFileError::Rejected {
-                                reason: "scheduler".into(),
-                                message: error.to_string(),
+                                reason: error.stored_reason().into(),
+                                message: error.message().to_owned(),
                             });
                         }
                     };
@@ -469,7 +616,7 @@ mod code_tests {
                 reason: code.into(),
                 message: "business refusal".into(),
             });
-            assert_eq!(error.code, code);
+            assert_eq!(error.code(), code);
         }
     }
 }

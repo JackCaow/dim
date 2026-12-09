@@ -14,7 +14,7 @@ export const part = definePlugin({
     let entered = false
     let settled = false
     let error: string | undefined
-    const observation = view.observe({}, async state => {
+    const observation = view.observe(async state => {
       snapshots.push(state)
       if (hold) {
         entered = true
@@ -33,7 +33,7 @@ export const part = definePlugin({
       ],
       async call => {
         if (call.method === 'session.toolsources.hold') hold = true
-        return { kind: 'value', value: { current: view.get({}), snapshots, entered, settled, error } }
+        return { kind: 'value', value: { current: await view.get(), snapshots, entered, settled, error } }
       },
     )
   },

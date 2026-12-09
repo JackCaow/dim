@@ -5,14 +5,17 @@ use crate::{
     runs::{Delivery, DeliveryState, SchedulerError, SessionOrigin, stamp},
 };
 use dim_agent_capabilities::settings::SettingsScope;
+use dim_agent_runtime::InputWrite;
 use dim_agent_types::{
-    DEFAULT_BRANCH_ID, InputMode, PermissionPolicy, PermissionPreset, ROOT_BRANCH_ID,
-    markup::escaped,
+    AgentEvent, ContentBlock, DEFAULT_BRANCH_ID, InputBlock, InputMessageData, InputMode,
+    PermissionPolicy, PermissionPreset, ROOT_BRANCH_ID, UserInput, markup::escaped,
 };
-use dim_app_server::{LaunchOrigin, LaunchRequest, settings::SettingsError};
+use dim_app_server::{
+    CallRequest, LaunchOrigin, LaunchRequest, SessionRequest, Sessions, SessionsError,
+    SessionsErrorKind, settings::SettingsError,
+};
 use jiff::{SignedDuration, Timestamp};
-use rutis_bridge::session::{HostDispatch, settle};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{collections::HashSet, sync::Arc, time::Duration as StdDuration};
 use tokio_util::sync::CancellationToken;
 
@@ -26,47 +29,24 @@ pub(crate) const PREVIOUS_DELIVERY_UNSETTLED: &str = "previous_delivery_unsettle
 
 pub(crate) const UNLOADING: &str = "service_reloading";
 
-pub(crate) struct Refusal {
-    pub code: String,
-    pub message: String,
-    pub retryable: bool,
-    pub owner_code: Option<String>,
-}
-impl Refusal {
-    pub(crate) fn recorded(&self) -> &str {
-        match self.owner_code.as_deref().unwrap_or(&self.code) {
-            "no_session" | "Closed" => "session_closed",
-            "no_line" | "UnknownBranch" => "branch_missing",
-            "BranchEnded" => "branch_ended",
-            "session_reloading" | "session_closing" => "reloading",
-            "AmbiguousSubmission" => "ambiguous",
-            "InvalidInput" => "rejected",
-            code => code,
-        }
-    }
-}
-
-pub(crate) fn uncertain(refusal: &Refusal) -> bool {
-    refusal.retryable
-        || refusal.code == "session_unavailable"
-        || matches!(
-            refusal.owner_code.as_deref(),
-            Some("PublicationUnknown" | "AmbiguousSubmission")
-        )
-}
-
 fn lose_input_reply(
     shared: &Shared,
-    reply: Result<Result<(String, u64), Refusal>, String>,
-) -> Result<Result<(String, u64), Refusal>, String> {
+    reply: Result<(String, u64), SessionsError>,
+) -> Result<(String, u64), SessionsError> {
     #[cfg(feature = "testing")]
     {
         let armed = shared
             .holds
             .as_ref()
             .is_some_and(|holds| holds.take_lost_input_reply());
-        if armed && matches!(&reply, Ok(Ok(_))) {
-            return Err("input reply lost".to_owned());
+        if armed && reply.is_ok() {
+            return Err(SessionsError::Routed {
+                name: "BridgeError".into(),
+                owner_code: None,
+                message: "input reply lost".into(),
+                data: None,
+                retryable: false,
+            });
         }
     }
     #[cfg(not(feature = "testing"))]
@@ -74,10 +54,6 @@ fn lose_input_reply(
         let _ = shared;
     }
     reply
-}
-
-pub(crate) fn target_gone(refusal: &Refusal) -> bool {
-    target_gone_code(&refusal.code) || refusal.owner_code.as_deref().is_some_and(target_gone_code)
 }
 
 fn target_gone_code(code: &str) -> bool {
@@ -114,118 +90,129 @@ async fn record(
     window: String,
     missed: bool,
 ) -> Result<Option<Delivery>, SchedulerError> {
+    if shared.stop.is_cancelled() {
+        return Err(SchedulerError::service_reloading("Scheduler is closing"));
+    }
     let pending = shared
         .deliveries
         .begin(&shared.ctx, &shared.activity)
         .await
-        .ok_or_else(|| SchedulerError::new("service_reloading", "Process admission is paused"))?;
-    let _settling = shared.settling.lock().await;
-    let accepted = job.clone();
+        .ok_or_else(|| SchedulerError::service_reloading("Process admission is paused"))?;
+    let shared = shared.clone();
     let job = job.clone();
-    let target = match job.effective_target() {
-        Some(target) => target,
-        None => {
+    tokio::spawn(async move {
+        let _settling = shared.settling.lock().await;
+        if shared.stop.is_cancelled() {
             pending.release().await;
-            return Err(SchedulerError::invalid_data("job has no target"));
+            return Err(SchedulerError::service_reloading("Scheduler is closing"));
         }
-    };
-    let spawn_target = target.clone();
-    let clock = shared.clock.clone();
-    let run = match runs::update(&shared.files, move |history| {
-        if window != MANUAL
-            && history
+        let accepted = job.clone();
+        let target = match job.effective_target() {
+            Some(target) => target,
+            None => {
+                pending.release().await;
+                return Err(SchedulerError::invalid_data("job has no target"));
+            }
+        };
+        let spawn_target = target.clone();
+        let clock = shared.clock.clone();
+        let run = match runs::update(&shared.files, move |history| {
+            if window != MANUAL
+                && history
+                    .iter()
+                    .any(|run| run.job_id == job.id && run.window == window)
+            {
+                return Ok((false, None));
+            }
+            let now = clock.now();
+            let (state, detail) = if missed {
+                (DeliveryState::Missed, "missed")
+            } else if history
                 .iter()
-                .any(|run| run.job_id == job.id && run.window == window)
+                .any(|run| run.job_id == job.id && run.state == DeliveryState::Delivering)
+            {
+                (DeliveryState::Missed, PREVIOUS_DELIVERY_UNSETTLED)
+            } else {
+                (DeliveryState::Delivering, "")
+            };
+            let run_id = uuid::Uuid::new_v4().to_string();
+            let (session_id, branch_id) = match (&state, &target) {
+                (
+                    DeliveryState::Delivering,
+                    Target::Session {
+                        session_id,
+                        branch_id,
+                        ..
+                    },
+                ) => (Some(session_id.clone()), Some(branch_id.clone())),
+                _ => (None, None),
+            };
+            let deadline_at = match (&state, &target) {
+                (
+                    DeliveryState::Delivering,
+                    Target::Launch {
+                        max_run_minutes, ..
+                    },
+                ) => Some(stamp(launch_deadline(now, *max_run_minutes)?)),
+                _ => None,
+            };
+            let run = Delivery {
+                run_id: run_id.clone(),
+                job_id: job.id.clone(),
+                window,
+                state,
+                deadline_at,
+                session_id,
+                branch_id,
+                session_origin: None,
+                policy: None,
+                input_event_id: None,
+                submission_id: format!("scheduler:{run_id}"),
+                report_to: None,
+                created_at: stamp(now),
+                ended_at: state.is_terminal().then(|| stamp(now)),
+                detail: detail.into(),
+                attempts: None,
+                released: false,
+                job_revision: Some(job.revision),
+            };
+            run.validate().map_err(SchedulerError::invalid_data)?;
+            history.push(run.clone());
+            Ok((true, Some(run)))
+        })
+        .await
         {
-            return Ok((false, None));
-        }
-        let now = clock.now();
-        let (state, detail) = if missed {
-            (DeliveryState::Missed, "missed")
-        } else if history
-            .iter()
-            .any(|run| run.job_id == job.id && run.state == DeliveryState::Delivering)
+            Ok(run) => run,
+            Err(error) => {
+                pending.release().await;
+                return Err(error);
+            }
+        };
+        if let Some(run) = &run
+            && run.state == DeliveryState::Delivering
         {
-            (DeliveryState::Missed, PREVIOUS_DELIVERY_UNSETTLED)
+            let entry = shared.deliveries.attach(run.run_id.clone(), pending).await;
+            let owner = shared.clone();
+            let run = run.clone();
+            shared.spawn(async move {
+                match spawn_target {
+                    Target::Session { .. } => deliver(owner, accepted, run).await,
+                    Target::Launch { .. } => execute(owner, accepted, run).await,
+                }
+                crate::methods::release_delivery_entry(entry).await;
+            });
         } else {
-            (DeliveryState::Delivering, "")
-        };
-        let run_id = uuid::Uuid::new_v4().to_string();
-        let (session_id, branch_id) = match (&state, &target) {
-            (
-                DeliveryState::Delivering,
-                Target::Session {
-                    session_id,
-                    branch_id,
-                    ..
-                },
-            ) => (Some(session_id.clone()), Some(branch_id.clone())),
-            _ => (None, None),
-        };
-        let deadline_at = match (&state, &target) {
-            (
-                DeliveryState::Delivering,
-                Target::Launch {
-                    max_run_minutes, ..
-                },
-            ) => Some(stamp(launch_deadline(now, *max_run_minutes)?)),
-            _ => None,
-        };
-        let run = Delivery {
-            run_id: run_id.clone(),
-            job_id: job.id.clone(),
-            window,
-            state,
-            deadline_at,
-            session_id,
-            branch_id,
-            session_origin: None,
-            policy: None,
-            input_event_id: None,
-            submission_id: format!("scheduler:{run_id}"),
-            report_to: None,
-            created_at: stamp(now),
-            ended_at: state.is_terminal().then(|| stamp(now)),
-            detail: detail.into(),
-            attempts: None,
-            released: false,
-            job_revision: Some(job.revision),
-        };
-        run.validate().map_err(SchedulerError::invalid_data)?;
-        history.push(run.clone());
-        Ok((true, Some(run)))
+            pending.release().await;
+        }
+        if run.is_some() {
+            shared.spawn(prune(shared.clone()));
+        }
+        Ok(run)
     })
     .await
-    {
-        Ok(run) => run,
-        Err(error) => {
-            pending.release().await;
-            return Err(error);
-        }
-    };
-    if let Some(run) = &run {
-        shared.watch.run(run);
-    }
-    if let Some(run) = &run
-        && run.state == DeliveryState::Delivering
-    {
-        let entry = shared.deliveries.attach(run.run_id.clone(), pending).await;
-        let owner = shared.clone();
-        let run = run.clone();
-        shared.spawn(async move {
-            match spawn_target {
-                Target::Session { .. } => deliver(owner, accepted, run).await,
-                Target::Launch { .. } => execute(owner, accepted, run).await,
-            }
-            crate::methods::release_delivery_entry(entry).await;
-        });
-    } else {
-        pending.release().await;
-    }
-    if run.is_some() {
-        shared.spawn(prune(shared.clone()));
-    }
-    Ok(run)
+    .map_err(|error| {
+        SchedulerError::service_unavailable(format!("delivery record task ended: {error}"))
+    })?
 }
 
 pub async fn accept(shared: Arc<Shared>, job_id: &str) -> Result<Delivery, SchedulerError> {
@@ -236,7 +223,7 @@ pub async fn accept(shared: Arc<Shared>, job_id: &str) -> Result<Delivery, Sched
         .iter()
         .find(|job| job.id == job_id)
         .cloned()
-        .ok_or_else(|| SchedulerError::new("schedule_not_found", format!("no job {job_id}")))?;
+        .ok_or_else(|| SchedulerError::schedule_not_found(format!("no job {job_id}")))?;
     record(&shared, &job, MANUAL.into(), false)
         .await?
         .ok_or_else(|| SchedulerError::invalid_data("a manual run is always recorded"))
@@ -320,10 +307,7 @@ async fn disable(shared: &Arc<Shared>, job_id: &str) -> Result<(), SchedulerErro
     .await
     {
         Ok(_) | Err(SettingsError::Conflict) => Ok(()),
-        Err(error) => Err(SchedulerError::new(
-            "service_unavailable",
-            error.to_string(),
-        )),
+        Err(error) => Err(SchedulerError::service_unavailable(error.to_string())),
     }
 }
 
@@ -411,25 +395,16 @@ async fn update_run(
     change: impl FnOnce(&mut Delivery) + Send + 'static,
 ) -> Result<(), SchedulerError> {
     let run_id = run_id.to_owned();
-    let moved = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let observe = moved.clone();
     runs::update(&shared.files, move |history| {
         let run = history
             .iter_mut()
             .find(|run| run.run_id == run_id)
             .ok_or_else(|| SchedulerError::invalid_data(format!("run {run_id} is missing")))?;
-        let before = run.state;
         change(run);
         run.validate().map_err(SchedulerError::invalid_data)?;
-        if run.state != before {
-            *observe.lock().unwrap() = Some(run.clone());
-        }
         Ok((true, ()))
     })
     .await?;
-    if let Some(run) = moved.lock().unwrap().clone() {
-        shared.watch.run(&run);
-    }
     Ok(())
 }
 
@@ -472,7 +447,6 @@ async fn finish(
     })
     .await?;
     if let Some(run) = settled {
-        shared.watch.run(&run);
         shared.deliveries.settle(&run.run_id).await;
         shared.spawn(prune(shared.clone()));
     }
@@ -610,15 +584,16 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
         .collect();
     let mut pending = false;
     for session_id in deletions {
-        match sessions(
-            shared.sessions.as_ref(),
-            "delete",
-            json!({"sessionId": session_id}),
-        )
-        .await
+        match shared
+            .sessions
+            .delete(SessionRequest {
+                session_id: session_id.clone(),
+            })
+            .await
+            .into_option()
         {
-            Ok(Ok(_)) => {}
-            _ => {
+            Ok(_) => {}
+            Err(_) => {
                 pending = true;
                 keep.extend(
                     expired
@@ -692,19 +667,19 @@ async fn stop_at(shared: Arc<Shared>, run_id: String, session_id: String, deadli
                     &session_id,
                     DEFAULT_BRANCH_ID,
                     "stop",
-                    vec![json!("scheduled run reached its stop time")],
+                    vec![Value::String("scheduled run reached its stop time".into())],
                 )
                 .await
                 {
-                    Ok(Ok(_)) => {
+                    Ok(_) => {
                         ended(&shared);
                         true
                     }
-                    Ok(Err(refusal)) if target_gone(&refusal) => {
+                    Err(error) if error.target_gone() => {
                         ended(&shared);
                         true
                     }
-                    _ => false,
+                    Err(_) => false,
                 }
             })
             .await
@@ -741,80 +716,60 @@ async fn record_exists(shared: &Shared, run_id: &str) -> bool {
         .unwrap_or(true)
 }
 
-pub(crate) async fn sessions(
-    service: &dyn HostDispatch,
-    method: &str,
-    args: Value,
-) -> Result<Result<Option<Value>, Refusal>, String> {
-    let call = service
-        .invoke(method, json!([args]).into())
-        .map_err(|error| error.to_string())?;
-    let envelope = settle(call)
-        .await
-        .map_err(|error| error.to_string())?
-        .json()
-        .map_err(|error| error.to_string())?;
-    if envelope["ok"] == json!(true) {
-        return Ok(Ok(envelope.get("value").cloned()));
-    }
-    let error = &envelope["error"];
-    Ok(Err(Refusal {
-        code: error["code"].as_str().unwrap_or("unknown").to_owned(),
-        message: error["message"].as_str().unwrap_or_default().to_owned(),
-        retryable: error["retryable"] == json!(true),
-        owner_code: error["owner_code"].as_str().map(str::to_owned),
-    }))
-}
-
 pub(crate) async fn line(
-    service: &dyn HostDispatch,
+    service: &Sessions,
     session_id: &str,
     line_id: &str,
     method: &str,
     args: Vec<Value>,
-) -> Result<Result<Option<Value>, Refusal>, String> {
-    sessions(
-        service,
-        "call",
-        json!({
-            "sessionId": session_id,
-            "lineId": line_id,
-            "service": "timelineContext",
-            "method": method,
-            "args": args,
-        }),
-    )
-    .await
+) -> Result<Option<Value>, SessionsError> {
+    service
+        .call(CallRequest::line(
+            session_id,
+            line_id,
+            "timelineContext",
+            method,
+            args,
+        ))
+        .await
+        .into_option()
 }
 
 pub(crate) async fn write_published(
-    service: &dyn HostDispatch,
+    service: &Sessions,
     session_id: &str,
     line_id: &str,
-    input: Value,
-) -> Result<Result<(String, u64), Refusal>, String> {
-    let reply = match line(service, session_id, line_id, "input", vec![input]).await? {
-        Ok(Some(reply)) => reply,
-        Ok(None) => return Err("input answered no write".to_owned()),
-        Err(refusal) => return Ok(Err(refusal)),
-    };
-    let event = &reply["event"];
-    let (Some(input_id), Some(sequence)) = (event["id"].as_str(), event["sequence"].as_u64())
-    else {
-        return Err("input reply has no committed event".to_owned());
-    };
-    match line(
+    input: InputMessageData,
+) -> Result<(String, u64), SessionsError> {
+    let value = line(
+        service,
+        session_id,
+        line_id,
+        "input",
+        vec![serde_json::to_value(&input).expect("input message serializes")],
+    )
+    .await?
+    .ok_or_else(|| SessionsError::Failed {
+        message: "input answered no write".into(),
+    })?;
+    let written: InputWrite =
+        serde_json::from_value(value).map_err(|error| SessionsError::Failed {
+            message: format!("input reply has no committed event: {error}"),
+        })?;
+    let input_id = written.event.id.clone();
+    let sequence = written.event.sequence;
+    line(
         service,
         session_id,
         line_id,
         "waitPublished",
-        vec![json!(sequence)],
+        vec![Value::from(sequence)],
     )
-    .await?
-    {
-        Ok(_) => Ok(Ok((input_id.to_owned(), sequence))),
-        Err(_) => Err("the input's publication was not confirmed".to_owned()),
-    }
+    .await
+    .map_err(|error| SessionsError::PublicationUnknown {
+        message: format!("the input's publication was not confirmed: {error}"),
+    })?;
+    Ok((input_id, sequence))
 }
 
 async fn deliver(shared: Arc<Shared>, job: Job, run: Delivery) {
@@ -829,9 +784,15 @@ async fn deliver(shared: Arc<Shared>, job: Job, run: Delivery) {
         return;
     };
     if let Err(error) = write_input(&shared, &job, &run, &session_id).await
-        && error.code != UNLOADING
+        && error.code() != UNLOADING
     {
-        let _ = finish(&shared, &run.run_id, DeliveryState::Lost, error.message).await;
+        let _ = finish(
+            &shared,
+            &run.run_id,
+            DeliveryState::Lost,
+            error.message().to_owned(),
+        )
+        .await;
     }
 }
 
@@ -912,8 +873,7 @@ async fn lookup_once(shared: &Arc<Shared>, run_id: &str) -> Result<(), Scheduler
             shared.deliveries.settle(run_id).await;
             Ok(())
         }
-        LookupStep::Exhausted(settled) => {
-            shared.watch.run(&settled);
+        LookupStep::Exhausted(_settled) => {
             shared.deliveries.settle(run_id).await;
             shared.spawn(prune(shared.clone()));
             Ok(())
@@ -930,19 +890,16 @@ async fn lookup_once(shared: &Arc<Shared>, run_id: &str) -> Result<(), Scheduler
                 .as_ref()
                 .is_some_and(|holds| holds.take_reloading_lookup())
             {
-                Ok(Err(Refusal {
-                    code: "reloading".into(),
+                Err(SessionsError::Reloading {
                     message: "Session reloading".into(),
-                    retryable: true,
-                    owner_code: None,
-                }))
+                })
             } else {
                 line(
                     shared.sessions.as_ref(),
                     &session_id,
                     &branch_id,
                     "lookup",
-                    vec![json!(run.submission_id)],
+                    vec![Value::String(run.submission_id.clone())],
                 )
                 .await
             };
@@ -952,23 +909,23 @@ async fn lookup_once(shared: &Arc<Shared>, run_id: &str) -> Result<(), Scheduler
                 &session_id,
                 &branch_id,
                 "lookup",
-                vec![json!(run.submission_id)],
+                vec![Value::String(run.submission_id.clone())],
             )
             .await;
             let answer = match lookup {
-                Ok(Ok(Some(Value::Null))) => "unknown".to_owned(),
-                Ok(Ok(Some(event))) => {
-                    let input_id = event["id"].as_str().ok_or_else(|| {
-                        SchedulerError::invalid_data("lookup reply has no inputId")
+                Ok(Some(Value::Null)) | Ok(None) => "unknown".to_owned(),
+                Ok(Some(value)) => {
+                    let event: AgentEvent = serde_json::from_value(value).map_err(|error| {
+                        SchedulerError::invalid_data(format!(
+                            "lookup reply has no inputId: {error}"
+                        ))
                     })?;
-                    return settle_delivered(shared, &run.run_id, input_id).await;
+                    return settle_delivered(shared, &run.run_id, &event.id).await;
                 }
-                Ok(Ok(None)) => "unknown".to_owned(),
-                Ok(Err(refusal)) if target_gone(&refusal) => {
-                    return settle_target_gone(shared, &run, refusal.recorded()).await;
+                Err(error) if error.target_gone() => {
+                    return settle_target_gone(shared, &run, error.kind().as_str()).await;
                 }
-                Ok(Err(refusal)) => refusal.recorded().to_owned(),
-                Err(_) => "transport".to_owned(),
+                Err(error) => error.kind().as_str().to_owned(),
             };
             if attempt >= LOOKUP_BOUND {
                 return settle_lost(shared, &run.run_id, answer).await;
@@ -983,31 +940,26 @@ async fn settle_delivered(
     run_id: &str,
     input_id: &str,
 ) -> Result<(), SchedulerError> {
-    let run_id = run_id.to_owned();
+    let target = run_id.to_owned();
     let input_id = input_id.to_owned();
     let clock = shared.clock.clone();
-    let moved = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let observe = moved.clone();
-    runs::update(&shared.files, move |history| {
+    let settled = runs::update(&shared.files, move |history| {
         let run = history
             .iter_mut()
-            .find(|run| run.run_id == run_id)
-            .ok_or_else(|| SchedulerError::invalid_data(format!("run {run_id} is missing")))?;
+            .find(|run| run.run_id == target)
+            .ok_or_else(|| SchedulerError::invalid_data(format!("run {target} is missing")))?;
         if run.state != DeliveryState::Delivering {
-            return Ok((false, ()));
+            return Ok((false, false));
         }
         run.state = DeliveryState::Delivered;
         run.input_event_id = Some(input_id);
         run.ended_at = Some(stamp(clock.now()));
         run.validate().map_err(SchedulerError::invalid_data)?;
-        *observe.lock().unwrap() = Some(run.clone());
-        Ok((true, ()))
+        Ok((true, true))
     })
     .await?;
-    let run = moved.lock().unwrap().take();
-    if let Some(run) = run {
-        shared.watch.run(&run);
-        shared.deliveries.settle(&run.run_id).await;
+    if settled {
+        shared.deliveries.settle(run_id).await;
         shared.spawn(prune(shared.clone()));
     }
     Ok(())
@@ -1018,30 +970,25 @@ async fn settle_lost(
     run_id: &str,
     answer: String,
 ) -> Result<(), SchedulerError> {
-    let run_id = run_id.to_owned();
+    let target = run_id.to_owned();
     let clock = shared.clock.clone();
-    let moved = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let observe = moved.clone();
-    runs::update(&shared.files, move |history| {
+    let settled = runs::update(&shared.files, move |history| {
         let run = history
             .iter_mut()
-            .find(|run| run.run_id == run_id)
-            .ok_or_else(|| SchedulerError::invalid_data(format!("run {run_id} is missing")))?;
+            .find(|run| run.run_id == target)
+            .ok_or_else(|| SchedulerError::invalid_data(format!("run {target} is missing")))?;
         if run.state != DeliveryState::Delivering {
-            return Ok((false, ()));
+            return Ok((false, false));
         }
         run.state = DeliveryState::Lost;
         run.ended_at = Some(stamp(clock.now()));
         run.detail = answer;
         run.validate().map_err(SchedulerError::invalid_data)?;
-        *observe.lock().unwrap() = Some(run.clone());
-        Ok((true, ()))
+        Ok((true, true))
     })
     .await?;
-    let run = moved.lock().unwrap().take();
-    if let Some(run) = run {
-        shared.watch.run(&run);
-        shared.deliveries.settle(&run.run_id).await;
+    if settled {
+        shared.deliveries.settle(run_id).await;
         shared.spawn(prune(shared.clone()));
     }
     Ok(())
@@ -1053,9 +1000,15 @@ async fn execute(shared: Arc<Shared>, job: Job, run: Delivery) {
         holds.before_launch().await;
     }
     if let Err(error) = launch_target(&shared, &job, &run).await
-        && error.code != UNLOADING
+        && error.code() != UNLOADING
     {
-        let _ = finish(&shared, &run.run_id, DeliveryState::Lost, error.message).await;
+        let _ = finish(
+            &shared,
+            &run.run_id,
+            DeliveryState::Lost,
+            error.message().to_owned(),
+        )
+        .await;
     }
 }
 
@@ -1091,8 +1044,9 @@ async fn launch_target(
         skills: None,
         worktree: None,
     };
-    let launched = match sessions(shared.sessions.as_ref(), "launch", json!(request)).await {
-        Err(_) => {
+    let launched = match shared.sessions.launch(request).await.into_result() {
+        Ok(reply) => reply,
+        Err(error) if error.kind() == SessionsErrorKind::Transport => {
             return finish(
                 shared,
                 &run.run_id,
@@ -1101,32 +1055,18 @@ async fn launch_target(
             )
             .await;
         }
-        Ok(Err(refusal)) => {
+        Err(error) => {
             return finish(
                 shared,
                 &run.run_id,
                 DeliveryState::Failed,
-                refusal.recorded().to_owned(),
-            )
-            .await;
-        }
-        Ok(Ok(Some(value))) => value,
-        Ok(Ok(None)) => {
-            return finish(
-                shared,
-                &run.run_id,
-                DeliveryState::Failed,
-                "launch answered nothing".into(),
+                error.kind().as_str().to_owned(),
             )
             .await;
         }
     };
-    let session_id = launched["sessionId"]
-        .as_str()
-        .ok_or_else(|| SchedulerError::invalid_data("launch reply has no sessionId"))?
-        .to_owned();
-    let received: PermissionPolicy = serde_json::from_value(launched["policy"].clone())
-        .map_err(|error| SchedulerError::invalid_data(error.to_string()))?;
+    let session_id = launched.session_id;
+    let received = launched.policy;
     record_session(shared, &run.run_id, session_id.clone(), received).await?;
     let deadline = run
         .deadline_at
@@ -1157,27 +1097,32 @@ async fn write_input(
         Some(Target::Launch { .. }) => (ROOT_BRANCH_ID.to_owned(), InputMode::Queue),
         None => return Err(SchedulerError::invalid_data("job has no target")),
     };
-    let input = json!({
-        "submission_id": run.submission_id,
-        "mode": mode,
-        "blocks": [{"type": "raw", "text": marker(job, &run.run_id)}],
-        "user": {"content": [{"type": "text", "text": job.prompt}]},
-    });
+    let input = InputMessageData {
+        submission_id: Some(run.submission_id.clone()),
+        mode: Some(mode),
+        blocks: vec![InputBlock::Raw {
+            text: marker(job, &run.run_id),
+            key: None,
+            retire: false,
+        }],
+        user: Some(UserInput {
+            content: vec![ContentBlock::Text {
+                text: job.prompt.clone(),
+            }],
+        }),
+        ..Default::default()
+    };
     let reply = lose_input_reply(
         shared,
         write_published(shared.sessions.as_ref(), session_id, &branch_id, input).await,
     );
     match reply {
-        Ok(Ok((input_id, _sequence))) => settle_delivered(shared, &run.run_id, &input_id).await,
-        Ok(Err(refusal)) if uncertain(&refusal) => {
+        Ok((input_id, _sequence)) => settle_delivered(shared, &run.run_id, &input_id).await,
+        Err(error) if error.uncertain() => {
             lookup_now(shared, &run.run_id).await;
             Ok(())
         }
-        Ok(Err(refusal)) => failed(shared, run, refusal.recorded()).await,
-        Err(_) => {
-            lookup_now(shared, &run.run_id).await;
-            Ok(())
-        }
+        Err(error) => failed(shared, run, error.kind().as_str()).await,
     }
 }
 

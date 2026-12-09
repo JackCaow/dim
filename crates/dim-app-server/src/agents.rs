@@ -46,10 +46,12 @@ mod fork;
 pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 
 mod sessions;
+#[cfg(feature = "testing")]
+pub use sessions::SessionsTestBackend;
 pub use sessions::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionPermissions, SessionRef, SessionRequest,
-    Sessions, SessionsError, SessionsFailure, SessionsReply,
+    Sessions, SessionsError, SessionsErrorKind, SessionsFailure, SessionsReply,
 };
 
 struct SessionCleanup {

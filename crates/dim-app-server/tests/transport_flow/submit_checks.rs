@@ -2,8 +2,8 @@ use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::EchoModel,
-    host::{HostFuture, ModelConnection, ModelDriver, ModelStream},
-    input_queue::{CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
+    host::{HostError, HostFuture, ModelConnection, ModelDriver, ModelStream},
+    input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
 };
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
@@ -49,40 +49,38 @@ impl TestCheck {
             .collect()
     }
 }
-impl CheckSubmission for TestCheck {
-    fn check(
-        &self,
+impl TestCheck {
+    async fn check(
+        self: Arc<Self>,
         request: SubmitCheckRequest,
-        _: CancellationToken,
-    ) -> HostFuture<'_, SubmitCheckReply> {
-        Box::pin(async move {
-            self.requests.lock().unwrap().push(request);
-            let gate = self.gate.lock().unwrap().clone();
-            let together = self.together.lock().unwrap().clone();
-            if let Some(entered) = self.entered.lock().unwrap().take() {
-                let _ = entered.send(());
-            }
-            if let Some(together) = together {
-                together.wait().await;
-            }
-            if let Some(gate) = gate {
-                let _ = gate.acquire().await;
-            }
-            Ok(match self.answer() {
-                Answer::Proceed => SubmitCheckReply::Proceed {
-                    blocks: Vec::new(),
-                    warnings: Vec::new(),
-                },
-                Answer::ProceedWith(blocks) => SubmitCheckReply::Proceed {
-                    blocks,
-                    warnings: Vec::new(),
-                },
-                Answer::ProceedWithWarnings(warnings) => SubmitCheckReply::Proceed {
-                    blocks: Vec::new(),
-                    warnings,
-                },
-                Answer::Block(message) => SubmitCheckReply::Block { message },
-            })
+        _: CheckCancelled,
+    ) -> Result<SubmitCheckReply, HostError> {
+        self.requests.lock().unwrap().push(request);
+        let gate = self.gate.lock().unwrap().clone();
+        let together = self.together.lock().unwrap().clone();
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        if let Some(together) = together {
+            together.wait().await;
+        }
+        if let Some(gate) = gate {
+            let _ = gate.acquire().await;
+        }
+        Ok(match self.answer() {
+            Answer::Proceed => SubmitCheckReply::Proceed {
+                blocks: Vec::new(),
+                warnings: Vec::new(),
+            },
+            Answer::ProceedWith(blocks) => SubmitCheckReply::Proceed {
+                blocks,
+                warnings: Vec::new(),
+            },
+            Answer::ProceedWithWarnings(warnings) => SubmitCheckReply::Proceed {
+                blocks: Vec::new(),
+                warnings,
+            },
+            Answer::Block(message) => SubmitCheckReply::Block { message },
         })
     }
 }
@@ -101,7 +99,11 @@ impl DynPlugin for CheckPart {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let checks = ctx.require_at(&self.checks)?;
-            checks.register(ctx, "test", self.check.clone())?;
+            let check = self.check.clone();
+            checks.register(ctx, "test".to_owned(), move |request, cancelled| {
+                let check = check.clone();
+                Box::pin(async move { check.check(request, cancelled).await })
+            })?;
             Ok(Effect::Done)
         })
     }
@@ -814,7 +816,15 @@ async fn node_submit_check_registers_on_the_native_admission_table() {
     assert_ok(&probe);
     assert_eq!(
         probe["result"],
-        json!({"kind":"proceed","blocks":[],"warnings":[{"check":"fixture","message":"foreign check ran"}]})
+        json!({"user":null,"warnings":[{"check":"fixture","message":"foreign check ran"}]})
+    );
+    let cancel_probe = client
+        .rpc("session.checkfixture.probe_cancel", json!({"sessionId":id}))
+        .await;
+    assert_ok(&cancel_probe);
+    assert_eq!(
+        cancel_probe["result"],
+        json!({"code":"interrupted","cancelObserved":true})
     );
     let refused = client
         .rpc(

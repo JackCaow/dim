@@ -40,6 +40,9 @@ test('packed plugin service types compile the fixtures and enforce the public ca
   const eventHubFixture = path.join(directory, 'event-hub-producer.mts');
   writeFileSync(eventHubFixture, readFileSync(path.join(root, 'runtime/fixtures/event-hub-producer.ts'), 'utf8')
     .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
+  const scheduleJobsFixture = path.join(directory, 'schedule-jobs.mts');
+  writeFileSync(scheduleJobsFixture, readFileSync(path.join(root, 'runtime/fixtures/schedule-jobs.ts'), 'utf8')
+    .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const dimAccountFixture = path.join(directory, 'dim-account.mts');
   writeFileSync(dimAccountFixture, readFileSync(path.join(root, 'runtime/fixtures/dim-account.ts'), 'utf8')
     .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
@@ -73,7 +76,7 @@ test('packed plugin service types compile the fixtures and enforce the public ca
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
+import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, ToolSourcesView, ToolSourcesState, ToolSourcesObserveErrorThrown, ToolErrorThrown, ToolMode, Declarations, GuideEntries, GuideEntryErrorThrown, GuideObserveErrorThrown, SubmitChecks, SubmitCheckAnswer, SubmitCheckErrorThrown, SubmitCheckRegistrationErrorThrown, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubError, EventHubErrorThrown, EventHubFailedCode, EventHubGoneCode, EventHubPublishReply, EventHubSourcesReply, EventHubSubscribeReply, EventHubSubscriptionsReply, ScheduleDelivery, ScheduleJobDeleteReply, ScheduleJobHistoryReply, ScheduleJobListReply, ScheduleJobReply, ScheduleJobs, SchedulerError, SchedulerErrorThrown, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
 import type { ModalityTasks, ModalityTargets, DimAccount } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown, CodeModeLine, RunProgram, CodeModeErrorThrown, CodeModeSlots, CodeModeSlotsErrorThrown } from 'dimcode/plugin';
@@ -335,19 +338,74 @@ const declaration: EventHubDeclaration = { source: 'example', guide: 'Events.', 
 const declared: Promise<void> = hub.declare(declaration);
 void declared;
 const pingReply: Promise<EventHubPublishReply> = hub.publish({ source: 'example', type: 'example.ping', id: 'ping-1', body: 'hello', to: [{ sessionId: at.sessionId, branchId: 'main', mode: 'steer' }] });
-void pingReply;
+const hubSources: Promise<EventHubSourcesReply> = hub.sources();
+const hubSubscribed: Promise<EventHubSubscribeReply> = hub.subscribe({ origin: 'client', types: ['example.*'], match: { channel: 'ops' }, target: { sessionId: at.sessionId, branchId: 'main' }, mode: 'queue' });
+const hubListed: Promise<EventHubSubscriptionsReply> = hub.list({ sessionId: at.sessionId });
+const hubListedAll: Promise<EventHubSubscriptionsReply> = hub.list({});
+const hubUnsubscribed: Promise<void> = hub.unsubscribe({ sessionId: at.sessionId, subscriptionId: 'sub_1' });
+void [pingReply, hubSources, hubSubscribed, hubListed, hubListedAll, hubUnsubscribed];
+// @ts-expect-error eventHub.sources() crosses the bridge asynchronously.
+const syncHubSources: EventHubSourcesReply = hub.sources();
+// @ts-expect-error eventHub.list() crosses the bridge asynchronously.
+const syncHubList: EventHubSubscriptionsReply = hub.list({});
+// @ts-expect-error eventHub.subscribe requires an origin.
+void hub.subscribe({ types: ['example.*'], target: { sessionId: at.sessionId } });
+// @ts-expect-error eventHub.unsubscribe requires sessionId alongside subscriptionId.
+void hub.unsubscribe({ subscriptionId: 'sub_1' });
+void [syncHubSources, syncHubList];
 const delivery: EventHubDelivery = { status: 'failed', sessionId: at.sessionId, branchId: 'main', subscriptionIds: [], code: 'transport', message: 'unknown' };
-void delivery;
+const unresolvedDelivery: EventHubDelivery = { status: 'failed', sessionId: at.sessionId, subscriptionIds: [], code: 'branch_missing', message: 'unresolved' };
 declare const gone: Extract<EventHubDelivery, { status: 'gone' }>;
+declare const failedDelivery: Extract<EventHubDelivery, { status: 'failed' }>;
+declare const deliveredDelivery: Extract<EventHubDelivery, { status: 'delivered' }>;
+const goneCode: EventHubGoneCode = gone.code;
+const failedDeliveryCode: EventHubFailedCode = failedDelivery.code;
+const deliveredSequence: number | bigint = deliveredDelivery.sequence;
+void [delivery, unresolvedDelivery, goneCode, failedDeliveryCode, deliveredSequence];
+// @ts-expect-error delivered sequence values retain number | bigint across the bridge.
+const lossyDeliveredSequence: number = deliveredDelivery.sequence;
 // @ts-expect-error a gone receipt carries no inputId.
 void gone.inputId;
 // @ts-expect-error the mode is one of the three input modes.
 void hub.publish({ source: 'example', type: 'example.ping', id: 'ping-2', body: 'hello', to: [{ sessionId: at.sessionId, mode: 'replace' }] });
-// @ts-expect-error a publish carries a body; only id is optional (design A.2).
+// @ts-expect-error a publish carries a body; only id is optional.
 void hub.publish({ source: 'example', type: 'example.ping', id: 'ping-3' });
 declare const hubError: EventHubErrorThrown;
-const hubCode: 'invalid_params' | 'invalid_event' | 'invalid_declaration' | 'duplicate_source' | 'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' | 'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown' = hubError.code;
-void hubCode;
+const hubCode: 'duplicate_source' | 'invalid_declaration' | 'invalid_event' | 'invalid_params' | 'limit_reached' | 'subscription_unknown' | 'service_reloading' | 'cancelled' | 'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' | 'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown' = hubError.code;
+const hubErrorData: EventHubError = hubError.data;
+void [hubCode, hubErrorData];
+declare const scheduleJobs: ScheduleJobs;
+const jobList: ScheduleJobListReply = await scheduleJobs.list({}, neverCancel);
+const jobFetched: ScheduleJobReply = await scheduleJobs.get({ jobId: 'job-1' }, neverCancel);
+const jobCreated: ScheduleJobReply = await scheduleJobs.create({ caller: { sessionId: at.sessionId, branchId: at.branchId }, name: 'nightly', schedule: { at: '2030-01-01T00:00:00Z' }, prompt: 'run' });
+const jobUpdated: ScheduleJobReply = await scheduleJobs.update({ jobId: 'job-1', name: 'renamed' });
+const jobDeleted: ScheduleJobDeleteReply = await scheduleJobs.delete({ jobId: 'job-1' });
+const jobToggled: ScheduleJobReply = await scheduleJobs.setEnabled({ jobId: 'job-1', enabled: false });
+const jobRun: ScheduleDelivery = await scheduleJobs.runNow({ jobId: 'job-1' });
+const jobHistory: ScheduleJobHistoryReply = await scheduleJobs.history({ jobId: 'job-1', limit: 10 }, neverCancel);
+const jobRevision: number | bigint = jobFetched.job.revision;
+const jobListFlag: boolean = jobList.launch_model_overrides;
+const jobRunId: string = jobRun.run_id;
+const deletedJobId: string = jobDeleted.job_id;
+void [jobCreated, jobUpdated, jobToggled, jobHistory, jobRevision, jobListFlag, jobRunId, deletedJobId];
+// @ts-expect-error job revision retains number | bigint across the bridge.
+const lossyJobRevision: number = jobFetched.job.revision;
+// @ts-expect-error delete reply carries job_id, not job.
+void jobDeleted.job;
+// @ts-expect-error scheduleJobs.list requires a cancellation callback.
+void scheduleJobs.list({});
+// @ts-expect-error scheduleJobs.get requires a cancellation callback.
+void scheduleJobs.get({ jobId: 'job-1' });
+// @ts-expect-error scheduleJobs.history requires a cancellation callback.
+void scheduleJobs.history({ jobId: 'job-1' });
+// @ts-expect-error ScheduleJobCaller no longer carries cwd.
+void scheduleJobs.create({ caller: { sessionId: at.sessionId, branchId: at.branchId, cwd: '/workspace' }, name: 'bad', schedule: { at: '2030-01-01T00:00:00Z' }, prompt: 'run' });
+// @ts-expect-error scheduleJobs.call was retired in favor of typed methods.
+void scheduleJobs.call({ action: 'list' });
+declare const schedulerError: SchedulerErrorThrown;
+const schedulerCode: 'schedule_invalid' | 'schedule_not_found' | 'schedule_conflict' | 'invalid_data' | 'invalid_params' | 'loop_invalid' | 'loop_limit' | 'loop_not_found' | 'session_closed' | 'service_reloading' | 'service_unavailable' | 'io' | 'unsynced' | 'storage' | 'cancelled' = schedulerError.code;
+const schedulerErrorData: SchedulerError = schedulerError.data;
+void [schedulerCode, schedulerErrorData];
 const stored: Promise<{ revision: number | bigint; title?: { text: string; source: 'auto' | 'manual' } | null }> = store.metadata(at.sessionId);
 void stored;
 const created: Promise<{ worktree: WorktreeReply; result: unknown }> =
@@ -661,6 +719,56 @@ void branch.timelineContext.input({ rawBlocks: [{ text: 'source marker' }] });
 void branch.timelineTree.create({ parent: 'main', at: 0, options: { prompt: 'child', source: { kind: 'host', operationId: 'id' } }, open: null }, cancelled);
 // @ts-expect-error sequence values must retain their number | bigint type.
 const lossyCut: number = cutoff;
+declare const submitChecks: SubmitChecks;
+const checked: SubmitCheckAnswer = await submitChecks.check({ entry: 'branch', branchId: 'main', mode: 'queue' }, cancelled);
+await submitChecks.register('sdk', async (_req, checkCancelled) => {
+  const wait: Promise<void> = checkCancelled();
+  void wait;
+  return { kind: 'proceed', blocks: [], warnings: [] };
+});
+declare const checkErr: SubmitCheckErrorThrown;
+declare const checkRegErr: SubmitCheckRegistrationErrorThrown;
+const checkErrCode: 'blocked' | 'interrupted' | 'closed' = checkErr.code;
+const checkRegErrCode: 'duplicate' | 'invalid' | 'closed' = checkRegErr.code;
+// @ts-expect-error submitChecks is a registration point and is not routable.
+void branch.sessionScope.call({ service: 'submitChecks', method: 'check', args: [{ entry: 'branch', branchId: 'main', mode: 'queue' }] });
+declare const guide: GuideEntries;
+await guide.register('session', { markers: ['dim-sdk'], order: 50, text: '<dim-sdk>: example.' });
+const composedGuide = await guide.compose({ branch: 'main' });
+const observedGuide: Promise<void> = guide.observe({ branch: 'main' }, async () => {});
+const routedGuide = await branch.sessionScope.call({ service: 'guideEntries', method: 'compose', args: [{ branch: 'main' }] });
+declare const guideErr: GuideEntryErrorThrown;
+declare const guideObsErr: GuideObserveErrorThrown;
+const guideErrCode: 'invalid_entry' | 'duplicate_marker' | 'too_large' | 'closed' = guideErr.code;
+const guideObsErrCode: 'callback' = guideObsErr.code;
+// @ts-expect-error guideEntries.register is lifecycle-bound and not routable.
+void branch.sessionScope.call({ service: 'guideEntries', method: 'register', args: ['session', { markers: ['dim-sdk'], order: 50, text: 'x' }] });
+// @ts-expect-error guideEntries.observe carries a callback and is not routable.
+void branch.sessionScope.call({ service: 'guideEntries', method: 'observe', args: [{ branch: 'main' }, () => {}] });
+declare const sourcesView: ToolSourcesView;
+const sourcesSnapshot: ToolSourcesState = await sourcesView.get();
+const observedSources: Promise<void> = sourcesView.observe(async state => { void state; });
+const routedSourcesView: ToolSourcesState = await branch.sessionScope.call({ service: 'toolSourcesView', method: 'get', args: [] });
+declare const sourcesObsErr: ToolSourcesObserveErrorThrown;
+const sourcesObsErrCode: 'callback' = sourcesObsErr.code;
+// @ts-expect-error toolSourcesView.observe carries a callback and is not routable.
+void branch.sessionScope.call({ service: 'toolSourcesView', method: 'observe', args: [() => {}] });
+const toolDecls: Declarations = await tools.declarations();
+const toolSources: ToolSourcesState = await tools.sources();
+const toolMode: ToolMode = await tools.mode();
+const effectiveToolMode: ToolMode = await tools.effectiveMode();
+await tools.setMode('normal');
+const routedDecls: Declarations = await branch.sessionScope.call({ service: 'toolRegistry', method: 'declarations', args: [] });
+const routedMode: ToolMode = await branch.sessionScope.call({ service: 'toolRegistry', method: 'effectiveMode', args: [] });
+declare const toolErr: ToolErrorThrown;
+const toolErrCode: 'invalid' | 'duplicate' | 'unavailable' | 'reloading' | 'cancelled' | 'execution_failed' | 'closed' = toolErr.code;
+// @ts-expect-error toolRegistry.register is lifecycle-bound and not routable.
+void branch.sessionScope.call({ service: 'toolRegistry', method: 'register', args: [{ name: 'x', description: '', inputSchema: { type: 'object' }, source: 'extension', risk: 'session' }, execute] });
+// @ts-expect-error toolRegistry.adopt is lifecycle-bound and not routable.
+void branch.sessionScope.call({ service: 'toolRegistry', method: 'adopt', args: [[], []] });
+// @ts-expect-error toolRegistry.run carries cancellation and is not routable.
+void branch.sessionScope.call({ service: 'toolRegistry', method: 'run', args: [{ adoption: 'a', call: { id: 'c', name: 'x', input: {} }, caller: { turnId: 't', requestId: 'r', branchId: 'main' } }] });
+void [checked, checkErrCode, checkRegErrCode, composedGuide, observedGuide, routedGuide, guideErrCode, guideObsErrCode, sourcesSnapshot, observedSources, routedSourcesView, sourcesObsErrCode, toolDecls, toolSources, toolMode, effectiveToolMode, routedDecls, routedMode, toolErrCode];
 `);
   const uiFixture = path.join(directory, 'ui.mts');
   writeFileSync(uiFixture, `
@@ -736,7 +844,7 @@ void panel;
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    sdkContract, extensionEvents, ...promptFixtures, waitToolHostFixture, collaborationDestinationFixture, routed, uiResourcesFixture, uiExtensionsFixture, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, dimAccountFixture, uiFixture], { encoding: 'utf8' });
+    sdkContract, extensionEvents, ...promptFixtures, waitToolHostFixture, collaborationDestinationFixture, routed, uiResourcesFixture, uiExtensionsFixture, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, scheduleJobsFixture, dimAccountFixture, uiFixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });
 

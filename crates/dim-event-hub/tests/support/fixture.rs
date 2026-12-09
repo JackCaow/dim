@@ -7,18 +7,18 @@ use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_capabilities::host::{
     SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService, StoredSessionFile,
 };
-use dim_agent_capabilities::methods::RpcError;
 use dim_agent_runtime::testing::MinimalHost;
-use dim_agent_runtime::{AgentBuilder, AgentConfig, Names, PartRegistry};
-use dim_agent_types::InputMode;
-use dim_app_server::methods::{ManagementMethods, ManagementMethodsPlugin};
-use dim_app_server::plugin_files::PluginFilesPlugin;
+use dim_agent_runtime::{AgentBuilder, AgentConfig, InputWrite, Names, PartRegistry};
+use dim_agent_types::{AgentEvent, EventKind, InputMessageData, InputMode};
+use dim_app_server::{
+    CallRequest, DefaultBranchReply, ExistsReply, SessionRequest, Sessions, SessionsError,
+    SessionsReply, SessionsTestBackend, plugin_files::PluginFilesPlugin,
+};
 use dim_event_hub::{
     DeclareRequest, EventHub, EventHubError, EventHubPlugin, InstanceState, TypeDeclaration,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberView, Key, TypeKey};
-use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value, host_key};
 use serde_json::{Value as Json, json};
 use std::{
     collections::HashMap,
@@ -170,189 +170,227 @@ impl FakeSessions {
     }
 }
 
-impl HostDispatch for FakeSessions {
-    fn methods(&self) -> Option<Json> {
-        Some(json!({ "call": "async", "exists": "async", "defaultBranchId": "async" }))
-    }
-    fn invoke(&self, method: &str, args: Value) -> Reply {
-        let Json::Array(args) = args.json()? else {
-            return Err(BridgeError::value("expected one request object"));
-        };
-        let Ok([write]) = <[Json; 1]>::try_from(args) else {
-            return Err(BridgeError::value("expected one request object"));
-        };
-        match method {
-            "call" => self.line_call(write),
-            "exists" => {
-                let session = write["sessionId"].as_str().unwrap_or_default().to_owned();
-                let exists = !self.inner.missing.lock().unwrap().contains(&session);
-                Ok(Value::future(async move {
-                    Ok(json!({ "ok": true, "value": { "exists": exists } }).into())
-                }))
-            }
-            "defaultBranchId" => {
-                self.inner.defaults.fetch_add(1, Ordering::SeqCst);
-                let session = write["sessionId"].as_str().unwrap_or_default().to_owned();
-                let failure = self
-                    .inner
-                    .default_once
-                    .lock()
-                    .unwrap()
-                    .remove(&session)
-                    .or_else(|| {
-                        self.inner
-                            .default_failures
-                            .lock()
-                            .unwrap()
-                            .get(&session)
-                            .copied()
-                    })
-                    .or_else(|| {
-                        self.inner
-                            .missing
-                            .lock()
-                            .unwrap()
-                            .contains(&session)
-                            .then_some("session_closed")
-                    });
-                Ok(Value::future(async move {
-                    if let Some(code) = failure {
-                        Ok(json!({ "ok": false, "error": { "code": code,
-                            "message": "the Session's default branch was not read" } })
-                        .into())
-                    } else {
-                        Ok(json!({ "ok": true, "value": { "defaultBranchId": "main" } }).into())
-                    }
-                }))
-            }
-            other => Err(BridgeError::value(format!(
-                "the fixture sessions service has no method {other}"
-            ))),
-        }
+fn fixture_error(code: &str, message: &str) -> SessionsError {
+    match code {
+        "session_closed" => SessionsError::SessionClosed {
+            message: message.to_owned(),
+        },
+        "branch_missing" => SessionsError::BranchMissing {
+            message: message.to_owned(),
+        },
+        "branch_ended" => SessionsError::BranchEnded {
+            message: message.to_owned(),
+        },
+        "reloading" => SessionsError::Reloading {
+            message: message.to_owned(),
+        },
+        "rejected" => SessionsError::Rejected {
+            message: message.to_owned(),
+        },
+        "ambiguous" => SessionsError::Ambiguous {
+            message: message.to_owned(),
+        },
+        "publication_unknown" => SessionsError::PublicationUnknown {
+            message: message.to_owned(),
+        },
+        other => SessionsError::Routed {
+            name: "AgentError".into(),
+            owner_code: Some(other.to_owned()),
+            message: message.to_owned(),
+            data: None,
+            retryable: false,
+        },
     }
 }
 
-impl FakeSessions {
-    fn line_call(&self, request: Json) -> Reply {
-        if request["service"] != json!("timelineContext") {
-            return Err(BridgeError::value(format!(
-                "the fixture sessions service does not route {}",
-                request["service"]
-            )));
-        }
-        let method = request["method"].as_str().unwrap_or_default().to_owned();
-        let args = request["args"].clone();
-        let first = args.get(0).cloned().unwrap_or(Json::Null);
-        if method == "waitPublished" {
-            return Ok(Value::future(
-                async move { Ok(json!({ "ok": true }).into()) },
-            ));
-        }
-        if method == "lookup" {
-            self.inner.lookups.fetch_add(1, Ordering::SeqCst);
-            let key = format!(
-                "{}|{}|{}",
-                request["sessionId"].as_str().unwrap_or_default(),
-                request["lineId"].as_str().unwrap_or_default(),
-                first.as_str().unwrap_or_default()
-            );
-            let held = self.inner.accepted.lock().unwrap().get(&key).cloned();
-            return Ok(Value::future(async move {
-                Ok(match held {
-                    Some((input_id, sequence)) => json!({
-                        "ok": true,
-                        "value": { "id": input_id, "sequence": sequence },
-                    }),
-                    None => json!({ "ok": true, "value": null }),
-                }
-                .into())
-            }));
-        }
-        if method != "input" {
-            return Err(BridgeError::value(format!(
-                "the fixture sessions service has no operation {method}"
-            )));
-        }
-        let write = first;
-        let call = InputCall {
-            session_id: request["sessionId"].as_str().unwrap_or_default().to_owned(),
-            branch_id: request["lineId"].as_str().unwrap_or_default().to_owned(),
-            mode: write["mode"].as_str().unwrap_or_default().to_owned(),
-            submission_id: write["submission_id"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-            text: write["blocks"][0]["text"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-            key: write["blocks"][0]["key"].as_str().map(str::to_owned),
-            retire: write["blocks"][0]["retire"] == json!(true),
-        };
-        let inner = self.inner.clone();
-        let code = inner
-            .failures
+fn fixture_event(id: String, sequence: u64) -> AgentEvent {
+    AgentEvent {
+        id,
+        sequence,
+        create_at: 0,
+        tags: None,
+        parent_call_id: None,
+        kind: EventKind::InputMessage(InputMessageData::default()),
+    }
+}
+
+impl SessionsTestBackend for FakeSessions {
+    fn exists(&self, request: SessionRequest) -> BoxFuture<'_, SessionsReply<ExistsReply>> {
+        let exists = !self
+            .inner
+            .missing
             .lock()
             .unwrap()
-            .get(&call.session_id)
-            .copied()
+            .contains(&request.session_id);
+        Box::pin(async move { SessionsReply::value(ExistsReply { exists }) })
+    }
+
+    fn default_branch_id(
+        &self,
+        request: SessionRequest,
+    ) -> BoxFuture<'_, SessionsReply<DefaultBranchReply>> {
+        self.inner.defaults.fetch_add(1, Ordering::SeqCst);
+        let session = request.session_id;
+        let failure = self
+            .inner
+            .default_once
+            .lock()
+            .unwrap()
+            .remove(&session)
             .or_else(|| {
-                inner
-                    .refusals
+                self.inner
+                    .default_failures
+                    .lock()
+                    .unwrap()
+                    .get(&session)
+                    .copied()
+            })
+            .or_else(|| {
+                self.inner
+                    .missing
+                    .lock()
+                    .unwrap()
+                    .contains(&session)
+                    .then_some("session_closed")
+            });
+        Box::pin(async move {
+            if let Some(code) = failure {
+                SessionsReply::err(fixture_error(
+                    code,
+                    "the Session's default branch was not read",
+                ))
+            } else {
+                SessionsReply::value(DefaultBranchReply {
+                    default_branch_id: "main".into(),
+                })
+            }
+        })
+    }
+
+    fn call(&self, request: CallRequest) -> BoxFuture<'_, SessionsReply<Json>> {
+        if request.service != "timelineContext" {
+            let service = request.service;
+            return Box::pin(async move {
+                SessionsReply::err(SessionsError::NoService {
+                    message: format!("the fixture sessions service does not route {service}"),
+                    service,
+                })
+            });
+        }
+        let line_id = request.line_id.unwrap_or_default();
+        let first = request.args.into_iter().next().unwrap_or(Json::Null);
+        match request.method.as_str() {
+            "waitPublished" => Box::pin(async move { SessionsReply::done() }),
+            "lookup" => {
+                self.inner.lookups.fetch_add(1, Ordering::SeqCst);
+                let key = format!(
+                    "{}|{}|{}",
+                    request.session_id,
+                    line_id,
+                    first.as_str().unwrap_or_default()
+                );
+                let held = self.inner.accepted.lock().unwrap().get(&key).cloned();
+                Box::pin(async move {
+                    SessionsReply::value(match held {
+                        Some((input_id, sequence)) => {
+                            serde_json::to_value(fixture_event(input_id, sequence)).unwrap()
+                        }
+                        None => Json::Null,
+                    })
+                })
+            }
+            "input" => {
+                let write = first;
+                let call = InputCall {
+                    session_id: request.session_id,
+                    branch_id: line_id,
+                    mode: write["mode"].as_str().unwrap_or_default().to_owned(),
+                    submission_id: write["submission_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    text: write["blocks"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    key: write["blocks"][0]["key"].as_str().map(str::to_owned),
+                    retire: write["blocks"][0]["retire"].as_bool() == Some(true),
+                };
+                let inner = self.inner.clone();
+                let code = inner
+                    .failures
+                    .lock()
+                    .unwrap()
+                    .get(&call.session_id)
+                    .copied()
+                    .or_else(|| {
+                        inner
+                            .refusals
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(needle, _)| call.submission_id.contains(needle.as_str()))
+                            .map(|(_, code)| *code)
+                    });
+                inner.calls.lock().unwrap().push(call.clone());
+                if inner
+                    .transports
                     .lock()
                     .unwrap()
                     .iter()
-                    .find(|(needle, _)| call.submission_id.contains(needle.as_str()))
-                    .map(|(_, code)| *code)
-            });
-        inner.calls.lock().unwrap().push(call.clone());
-        if inner
-            .transports
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|needle| call.submission_id.contains(needle.as_str()))
-        {
-            return Err(BridgeError::Transport(
-                "the fixture sessions link dropped".into(),
-            ));
-        }
-        Ok(Value::future(async move {
-            let gate = inner.gate.lock().unwrap().clone();
-            if let Some(gate) = gate
-                && gate.holds(&call)
-            {
-                gate.arrive();
-                gate.wait().await;
-                gate.leave();
-            }
-            match code {
-                None => {
-                    let sequence = inner.sequence.fetch_add(1, Ordering::SeqCst) + 1;
-                    let input_id = format!("input-{sequence}");
-                    inner.accepted.lock().unwrap().insert(
-                        format!(
-                            "{}|{}|{}",
-                            call.session_id, call.branch_id, call.submission_id
-                        ),
-                        (input_id.clone(), sequence),
-                    );
-                    Ok(json!({
-                        "ok": true,
-                        "value": {
-                            "event": { "id": input_id, "sequence": sequence },
-                            "written": true,
-                        },
-                    })
-                    .into())
+                    .any(|needle| call.submission_id.contains(needle.as_str()))
+                {
+                    return Box::pin(async move {
+                        SessionsReply::err(SessionsError::Routed {
+                            name: "BridgeError".into(),
+                            owner_code: None,
+                            message: "the fixture sessions link dropped".into(),
+                            data: None,
+                            retryable: false,
+                        })
+                    });
                 }
-                Some(code) => Ok(json!({
-                    "ok": false,
-                    "error": { "code": code, "message": "refused by the fixture", "retryable": false },
+                Box::pin(async move {
+                    let gate = inner.gate.lock().unwrap().clone();
+                    if let Some(gate) = gate
+                        && gate.holds(&call)
+                    {
+                        gate.arrive();
+                        gate.wait().await;
+                        gate.leave();
+                    }
+                    match code {
+                        None => {
+                            let sequence = inner.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+                            let input_id = format!("input-{sequence}");
+                            inner.accepted.lock().unwrap().insert(
+                                format!(
+                                    "{}|{}|{}",
+                                    call.session_id, call.branch_id, call.submission_id
+                                ),
+                                (input_id.clone(), sequence),
+                            );
+                            let reply = InputWrite {
+                                event: Arc::new(fixture_event(input_id, sequence)),
+                                written: true,
+                            };
+                            SessionsReply::value(serde_json::to_value(&reply).unwrap())
+                        }
+                        Some(code) => {
+                            SessionsReply::err(fixture_error(code, "refused by the fixture"))
+                        }
+                    }
                 })
-                .into()),
             }
-        }))
+            other => {
+                let method = other.to_owned();
+                Box::pin(async move {
+                    SessionsReply::err(SessionsError::Failed {
+                        message: format!("the fixture sessions service has no operation {method}"),
+                    })
+                })
+            }
+        }
     }
 }
 
@@ -448,7 +486,7 @@ impl ProducerState {
         self.declares.fetch_add(1, Ordering::SeqCst);
         let hub = self
             .hub()
-            .ok_or_else(|| EventHubError::new("no_caller_row", "eventHub is not installed"))?;
+            .ok_or_else(|| EventHubError::no_caller_row("eventHub is not installed"))?;
         hub.declare(&self.ctx(), request).await
     }
     pub async fn publish(
@@ -457,10 +495,10 @@ impl ProducerState {
     ) -> Result<Json, EventHubError> {
         let hub = self
             .hub()
-            .ok_or_else(|| EventHubError::new("no_caller_row", "eventHub is not installed"))?;
+            .ok_or_else(|| EventHubError::no_caller_row("eventHub is not installed"))?;
         let ctx = self.ctx();
-        match hub.publish(&ctx, request.clone()).await {
-            Err(error) if error.code == "unknown_source" => {
+        let receipt = match hub.publish(&ctx, request.clone()).await {
+            Err(error) if error.code() == "unknown_source" => {
                 let Some(declaration) = self.declaration() else {
                     return Err(error);
                 };
@@ -468,7 +506,8 @@ impl ProducerState {
                 hub.publish(&ctx, request).await
             }
             outcome => outcome,
-        }
+        }?;
+        Ok(serde_json::to_value(&receipt).expect("a publish receipt serializes"))
     }
 }
 
@@ -536,12 +575,17 @@ pub struct Fixture {
     pub dir: PathBuf,
     pub sessions: FakeSessions,
     pub producer: Arc<ProducerState>,
-    pub management: Arc<ManagementMethods>,
     hub: FiberView,
     hub_key: Key<EventHub>,
 }
 
 impl Fixture {
+    fn face(&self) -> Arc<dim_event_hub::EventHub> {
+        self.root
+            .get::<dim_event_hub::EventHub>()
+            .expect("EventHub provides its face")
+    }
+
     pub async fn mount(dir: &Path) -> Self {
         Self::mount_with(dir, false).await
     }
@@ -564,16 +608,15 @@ impl Fixture {
         (&root.plugin(PluginFilesPlugin::new(&names, 0).unwrap()))
             .await
             .unwrap();
-        (&root.plugin(ManagementMethodsPlugin::new(&names).unwrap()))
-            .await
-            .unwrap();
         root.provide_as::<PartRegistry>(Arc::new(PartRegistry::default()))
             .unwrap();
         root.provide_as::<dim_app_server::ProcessActivity>(Arc::default())
             .unwrap();
         let sessions = FakeSessions::default();
-        root.provide_at::<dyn HostDispatch>(host_key("sessions"), Arc::new(sessions.clone()))
-            .unwrap();
+        root.provide_as::<Sessions>(Arc::new(Sessions::from_test_backend(Arc::new(
+            sessions.clone(),
+        ))))
+        .unwrap();
         let producer = Arc::new(ProducerState::default());
         let state = Arc::new(InstanceState::default());
         let hub_key = names.key().unwrap();
@@ -615,13 +658,11 @@ impl Fixture {
                 .unwrap();
             hub
         };
-        let management = root.get::<ManagementMethods>().unwrap();
         Self {
             root,
             dir,
             sessions,
             producer,
-            management,
             hub,
             hub_key,
         }
@@ -642,26 +683,11 @@ impl Fixture {
         (state, view)
     }
 
-    pub async fn call(&self, method: &str, params: Json) -> Result<Json, RpcError> {
-        let accepted = ManagementMethods::call(
-            &self.management,
-            method.to_owned(),
-            params,
-            None,
-            CancellationToken::new(),
-            |_| {},
-        )?;
-        let reply = accepted.reply.await.unwrap();
-        let _ = accepted.settled.await;
-        reply
-    }
-
-    pub async fn subscriptions(&self, session: Option<&str>) -> Vec<Json> {
-        let params = match session {
-            Some(session) => json!({ "sessionId": session }),
-            None => json!({}),
-        };
-        self.call("eventhub.subscriptions", params).await.unwrap()["subscriptions"]
+    pub fn subscriptions(&self, session: Option<&str>) -> Vec<Json> {
+        let reply = self.face().list(dim_event_hub::ListSubscriptionsRequest {
+            session_id: session.map(str::to_owned),
+        });
+        serde_json::to_value(&reply).unwrap()["subscriptions"]
             .as_array()
             .cloned()
             .unwrap_or_default()
@@ -672,25 +698,64 @@ impl Fixture {
         session: &str,
         types: &[&str],
         mode: Option<&str>,
-    ) -> Result<String, RpcError> {
-        let mut params = json!({
-            "types": types,
-            "target": { "sessionId": session, "branchId": "main" },
-        });
-        if let Some(mode) = mode {
-            params["mode"] = json!(mode);
-        }
-        let reply = self.call("eventhub.subscribe", params).await?;
-        Ok(reply["subscriptionId"].as_str().unwrap().to_owned())
+    ) -> Result<String, EventHubError> {
+        let reply = self
+            .face()
+            .subscribe(dim_event_hub::SubscribeRequest {
+                origin: dim_event_hub::Origin::Client,
+                types: types.iter().map(|pattern| (*pattern).to_owned()).collect(),
+                matches: None,
+                target: dim_event_hub::SubscribeTarget {
+                    session_id: session.to_owned(),
+                    branch_id: Some("main".into()),
+                },
+                mode: mode.and_then(|mode| serde_json::from_value(json!(mode)).ok()),
+            })
+            .await?;
+        Ok(reply.subscription_id)
     }
 
-    pub async fn unsubscribe(&self, subscription_id: &str) -> Result<(), RpcError> {
-        self.call(
-            "eventhub.unsubscribe",
-            json!({ "subscriptionId": subscription_id }),
-        )
-        .await?;
-        Ok(())
+    pub async fn subscribe_with_matches(
+        &self,
+        session: &str,
+        types: &[&str],
+        matches: Option<std::collections::BTreeMap<String, String>>,
+    ) -> Result<String, EventHubError> {
+        let reply = self
+            .face()
+            .subscribe(dim_event_hub::SubscribeRequest {
+                origin: dim_event_hub::Origin::Client,
+                types: types.iter().map(|pattern| (*pattern).to_owned()).collect(),
+                matches,
+                target: dim_event_hub::SubscribeTarget {
+                    session_id: session.to_owned(),
+                    branch_id: Some("main".into()),
+                },
+                mode: None,
+            })
+            .await?;
+        Ok(reply.subscription_id)
+    }
+
+    pub async fn unsubscribe(&self, subscription_id: &str) -> Result<(), EventHubError> {
+        let session_id = self
+            .subscriptions(None)
+            .into_iter()
+            .find(|subscription| subscription["id"] == json!(subscription_id))
+            .and_then(|subscription| {
+                subscription["target"]["sessionId"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| {
+                EventHubError::subscription_unknown(format!("no subscription {subscription_id}"))
+            })?;
+        self.face()
+            .unsubscribe(dim_event_hub::UnsubscribeRequest {
+                session_id,
+                subscription_id: subscription_id.to_owned(),
+            })
+            .await
     }
 
     pub fn file(&self) -> PathBuf {
@@ -740,7 +805,6 @@ pub struct LoaderFixture {
     pub host: MinimalHost,
     pub sessions: FakeSessions,
     pub producer: Arc<ProducerState>,
-    pub management: Arc<ManagementMethods>,
     dir: tempfile::TempDir,
 }
 
@@ -759,9 +823,6 @@ impl LoaderFixture {
         *builder.catalog_mut() = dim_app_server::catalog();
         builder
             .plugin(|names| Ok(Box::new(PluginFilesPlugin::new(names, 0)?) as Box<dyn DynPlugin>));
-        builder.plugin(|names| {
-            Ok(Box::new(ManagementMethodsPlugin::new(names)?) as Box<dyn DynPlugin>)
-        });
         dim_event_hub::install(&mut builder);
         let producer = Arc::new(ProducerState::default());
         let part = producer.clone();
@@ -779,8 +840,10 @@ impl LoaderFixture {
             root.plugin(FileStoragePlugin::new(vec![path.clone()]));
             root.provide_as::<dim_app_server::ProcessActivity>(Arc::default())
                 .map_err(dim_agent_runtime::AgentError::from)?;
-            root.provide_at::<dyn HostDispatch>(host_key("sessions"), Arc::new(fake.clone()))
-                .map_err(dim_agent_runtime::AgentError::from)?;
+            root.provide_as::<Sessions>(Arc::new(Sessions::from_test_backend(Arc::new(
+                fake.clone(),
+            ))))
+            .map_err(dim_agent_runtime::AgentError::from)?;
             if let Some(session_files) = session_files {
                 root.provide_as::<SessionFiles>(Arc::new(SessionFiles(session_files)))
                     .map_err(dim_agent_runtime::AgentError::from)?;
@@ -790,28 +853,19 @@ impl LoaderFixture {
         .await
         .expect("the loader host assembles");
         wait_for("the eventHub service", || producer.hub().is_some()).await;
-        let management = host.root().get::<ManagementMethods>().unwrap();
         Self {
             host,
             sessions,
             producer,
-            management,
             dir,
         }
     }
 
-    pub async fn call(&self, method: &str, params: Json) -> Result<Json, RpcError> {
-        let accepted = ManagementMethods::call(
-            &self.management,
-            method.to_owned(),
-            params,
-            None,
-            CancellationToken::new(),
-            |_| {},
-        )?;
-        let reply = accepted.reply.await.unwrap();
-        let _ = accepted.settled.await;
-        reply
+    fn face(&self) -> Arc<dim_event_hub::EventHub> {
+        self.host
+            .root()
+            .get::<dim_event_hub::EventHub>()
+            .expect("EventHub provides its face")
     }
 
     pub async fn subscribe(
@@ -819,33 +873,71 @@ impl LoaderFixture {
         session: &str,
         types: &[&str],
         mode: Option<&str>,
-    ) -> Result<String, RpcError> {
-        let mut params = json!({
-            "types": types,
-            "target": { "sessionId": session, "branchId": "main" },
+    ) -> Result<String, EventHubError> {
+        let reply = self
+            .face()
+            .subscribe(dim_event_hub::SubscribeRequest {
+                origin: dim_event_hub::Origin::Client,
+                types: types.iter().map(|pattern| (*pattern).to_owned()).collect(),
+                matches: None,
+                target: dim_event_hub::SubscribeTarget {
+                    session_id: session.to_owned(),
+                    branch_id: Some("main".into()),
+                },
+                mode: mode.and_then(|mode| serde_json::from_value(json!(mode)).ok()),
+            })
+            .await?;
+        Ok(reply.subscription_id)
+    }
+
+    pub async fn subscribe_with_matches(
+        &self,
+        session: &str,
+        types: &[&str],
+        matches: Option<std::collections::BTreeMap<String, String>>,
+    ) -> Result<String, EventHubError> {
+        let reply = self
+            .face()
+            .subscribe(dim_event_hub::SubscribeRequest {
+                origin: dim_event_hub::Origin::Client,
+                types: types.iter().map(|pattern| (*pattern).to_owned()).collect(),
+                matches,
+                target: dim_event_hub::SubscribeTarget {
+                    session_id: session.to_owned(),
+                    branch_id: Some("main".into()),
+                },
+                mode: None,
+            })
+            .await?;
+        Ok(reply.subscription_id)
+    }
+
+    pub async fn unsubscribe(&self, subscription_id: &str) -> Result<(), EventHubError> {
+        let session_id = self
+            .subscriptions(None)
+            .into_iter()
+            .find(|subscription| subscription["id"] == json!(subscription_id))
+            .and_then(|subscription| {
+                subscription["target"]["sessionId"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| {
+                EventHubError::subscription_unknown(format!("no subscription {subscription_id}"))
+            })?;
+        self.face()
+            .unsubscribe(dim_event_hub::UnsubscribeRequest {
+                session_id,
+                subscription_id: subscription_id.to_owned(),
+            })
+            .await
+    }
+
+    pub fn subscriptions(&self, session: Option<&str>) -> Vec<Json> {
+        let reply = self.face().list(dim_event_hub::ListSubscriptionsRequest {
+            session_id: session.map(str::to_owned),
         });
-        if let Some(mode) = mode {
-            params["mode"] = json!(mode);
-        }
-        let reply = self.call("eventhub.subscribe", params).await?;
-        Ok(reply["subscriptionId"].as_str().unwrap().to_owned())
-    }
-
-    pub async fn unsubscribe(&self, subscription_id: &str) -> Result<(), RpcError> {
-        self.call(
-            "eventhub.unsubscribe",
-            json!({ "subscriptionId": subscription_id }),
-        )
-        .await?;
-        Ok(())
-    }
-
-    pub async fn subscriptions(&self, session: Option<&str>) -> Vec<Json> {
-        let params = match session {
-            Some(session) => json!({ "sessionId": session }),
-            None => json!({}),
-        };
-        self.call("eventhub.subscriptions", params).await.unwrap()["subscriptions"]
+        serde_json::to_value(&reply).unwrap()["subscriptions"]
             .as_array()
             .cloned()
             .unwrap_or_default()

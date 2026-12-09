@@ -144,7 +144,11 @@ async fn node_guide_entries_without_a_caller_row_registers_nothing() {
         ])),
     );
     let error = reply.expect_err("a call without a caller row is refused");
-    assert_eq!(error.code(), Some("no_caller_row"), "{error}");
+    assert_eq!(error.code(), Some("bad-value"), "{error}");
+    assert!(
+        error.to_string().contains("calling row's context"),
+        "{error}"
+    );
 
     let session = server.agent().unwrap().get_session(&id).unwrap();
     submit(&mut client, &id, "after the refused registration").await;

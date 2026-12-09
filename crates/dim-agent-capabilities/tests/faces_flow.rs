@@ -83,6 +83,20 @@ fn group_instance(diagnostics: &RuntimeDiagnostics, scope: &str) -> InstanceId {
 }
 
 async fn fixture(tools: Arc<dyn ToolDriver>) -> Fixture {
+    fixture_with_config(
+        tools,
+        SessionConfig {
+            permission_policy: PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn fixture_with_config(tools: Arc<dyn ToolDriver>, config: SessionConfig) -> Fixture {
     let session_ctx = Arc::new(Mutex::new(None));
     let branch_ctx = Arc::new(Mutex::new(None));
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -125,16 +139,7 @@ async fn fixture(tools: Arc<dyn ToolDriver>) -> Fixture {
     }));
     let host = MinimalHost::start(&builder).await.unwrap();
     let session = host
-        .create_session(
-            SessionConfig {
-                permission_policy: PermissionPolicy {
-                    preset: PermissionPreset::WorkspaceWrite,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            Default::default(),
-        )
+        .create_session(config, Default::default())
         .await
         .unwrap();
     let session_instance = group_instance(&session.diagnostics().unwrap(), "SessionScope");
@@ -2290,4 +2295,532 @@ async fn prompt_and_context_preparation_faces_match_typed_methods_and_report_wir
             .code(),
         Some(rutis_bridge::session::code::UNAVAILABLE)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registration_faces_match_binding_and_wire_contracts() {
+    use dim_agent_capabilities::{
+        input_queue::{
+            SubmitCheckError, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
+        },
+        prompt_guide::{GuideComposeRequest, GuideEntries, GuideEntry, GuideScope},
+        tool_registry::{ResolveWrite, RunCall, ToolConcurrency, ToolRegistry, ToolSourcesView},
+    };
+
+    let Fixture {
+        host,
+        session,
+        session_ctx,
+        session_instance,
+        ..
+    } = fixture(Arc::new(MockTools)).await;
+
+    let checks = session.session_service::<SubmitChecks>().unwrap();
+    let checks_dispatch = session_ctx
+        .get_at::<dyn HostDispatch>(&host_key("submitChecks").instance(session_instance))
+        .expect("submitChecks HostDispatch");
+    let cancel_entered = Arc::new(tokio::sync::Notify::new());
+    let cancel_entered_cb = cancel_entered.clone();
+    let cancel_seen = Arc::new(tokio::sync::Notify::new());
+    let cancel_seen_cb = cancel_seen.clone();
+    checks
+        .register(&session_ctx, "parity".into(), move |request, cancelled| {
+            let cancel_entered = cancel_entered_cb.clone();
+            let cancel_seen = cancel_seen_cb.clone();
+            Box::pin(async move {
+                match request.entry {
+                    SubmitEntry::Steer => {
+                        cancel_entered.notify_one();
+                        cancelled.cancelled().await;
+                        cancel_seen.notify_one();
+                        Ok(SubmitCheckReply::Proceed {
+                            blocks: Vec::new(),
+                            warnings: Vec::new(),
+                        })
+                    }
+                    SubmitEntry::Branch => Ok(SubmitCheckReply::Block {
+                        message: "blocked in parity".into(),
+                    }),
+                    SubmitEntry::Submit => Ok(SubmitCheckReply::Proceed {
+                        blocks: vec!["<dim-hooks kind=\"prompt-submit\">after</dim-hooks>".into()],
+                        warnings: vec!["note".into()],
+                    }),
+                }
+            })
+        })
+        .unwrap();
+    let submit_req = SubmitCheckRequest {
+        entry: SubmitEntry::Submit,
+        branch_id: "main".into(),
+        user: Some(UserInput {
+            content: vec![ContentBlock::Text {
+                text: "operator".into(),
+            }],
+        }),
+        mode: InputMode::Queue,
+    };
+    let direct_check = checks
+        .check(submit_req.clone(), cancelled_on(&CancellationToken::new()))
+        .await
+        .unwrap();
+    let wire_check = settle(
+        checks_dispatch
+            .invoke(
+                "check",
+                BridgeValue::List(vec![
+                    serde_json::to_value(&submit_req).unwrap().into(),
+                    BridgeValue::callback(|_| {
+                        Ok(BridgeValue::future(std::future::pending::<
+                            std::result::Result<BridgeValue, rutis_bridge::session::Error>,
+                        >()))
+                    }),
+                ]),
+            )
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(wire_check, serde_json::to_value(&direct_check).unwrap());
+    assert_eq!(
+        direct_check.user.as_ref().unwrap().content,
+        vec![
+            ContentBlock::Text {
+                text: "operator".into()
+            },
+            ContentBlock::Text {
+                text: "<dim-hooks kind=\"prompt-submit\">after</dim-hooks>".into()
+            },
+        ]
+    );
+    let block_req = SubmitCheckRequest {
+        entry: SubmitEntry::Branch,
+        branch_id: "main".into(),
+        user: None,
+        mode: InputMode::Queue,
+    };
+    assert!(matches!(
+        checks
+            .check(block_req.clone(), cancelled_on(&CancellationToken::new()))
+            .await,
+        Err(SubmitCheckError::Blocked { .. })
+    ));
+    let wire_blocked = settle(
+        checks_dispatch
+            .invoke(
+                "check",
+                BridgeValue::List(vec![
+                    serde_json::to_value(&block_req).unwrap().into(),
+                    BridgeValue::callback(|_| {
+                        Ok(BridgeValue::future(std::future::pending::<
+                            std::result::Result<BridgeValue, rutis_bridge::session::Error>,
+                        >()))
+                    }),
+                ]),
+            )
+            .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wire_blocked.code(), Some("blocked"), "{wire_blocked}");
+    let steer_req = SubmitCheckRequest {
+        entry: SubmitEntry::Steer,
+        branch_id: "main".into(),
+        user: None,
+        mode: InputMode::Steer,
+    };
+    let cancel_entered_wire = cancel_entered.clone();
+    let wire_interrupted = settle(
+        checks_dispatch
+            .invoke(
+                "check",
+                BridgeValue::List(vec![
+                    serde_json::to_value(&steer_req).unwrap().into(),
+                    BridgeValue::callback(move |_| {
+                        let cancel_entered = cancel_entered_wire.clone();
+                        Ok(BridgeValue::future(async move {
+                            cancel_entered.notified().await;
+                            Ok(BridgeValue::Undefined)
+                        }))
+                    }),
+                ]),
+            )
+            .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        wire_interrupted.code(),
+        Some("interrupted"),
+        "{wire_interrupted}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), cancel_seen.notified())
+        .await
+        .expect("check callback observed cancellation");
+
+    let guide = session.session_service::<GuideEntries>().unwrap();
+    let guide_dispatch = session_ctx
+        .get_at::<dyn HostDispatch>(&host_key("guideEntries").instance(session_instance))
+        .expect("guideEntries HostDispatch");
+    guide
+        .register(
+            &session_ctx,
+            GuideScope::Session,
+            GuideEntry {
+                markers: vec!["dim-parity".into()],
+                order: 55,
+                text: "<dim-parity>: parity entry.".into(),
+            },
+        )
+        .unwrap();
+    let compose_req = GuideComposeRequest {
+        branch: "main".into(),
+        base: Some(SystemPrompt::Text("base".into())),
+    };
+    let direct_guide = guide.compose(compose_req.clone());
+    let wire_guide = settle(
+        guide_dispatch
+            .invoke(
+                "compose",
+                BridgeValue::List(vec![serde_json::to_value(&compose_req).unwrap().into()]),
+            )
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(wire_guide, serde_json::to_value(&direct_guide).unwrap());
+
+    let view = session.session_service::<ToolSourcesView>().unwrap();
+    let view_dispatch = session_ctx
+        .get_at::<dyn HostDispatch>(&host_key("toolSourcesView").instance(session_instance))
+        .expect("toolSourcesView HostDispatch");
+    let wire_view = settle(
+        view_dispatch
+            .invoke("get", BridgeValue::List(vec![]))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(wire_view, serde_json::to_value(view.get()).unwrap());
+
+    let registry = session.session_service::<ToolRegistry>().unwrap();
+    let registry_dispatch = session_ctx
+        .get_at::<dyn HostDispatch>(&host_key("toolRegistry").instance(session_instance))
+        .expect("toolRegistry HostDispatch");
+    let direct_decls = registry.declarations();
+    let wire_decls = settle(
+        registry_dispatch
+            .invoke("declarations", BridgeValue::List(vec![]))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(wire_decls, serde_json::to_value(&direct_decls).unwrap());
+    let wire_sources = settle(
+        registry_dispatch
+            .invoke("sources", BridgeValue::List(vec![]))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(
+        wire_sources,
+        serde_json::to_value(registry.sources()).unwrap()
+    );
+    let wire_mode = settle(
+        registry_dispatch
+            .invoke("mode", BridgeValue::List(vec![]))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(wire_mode, serde_json::to_value(registry.mode()).unwrap());
+    let adoption = registry
+        .adopt(&session_ctx, direct_decls.tools, direct_decls.sources)
+        .unwrap()
+        .adoption;
+    let echo_call = ToolCall {
+        id: "c-parity".into(),
+        name: "echo".into(),
+        input: json!({"text": "hello"}).as_object().unwrap().clone(),
+    };
+    let wire_order = settle(
+        registry_dispatch
+            .invoke(
+                "ordering",
+                BridgeValue::List(vec![
+                    json!(adoption).into(),
+                    serde_json::to_value(&echo_call).unwrap().into(),
+                ]),
+            )
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(
+        wire_order,
+        serde_json::to_value(ToolConcurrency::Exclusive).unwrap()
+    );
+    let resolved = registry
+        .resolve_write(
+            ResolveWrite {
+                adoption: adoption.clone(),
+                call: echo_call.clone(),
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved, echo_call);
+    let ran = registry
+        .run(
+            RunCall {
+                adoption: adoption.clone(),
+                call: echo_call,
+                caller: ToolExecutionContext {
+                    turn_id: "t".into(),
+                    request_id: "r".into(),
+                    branch_id: "main".into(),
+                },
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ran.content, ToolContent::Text("hello".into()));
+    let wire_release = settle(
+        registry_dispatch
+            .invoke("release", BridgeValue::List(vec![json!(adoption).into()]))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(wire_release, json!({"released": true}));
+
+    host.close().await.unwrap();
+    assert!(matches!(
+        checks
+            .check(submit_req, cancelled_on(&CancellationToken::new()))
+            .await,
+        Err(SubmitCheckError::Closed { .. })
+    ));
+    assert!(matches!(
+        guide.register(
+            &session_ctx,
+            GuideScope::Session,
+            GuideEntry {
+                markers: vec!["dim-late".into()],
+                order: 60,
+                text: "late".into(),
+            },
+        ),
+        Err(dim_agent_capabilities::prompt_guide::GuideEntryError::Closed { .. })
+    ));
+    assert!(matches!(
+        registry.set_mode(ToolMode::Codemode),
+        Err(dim_agent_capabilities::tool_registry::ToolError::Closed { .. })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_registry_adoptions_and_claims_are_isolated_per_caller_and_cleaned_on_unload() {
+    use dim_agent_capabilities::tool_registry::{
+        ClaimCalls, RunCall, ToolClaim, ToolContribution, ToolError, ToolHandler, ToolRegistry,
+        definition,
+    };
+
+    struct CountingClaim {
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+        dispatched: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Drop for CountingClaim {
+        fn drop(&mut self) {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    impl ToolClaim for CountingClaim {
+        fn dispatch(
+            self: Box<Self>,
+            call: ToolCall,
+            _: ToolExecutionContext,
+            _: CancellationToken,
+        ) -> HostFuture<'static, ToolResult> {
+            self.dispatched
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(ToolResult::text(format!("claimed:{}", call.id))) })
+        }
+    }
+
+    struct ClaimingTool {
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+        dispatched: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl ToolHandler for ClaimingTool {
+        fn claim(&self, _: &ToolCall, _: &ToolExecutionContext) -> Option<Box<dyn ToolClaim>> {
+            Some(Box::new(CountingClaim {
+                dropped: self.dropped.clone(),
+                dispatched: self.dispatched.clone(),
+            }))
+        }
+        fn execute(
+            &self,
+            call: ToolCall,
+            _: ToolExecutionContext,
+            _: CancellationToken,
+        ) -> HostFuture<'_, ToolResult> {
+            Box::pin(async move { Ok(ToolResult::text(format!("unclaimed:{}", call.id))) })
+        }
+    }
+
+    struct CallerPart {
+        name: &'static str,
+        registry: Arc<ToolRegistry>,
+        branch: &'static str,
+        adoption: Arc<std::sync::Mutex<Option<String>>>,
+    }
+    impl rutis::Plugin for CallerPart {
+        type Deps = ();
+        fn name(&self) -> &str {
+            self.name
+        }
+        async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+            let decls = self.registry.declarations();
+            let adopted = self
+                .registry
+                .adopt(ctx, decls.tools, decls.sources)
+                .map_err(|error| rutis::Error::msg(error.to_string()))?;
+            let claimed = self
+                .registry
+                .claim(
+                    ctx,
+                    ClaimCalls {
+                        adoption: adopted.adoption.clone(),
+                        calls: vec![ToolCall {
+                            id: "shared-call-id".into(),
+                            name: "claim_probe".into(),
+                            input: JsonObject::new(),
+                        }],
+                        context: ToolExecutionContext {
+                            turn_id: "t".into(),
+                            request_id: "shared-req".into(),
+                            branch_id: self.branch.into(),
+                        },
+                    },
+                )
+                .map_err(|error| rutis::Error::msg(error.to_string()))?;
+            assert_eq!(claimed.claimed, vec!["shared-call-id".to_owned()]);
+            *self.adoption.lock().unwrap() = Some(adopted.adoption);
+            Ok(())
+        }
+    }
+
+    let Fixture {
+        host,
+        session,
+        session_ctx,
+        ..
+    } = fixture_with_config(
+        Arc::new(MockTools),
+        SessionConfig {
+            tools: None,
+            ..Default::default()
+        },
+    )
+    .await;
+    let registry = session.session_service::<ToolRegistry>().unwrap();
+    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dispatched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    ToolRegistry::register_contribution(
+        &registry,
+        &session_ctx,
+        ToolContribution {
+            definition: definition("claim_probe", "Claim probe", json!({"type": "object"})),
+            handler: Arc::new(ClaimingTool {
+                dropped: dropped.clone(),
+                dispatched: dispatched.clone(),
+            }),
+        },
+    )
+    .unwrap();
+
+    let adoption_a = Arc::new(std::sync::Mutex::new(None));
+    let adoption_b = Arc::new(std::sync::Mutex::new(None));
+    let part_a = session_ctx.plugin(CallerPart {
+        name: "CallerA",
+        registry: registry.clone(),
+        branch: "branch-a",
+        adoption: adoption_a.clone(),
+    });
+    let part_b = session_ctx.plugin(CallerPart {
+        name: "CallerB",
+        registry: registry.clone(),
+        branch: "branch-b",
+        adoption: adoption_b.clone(),
+    });
+    (&part_a).await.unwrap();
+    (&part_b).await.unwrap();
+    let id_a = adoption_a.lock().unwrap().clone().unwrap();
+    let id_b = adoption_b.lock().unwrap().clone().unwrap();
+
+    part_a.shutdown().await.unwrap();
+    assert_eq!(
+        dropped.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "unloading CallerA drops only CallerA's claim"
+    );
+    assert!(matches!(
+        registry.ordering(
+            id_a,
+            ToolCall {
+                id: "shared-call-id".into(),
+                name: "claim_probe".into(),
+                input: JsonObject::new(),
+            },
+        ),
+        Err(ToolError::Invalid { .. })
+    ));
+
+    let result_b = registry
+        .run(
+            RunCall {
+                adoption: id_b,
+                call: ToolCall {
+                    id: "shared-call-id".into(),
+                    name: "claim_probe".into(),
+                    input: JsonObject::new(),
+                },
+                caller: ToolExecutionContext {
+                    turn_id: "t".into(),
+                    request_id: "shared-req".into(),
+                    branch_id: "branch-b".into(),
+                },
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+        .expect("CallerB's adoption and claim survive CallerA's unload");
+    assert_eq!(
+        result_b.content,
+        ToolContent::Text("claimed:shared-call-id".into())
+    );
+    assert_eq!(dispatched.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    part_b.shutdown().await.unwrap();
+    host.close().await.unwrap();
 }

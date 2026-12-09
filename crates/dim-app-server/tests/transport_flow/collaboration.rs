@@ -910,25 +910,31 @@ async fn large_report_readback_survives_member_close_and_is_branch_local() {
         let read = tool(json!({"action":"result","resultId":result_id}));
         let registry = captured_registry.get().expect("leader ToolRegistry");
         store.largest_read.store(0, Ordering::SeqCst);
+        let declarations = registry.declarations();
+        let root = rutis::Ctx::root().unwrap();
+        let adoption = registry
+            .adopt(&root, declarations.tools, declarations.sources)
+            .expect("agent tool adopted")
+            .adoption;
         let direct = registry
-            .contributed("agent")
-            .expect("agent tool")
-            .handler
-            .execute(
-                ToolCall {
-                    id: "direct-result-read".into(),
-                    name: "agent".into(),
-                    input: serde_json::from_value(
-                        json!({"action":"result","resultId":result_id}),
-                    )
-                    .unwrap(),
+            .run(
+                dim_agent_capabilities::tool_registry::RunCall {
+                    adoption,
+                    call: ToolCall {
+                        id: "direct-result-read".into(),
+                        name: "agent".into(),
+                        input: serde_json::from_value(
+                            json!({"action":"result","resultId":result_id}),
+                        )
+                        .unwrap(),
+                    },
+                    caller: ToolExecutionContext {
+                        turn_id: "direct-result-read".into(),
+                        request_id: "direct-result-read".into(),
+                        branch_id: "main".into(),
+                    },
                 },
-                ToolExecutionContext {
-                    turn_id: "direct-result-read".into(),
-                    request_id: "direct-result-read".into(),
-                    branch_id: "main".into(),
-                },
-                CancellationToken::new(),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
             )
             .await
             .unwrap();
@@ -1269,7 +1275,7 @@ impl CapturedMemberSurface {
             .unwrap()
             .get(session_id)
             .expect("captured member registry")
-            .delegated_definitions()
+            .delegated_declarations()
             .into_iter()
             .map(|tool| tool.name)
             .collect();
@@ -9721,11 +9727,20 @@ async fn member_routes_are_authorized_only_after_the_owning_branch_consumes_the_
                 Some((event.id.clone(), input.clone(), source["approvalId"].as_str().unwrap().to_owned()))
             })
         }).await;
-        let decision = registry.get().unwrap().contributed("member_approval_allow").unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(2), decision.handler.execute(
-            ToolCall { id:"before-dispatch".into(), name:"member_approval_allow".into(), input:serde_json::from_value(json!({"approvalId":route})).unwrap() },
-            ToolExecutionContext { turn_id:"before-dispatch".into(), request_id:"before-dispatch".into(), branch_id:"main".into() },
-            CancellationToken::new(),
+        let reg = registry.get().unwrap();
+        let declarations = reg.declarations();
+        let root = rutis::Ctx::root().unwrap();
+        let adoption = reg
+            .adopt(&root, declarations.tools, declarations.sources)
+            .unwrap()
+            .adoption;
+        let result = tokio::time::timeout(Duration::from_secs(2), reg.run(
+            dim_agent_capabilities::tool_registry::RunCall {
+                adoption,
+                call: ToolCall { id:"before-dispatch".into(), name:"member_approval_allow".into(), input:serde_json::from_value(json!({"approvalId":route})).unwrap() },
+                caller: ToolExecutionContext { turn_id:"before-dispatch".into(), request_id:"before-dispatch".into(), branch_id:"main".into() },
+            },
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )).await.expect("an unconsumed source has no route and must not wait for a receipt").unwrap();
         let ToolContent::Text(result) = result.content else { panic!("decision result must be text"); };
         let result: Value = serde_json::from_str(&result).unwrap();

@@ -6091,26 +6091,31 @@ async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
         .unwrap()
         .clone()
         .expect("the Session registers its tools");
-    registry.definitions();
+    let declarations = registry.declarations();
+    let root = rutis::Ctx::root().unwrap();
+    let adoption = registry
+        .adopt(&root, declarations.tools, declarations.sources)
+        .unwrap()
+        .adoption;
     let result = registry
-        .contributed("branch")
-        .expect("the branch tool")
-        .handler
-        .execute(
-            ToolCall {
-                id: "parent-read".into(),
-                name: "branch".into(),
-                input: serde_json::json!({"action": "read", "branch": "main"})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
+        .run(
+            dim_agent_capabilities::tool_registry::RunCall {
+                adoption,
+                call: ToolCall {
+                    id: "parent-read".into(),
+                    name: "branch".into(),
+                    input: serde_json::json!({"action": "read", "branch": "main"})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+                caller: ToolExecutionContext {
+                    turn_id: "parent-read".into(),
+                    request_id: "parent-read".into(),
+                    branch_id: child.clone(),
+                },
             },
-            ToolExecutionContext {
-                turn_id: "parent-read".into(),
-                request_id: "parent-read".into(),
-                branch_id: child.clone(),
-            },
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )
         .await
         .unwrap();
@@ -13939,26 +13944,34 @@ async fn open_with_tool(
         .unwrap()
         .clone()
         .expect("the Session registers its tools");
-    registry.definitions();
-    let tool = registry.contributed("branch").expect("the branch tool");
-    tool.handler
-        .execute(
-            ToolCall {
-                id: "call".into(),
-                name: "branch".into(),
-                input: serde_json::json!({"action": "create", "prompt": prompt, "at": at})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
+    let declarations = registry.declarations();
+    let root = rutis::Ctx::root().unwrap();
+    let adoption = registry
+        .adopt(&root, declarations.tools, declarations.sources)
+        .expect("branch tool adopted")
+        .adoption;
+    registry
+        .run(
+            dim_agent_capabilities::tool_registry::RunCall {
+                adoption,
+                call: ToolCall {
+                    id: "call".into(),
+                    name: "branch".into(),
+                    input: serde_json::json!({"action": "create", "prompt": prompt, "at": at})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+                caller: ToolExecutionContext {
+                    turn_id: "turn".into(),
+                    request_id: "request".into(),
+                    branch_id: opener.into(),
+                },
             },
-            ToolExecutionContext {
-                turn_id: "turn".into(),
-                request_id: "request".into(),
-                branch_id: opener.into(),
-            },
-            CancellationToken::new(),
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )
         .await
+        .map_err(|error| HostError::failed(error.to_string()))
 }
 
 fn tool_refusal(result: &ToolResult) -> (String, String) {

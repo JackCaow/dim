@@ -1,13 +1,13 @@
 use crate::{
-    error::{EventHubError, TRANSPORT, sessions_code},
+    error::{EventHubError, TRANSPORT},
     hub::Shared,
-    model::{Origin, SubscribeRequest, Target, source_of, validate_subscribe},
+    model::{SubscribeReply, SubscribeRequest, Target, source_of, validate_subscribe},
     store::Subscription,
     text::{digest, stamp},
 };
-use dim_agent_types::markup::escaped;
+use dim_agent_types::{InputBlock, InputMessageData, InputMode, markup::escaped};
+use dim_app_server::{Sessions, SessionsErrorKind};
 use jiff::Timestamp;
-use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PER_SESSION_LIMIT: usize = 32;
@@ -15,9 +15,8 @@ const TOTAL_LIMIT: usize = 1024;
 
 pub(crate) async fn subscribe(
     shared: &Shared,
-    origin: Origin,
     request: SubscribeRequest,
-) -> Result<Value, EventHubError> {
+) -> Result<SubscribeReply, EventHubError> {
     let crate::model::CheckedSubscribe { types, matches } = validate_subscribe(&request)?;
     for pattern in &types {
         match source_of(pattern) {
@@ -63,7 +62,7 @@ pub(crate) async fn subscribe(
         matches,
         target: target.clone(),
         mode: request.mode,
-        origin,
+        origin: request.origin,
         created_at: stamp(Timestamp::now()),
         last_failure: None,
     };
@@ -80,12 +79,12 @@ pub(crate) async fn subscribe(
             Ok(()) => {
                 written.insert(source.clone(), digest);
             }
-            Err(error) if error.code == "publication_unknown" => {
+            Err(error) if error.code() == "publication_unknown" => {
                 written.insert(source.clone(), digest);
             }
             Err(error) => {
                 let mut retiring: Vec<&String> = written.keys().collect();
-                if error.code == TRANSPORT {
+                if error.code() == TRANSPORT {
                     retiring.push(source);
                 }
                 retire_unguarded(shared, &target, &subscription.id, retiring.into_iter()).await;
@@ -110,7 +109,9 @@ pub(crate) async fn subscribe(
         })
         .await;
     match outcome {
-        Ok(()) => Ok(json!({ "subscriptionId": subscription.id })),
+        Ok(()) => Ok(SubscribeReply {
+            subscription_id: subscription.id,
+        }),
         Err(error) => {
             retire_unguarded(shared, &target, &subscription.id, written.keys()).await;
             Err(error)
@@ -120,27 +121,29 @@ pub(crate) async fn subscribe(
 
 pub(crate) async fn unsubscribe(
     shared: &Shared,
+    session_id: &str,
     subscription_id: &str,
-) -> Result<Value, EventHubError> {
+) -> Result<(), EventHubError> {
     let Some(target) = shared
         .store
         .read()
         .into_iter()
-        .find(|subscription| subscription.id == subscription_id)
+        .find(|subscription| {
+            subscription.id == subscription_id && subscription.target.session_id == session_id
+        })
         .map(|subscription| subscription.target)
     else {
         return Err(subscription_unknown(subscription_id));
     };
     let _session = shared.state.session_lock(&target.session_id).await;
     let id = subscription_id.to_owned();
+    let owner_session = session_id.to_owned();
     let removed = shared
         .store
         .change(move |document| {
-            let Some(index) = document
-                .subscriptions
-                .iter()
-                .position(|subscription| subscription.id == id)
-            else {
+            let Some(index) = document.subscriptions.iter().position(|subscription| {
+                subscription.id == id && subscription.target.session_id == owner_session
+            }) else {
                 return Err(subscription_unknown(&id));
             };
             Ok((true, document.subscriptions.remove(index)))
@@ -151,11 +154,11 @@ pub(crate) async fn unsubscribe(
             retire_guide(shared, &removed.target, &removed.id, &source).await;
         }
     }
-    Ok(json!({}))
+    Ok(())
 }
 
 pub(crate) fn subscription_unknown(id: &str) -> EventHubError {
-    EventHubError::new("subscription_unknown", format!("no subscription {id}"))
+    EventHubError::subscription_unknown(format!("no subscription {id}"))
 }
 
 fn named_sources(subscription: &Subscription) -> BTreeSet<String> {
@@ -180,19 +183,15 @@ fn check_limits_in(subscriptions: &[Subscription], target: &Target) -> Result<()
         .filter(|subscription| subscription.target.session_id == target.session_id)
         .count();
     if per_session >= PER_SESSION_LIMIT {
-        return Err(EventHubError::new(
-            "limit_reached",
-            format!(
-                "Session {} has {PER_SESSION_LIMIT} subscriptions",
-                target.session_id
-            ),
-        ));
+        return Err(EventHubError::limit_reached(format!(
+            "Session {} has {PER_SESSION_LIMIT} subscriptions",
+            target.session_id
+        )));
     }
     if subscriptions.len() >= TOTAL_LIMIT {
-        return Err(EventHubError::new(
-            "limit_reached",
-            format!("the host has {TOTAL_LIMIT} subscriptions"),
-        ));
+        return Err(EventHubError::limit_reached(format!(
+            "the host has {TOTAL_LIMIT} subscriptions"
+        )));
     }
     Ok(())
 }
@@ -228,46 +227,49 @@ async fn write_guide(
 }
 
 pub(crate) async fn write_live_guide(
-    service: &dyn rutis_bridge::session::HostDispatch,
+    service: &Sessions,
     target: &Target,
     submission_id: String,
     source: &str,
     guide: &str,
 ) -> Result<(), EventHubError> {
-    let write = json!({
-        "mode": "append",
-        "submission_id": submission_id,
-        "blocks": [{
-            "type": "raw",
-            "text": guide_block(source, Some(guide)),
-            "key": guide_key(source),
+    let write = InputMessageData {
+        submission_id: Some(submission_id),
+        mode: Some(InputMode::Append),
+        blocks: vec![InputBlock::Raw {
+            text: guide_block(source, Some(guide)),
+            key: Some(guide_key(source)),
+            retire: false,
         }],
-    });
+        ..Default::default()
+    };
     match crate::publish::write_published(service, &target.session_id, &target.branch_id, write)
         .await
     {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(failure)) => Err(EventHubError::new(
-            sessions_code(&failure.code),
-            format!("the guide input was refused: {}", failure.message),
-        )),
-        Err(message) => Err(EventHubError::transport(format!(
-            "the guide input was not delivered: {message}"
-        ))),
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let kind = error.kind();
+            let message = if kind == SessionsErrorKind::Transport {
+                format!("the guide input was not delivered: {error}")
+            } else {
+                format!("the guide input was refused: {error}")
+            };
+            Err(EventHubError::from_sessions_kind(kind, message))
+        }
     }
 }
 
 async fn retire_guide(shared: &Shared, target: &Target, subscription_id: &str, source: &str) {
-    let write = json!({
-        "mode": "append",
-        "submission_id": retire_submission(subscription_id, source),
-        "blocks": [{
-            "type": "raw",
-            "text": guide_block(source, None),
-            "key": guide_key(source),
-            "retire": true,
+    let write = InputMessageData {
+        submission_id: Some(retire_submission(subscription_id, source)),
+        mode: Some(InputMode::Append),
+        blocks: vec![InputBlock::Raw {
+            text: guide_block(source, None),
+            key: Some(guide_key(source)),
+            retire: true,
         }],
-    });
+        ..Default::default()
+    };
     let _ = crate::publish::write_published(
         shared.sessions.as_ref(),
         &target.session_id,

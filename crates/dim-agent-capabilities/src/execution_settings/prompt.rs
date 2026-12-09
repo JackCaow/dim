@@ -188,7 +188,8 @@ impl DynPlugin for SettingsTool {
         Box::pin(async move {
             let host = ctx.require_at(&self.host)?;
             let tools = ctx.require_at(&self.tools)?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: definition(),

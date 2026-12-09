@@ -2,7 +2,8 @@ use crate::support;
 
 use dim_agent_types::InputMode;
 use dim_event_hub::{
-    DeclareRequest, EventSubscriptions, PublishRequest, SubscriptionCall, ToTarget, TypeDeclaration,
+    DeclareRequest, EventHub, PublishRequest, SubscribeRequest, SubscribeTarget, ToTarget,
+    TypeDeclaration,
 };
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -46,12 +47,8 @@ fn event_to(id: &str, sessions: &[&str]) -> PublishRequest {
     request
 }
 
-fn app_code(error: &dim_agent_capabilities::methods::RpcError) -> String {
-    error
-        .data
-        .as_ref()
-        .map(|data| data.app_error.clone())
-        .unwrap_or_default()
+fn app_code(error: &dim_event_hub::EventHubError) -> String {
+    error.code().to_owned()
 }
 
 fn ci_declaration() -> DeclareRequest {
@@ -113,7 +110,7 @@ async fn a_failed_subscription_file_write_retires_the_guide() {
         .unwrap_err();
     assert_eq!(app_code(&error), "storage", "{error:?}");
     drop(blocked);
-    assert!(fixture.subscriptions(None).await.is_empty());
+    assert!(fixture.subscriptions(None).is_empty());
 
     let calls = fixture.sessions.calls();
     assert_eq!(calls.len(), 2, "{calls:?}");
@@ -155,7 +152,7 @@ async fn a_transport_failure_answers_transport_and_keeps_the_subscription() {
     let receipt = fixture.producer.publish(event("unknown")).await.unwrap();
     assert_eq!(receipt["deliveries"][0]["status"], json!("failed"));
     assert_eq!(receipt["deliveries"][0]["code"], json!("transport"));
-    let stored = fixture.subscriptions(None).await;
+    let stored = fixture.subscriptions(None);
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(stored[0]["id"], json!(subscription));
     assert_eq!(
@@ -174,7 +171,7 @@ async fn a_subscribe_whose_guide_write_fails_in_transport_stores_nothing() {
         .await
         .unwrap_err();
     assert_eq!(app_code(&error), "transport", "{error:?}");
-    assert!(fixture.subscriptions(None).await.is_empty());
+    assert!(fixture.subscriptions(None).is_empty());
     assert!(!fixture.file().exists());
 
     let calls = fixture.sessions.calls();
@@ -209,7 +206,7 @@ async fn a_publish_last_failure_changes_are_one_transaction() {
             .iter()
             .all(|entry| entry["status"] == json!("failed"))
     );
-    let stored = fixture.subscriptions(None).await;
+    let stored = fixture.subscriptions(None);
     let stamps: Vec<&str> = stored
         .iter()
         .map(|subscription| subscription["lastFailure"]["at"].as_str().unwrap())
@@ -233,7 +230,7 @@ async fn a_publish_last_failure_changes_are_one_transaction() {
     let receipt = fixture.producer.publish(event("second")).await.unwrap();
     assert_eq!(receipt["deliveries"][0]["status"], json!("failed"));
     assert_eq!(receipt["deliveries"][2]["status"], json!("delivered"));
-    let stored = fixture.subscriptions(None).await;
+    let stored = fixture.subscriptions(None);
     assert!(
         stored
             .iter()
@@ -245,7 +242,7 @@ async fn a_publish_last_failure_changes_are_one_transaction() {
 
     let receipt = fixture.producer.publish(event("third")).await.unwrap();
     assert_eq!(receipt["deliveries"][2]["status"], json!("delivered"));
-    let stored = fixture.subscriptions(None).await;
+    let stored = fixture.subscriptions(None);
     let codes: Vec<Value> = stored
         .iter()
         .map(|subscription| subscription["lastFailure"]["code"].clone())
@@ -266,7 +263,7 @@ async fn the_subscription_limits_answer_limit_reached() {
     let error = full.subscribe("full", &["im.*"], None).await.unwrap_err();
     assert_eq!(app_code(&error), "limit_reached");
     full.subscribe("room", &["im.*"], None).await.unwrap();
-    assert_eq!(full.subscriptions(Some("full")).await.len(), 32);
+    assert_eq!(full.subscriptions(Some("full")).len(), 32);
 
     let total = directory();
     seed(total.path(), 1024, "many");
@@ -318,15 +315,22 @@ async fn another_rows_source_is_duplicate_and_an_unloaded_source_loses_its_types
     second.declare(ci.clone()).await.unwrap();
     second.declare(ci.clone()).await.unwrap();
     let error = fixture.producer.declare(ci).await.unwrap_err();
-    assert_eq!(error.code, "duplicate_source");
+    assert_eq!(error.code(), "duplicate_source");
 
     let subscription = fixture
         .subscribe("subscriber", &["ci.*"], None)
         .await
         .unwrap();
-    assert_eq!(fixture.subscriptions(None).await.len(), 1);
+    assert_eq!(fixture.subscriptions(None).len(), 1);
     view.shutdown().await.unwrap();
-    let sources = fixture.call("eventhub.sources", json!({})).await.unwrap();
+    let sources = serde_json::to_value(
+        fixture
+            .root
+            .get::<EventHub>()
+            .expect("EventHub provides its face")
+            .sources(),
+    )
+    .unwrap();
     let sources = sources["sources"].as_array().unwrap();
     assert!(
         sources.iter().all(|source| source["source"] != json!("ci")),
@@ -336,7 +340,7 @@ async fn another_rows_source_is_duplicate_and_an_unloaded_source_loses_its_types
         sources.iter().any(|source| source["source"] == json!("im")),
         "{sources:?}"
     );
-    let stored = fixture.subscriptions(None).await;
+    let stored = fixture.subscriptions(None);
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0]["id"], json!(subscription));
 }
@@ -382,14 +386,11 @@ async fn a_subscribe_reads_every_guide_before_it_writes_one() {
         "{calls:?}"
     );
     assert_eq!(
-        fixture.subscriptions(None).await.len(),
+        fixture.subscriptions(None).len(),
         1,
         "the subscription is stored"
     );
-    assert_eq!(
-        fixture.subscriptions(None).await[0]["id"],
-        json!(subscription)
-    );
+    assert_eq!(fixture.subscriptions(None)[0]["id"], json!(subscription));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -399,7 +400,14 @@ async fn a_producer_that_applied_first_declares_on_the_notice() {
     wait_for("the ready notice", || fixture.producer.hub().is_some()).await;
     let im = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let sources = fixture.call("eventhub.sources", json!({})).await.unwrap();
+            let sources = serde_json::to_value(
+                fixture
+                    .root
+                    .get::<EventHub>()
+                    .expect("EventHub provides its face")
+                    .sources(),
+            )
+            .unwrap();
             if let Some(im) = sources["sources"]
                 .as_array()
                 .unwrap()
@@ -465,7 +473,7 @@ async fn a_concurrent_unsubscribe_does_not_retire_a_guide_being_written() {
             .all(|call| call.key_use() != Some("retire")),
         "no retire of the key follows the live guide: {calls:?}"
     );
-    let stored = fixture.subscriptions(Some("branch")).await;
+    let stored = fixture.subscriptions(Some("branch"));
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(stored[0]["id"], json!(created));
 }
@@ -493,17 +501,20 @@ async fn an_omitted_branch_is_resolved_before_the_session_lock() {
     .await
     .expect("the first subscribe holds the Session lock across its guide write");
 
-    let service = fixture.root.get::<EventSubscriptions>().unwrap();
+    let service = fixture.root.get::<EventHub>().unwrap();
     let (called, queued) = tokio::sync::oneshot::channel();
     let subscribing = tokio::spawn(async move {
         let _ = called.send(());
         service
-            .subscribe(SubscriptionCall {
-                session_id: "session".into(),
+            .subscribe(SubscribeRequest {
+                origin: dim_event_hub::Origin::Client,
                 types: vec!["im.*".into()],
                 matches: None,
+                target: SubscribeTarget {
+                    session_id: "session".into(),
+                    branch_id: None,
+                },
                 mode: None,
-                branch_id: None,
             })
             .await
     });
@@ -545,10 +556,10 @@ async fn an_omitted_branch_is_resolved_before_the_session_lock() {
         );
     }
 
-    let stored = fixture.subscriptions(Some("session")).await;
+    let stored = fixture.subscriptions(Some("session"));
     let created = stored
         .iter()
-        .find(|subscription| subscription["id"] == subscribed["subscriptionId"])
+        .find(|subscription| subscription["id"] == json!(subscribed.subscription_id))
         .expect("the subscribe stored its subscription");
     assert_eq!(
         created["target"]["branchId"],
@@ -568,7 +579,7 @@ async fn a_refused_partial_creation_retires_the_guides_it_wrote() {
         .await
         .unwrap_err();
     assert_eq!(app_code(&error), "rejected", "{error:?}");
-    assert!(fixture.subscriptions(None).await.is_empty());
+    assert!(fixture.subscriptions(None).is_empty());
 
     let calls = fixture.sessions.calls();
     assert_eq!(calls.len(), 3, "{calls:?}");
@@ -602,55 +613,72 @@ async fn a_host_without_session_files_truncates() {
 }
 
 #[tokio::test]
-async fn the_subscription_service_answers_the_same_through_the_binding_and_the_face() {
-    use dim_event_hub::{EventSubscriptions, ListCall, SubscriptionCall, UnsubscribeCall};
-    use rutis_bridge::session::call_service;
+async fn the_face_answers_the_same_in_process_and_across_the_wire() {
+    use dim_event_hub::{
+        EventHub, ListSubscriptionsRequest, Origin, SubscribeRequest, SubscribeTarget,
+        UnsubscribeRequest,
+    };
+    use rutis::host::CtxHost;
+    use rutis_bridge::session::{HostDispatch, call_service, host_key};
 
     let directory = directory();
     let fixture = Fixture::mount(directory.path()).await;
     fixture.producer.declare(im_declaration()).await.unwrap();
-    let binding = fixture.root.get::<EventSubscriptions>().unwrap();
+    assert!(
+        fixture
+            .root
+            .get_at::<dyn HostDispatch>(&host_key("eventSubscriptions"))
+            .is_none(),
+        "the retired eventSubscriptions face is absent"
+    );
+    let face = fixture.root.get::<EventHub>().unwrap();
 
-    let sources: Value = call_service(&fixture.root, "eventSubscriptions", "sources", ())
+    let sources: Value = call_service(&fixture.root, "eventHub", "sources", ())
         .await
         .unwrap();
-    assert_eq!(binding.sources(), sources);
+    assert_eq!(serde_json::to_value(face.sources()).unwrap(), sources);
 
-    let call = SubscriptionCall {
-        session_id: "session".into(),
+    let call = SubscribeRequest {
+        origin: Origin::Client,
         types: vec!["im.*".into()],
         matches: Some(std::collections::BTreeMap::from([(
             "channel".into(),
             "review".into(),
         )])),
+        target: SubscribeTarget {
+            session_id: "session".into(),
+            branch_id: Some("main".into()),
+        },
         mode: Some(InputMode::Queue),
-        branch_id: Some("main".into()),
     };
-    let subscribed: Value = call_service(&fixture.root, "eventSubscriptions", "subscribe", (call,))
+    let subscribed: Value = call_service(&fixture.root, "eventHub", "subscribe", (call,))
         .await
         .unwrap();
     let id = subscribed["subscriptionId"].as_str().unwrap().to_owned();
 
     let other: Value = call_service(
         &fixture.root,
-        "eventSubscriptions",
+        "eventHub",
         "subscribe",
-        (SubscriptionCall {
-            session_id: "other-session".into(),
+        (SubscribeRequest {
+            origin: Origin::Tool,
             types: vec!["im.*".into()],
             matches: None,
+            target: SubscribeTarget {
+                session_id: "other-session".into(),
+                branch_id: Some("main".into()),
+            },
             mode: Some(InputMode::Queue),
-            branch_id: Some("main".into()),
         },),
     )
     .await
     .unwrap();
     let other_list: Value = call_service(
         &fixture.root,
-        "eventSubscriptions",
+        "eventHub",
         "list",
-        (ListCall {
-            session_id: "other-session".into(),
+        (ListSubscriptionsRequest {
+            session_id: Some("other-session".into()),
         },),
     )
     .await
@@ -669,21 +697,20 @@ async fn the_subscription_service_answers_the_same_through_the_binding_and_the_f
             .iter()
             .any(|call| call.session_id == "other-session")
     );
-    let removed: Value = call_service(
+    call_service::<Value>(
         &fixture.root,
-        "eventSubscriptions",
+        "eventHub",
         "unsubscribe",
-        (UnsubscribeCall {
+        (UnsubscribeRequest {
             session_id: "other-session".into(),
             subscription_id: other["subscriptionId"].as_str().unwrap().into(),
         },),
     )
     .await
     .unwrap();
-    assert_eq!(removed, json!({}));
 
-    let typed = binding
-        .unsubscribe(UnsubscribeCall {
+    let typed = face
+        .unsubscribe(UnsubscribeRequest {
             session_id: "other".into(),
             subscription_id: id.clone(),
         })
@@ -691,9 +718,9 @@ async fn the_subscription_service_answers_the_same_through_the_binding_and_the_f
         .unwrap_err();
     let through_face = call_service::<Value>(
         &fixture.root,
-        "eventSubscriptions",
+        "eventHub",
         "unsubscribe",
-        (UnsubscribeCall {
+        (UnsubscribeRequest {
             session_id: "other".into(),
             subscription_id: id.clone(),
         },),
@@ -701,16 +728,50 @@ async fn the_subscription_service_answers_the_same_through_the_binding_and_the_f
     .await
     .expect_err("another Session's subscription is unknown");
     assert_eq!(through_face.code(), Some("subscription_unknown"));
-    assert!(through_face.to_string().contains(&typed.message));
+    assert_eq!(
+        through_face.data(),
+        Some(json!({"code": typed.code(), "message": typed.message()})),
+        "{through_face:?}"
+    );
 
-    let list = ListCall {
-        session_id: "session".into(),
+    let unknown_type = call_service::<Value>(
+        &fixture.root,
+        "eventHub",
+        "subscribe",
+        (SubscribeRequest {
+            origin: Origin::Client,
+            types: vec!["im.missing".into()],
+            matches: None,
+            target: SubscribeTarget {
+                session_id: "session".into(),
+                branch_id: Some("main".into()),
+            },
+            mode: None,
+        },),
+    )
+    .await
+    .expect_err("undeclared type is refused");
+    assert_eq!(unknown_type.code(), Some("unknown_type"));
+    assert_eq!(
+        unknown_type
+            .data()
+            .and_then(|data| data["code"].as_str().map(str::to_owned)),
+        Some("unknown_type".into()),
+        "{unknown_type:?}"
+    );
+
+    let extra_arg = call_service::<Value>(&fixture.root, "eventHub", "sources", (json!(1),))
+        .await
+        .expect_err("extra arguments are refused");
+    assert_eq!(extra_arg.code(), Some("bad-argument"), "{extra_arg:?}");
+
+    let list = ListSubscriptionsRequest {
+        session_id: Some("session".into()),
     };
-    let through_face: Value =
-        call_service(&fixture.root, "eventSubscriptions", "list", (list.clone(),))
-            .await
-            .unwrap();
-    assert_eq!(binding.list(list), through_face);
+    let through_face: Value = call_service(&fixture.root, "eventHub", "list", (list.clone(),))
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(face.list(list)).unwrap(), through_face);
     assert_eq!(
         through_face["subscriptions"][0]["match"],
         json!({"channel": "review"})
@@ -722,17 +783,17 @@ async fn the_subscription_service_answers_the_same_through_the_binding_and_the_f
         "the subscription is listed: {through_face}"
     );
 
-    binding
-        .unsubscribe(UnsubscribeCall {
-            session_id: "session".into(),
-            subscription_id: id.clone(),
-        })
-        .await
-        .unwrap();
+    face.unsubscribe(UnsubscribeRequest {
+        session_id: "session".into(),
+        subscription_id: id.clone(),
+    })
+    .await
+    .unwrap();
     assert_eq!(
-        binding.list(ListCall {
-            session_id: "session".into()
-        })["subscriptions"]
+        serde_json::to_value(face.list(ListSubscriptionsRequest {
+            session_id: Some("session".into())
+        }))
+        .unwrap()["subscriptions"]
             .as_array()
             .map(Vec::len),
         Some(0)
@@ -750,7 +811,7 @@ async fn a_refused_publish_reads_no_target_default() {
         .publish(unknown_source)
         .await
         .expect_err("the source is refused");
-    assert_eq!(error.code, "unknown_source", "{error:?}");
+    assert_eq!(error.code(), "unknown_source", "{error:?}");
     assert_eq!(
         fixture.sessions.default_reads(),
         0,
@@ -764,7 +825,7 @@ async fn a_refused_publish_reads_no_target_default() {
         .publish(unknown_type)
         .await
         .expect_err("the type is refused");
-    assert_eq!(error.code, "unknown_type", "{error:?}");
+    assert_eq!(error.code(), "unknown_type", "{error:?}");
     assert_eq!(
         fixture.sessions.default_reads(),
         0,
@@ -889,13 +950,22 @@ async fn a_subscribe_checks_the_type_before_it_resolves_the_branch() {
     let (_directory, fixture) = mounted().await;
     let before = fixture.sessions.default_reads();
     let error = fixture
-        .call(
-            "eventhub.subscribe",
-            json!({"types": ["im.unknown"], "target": {"sessionId": "cold"}}),
-        )
+        .root
+        .get::<EventHub>()
+        .expect("EventHub provides its face")
+        .subscribe(SubscribeRequest {
+            origin: dim_event_hub::Origin::Client,
+            types: vec!["im.unknown".into()],
+            matches: None,
+            target: SubscribeTarget {
+                session_id: "cold".into(),
+                branch_id: None,
+            },
+            mode: None,
+        })
         .await
         .unwrap_err();
-    assert_eq!(app_code(&error), "unknown_type");
+    assert_eq!(error.code(), "unknown_type");
     assert_eq!(
         fixture.sessions.default_reads(),
         before,

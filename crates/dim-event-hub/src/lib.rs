@@ -1,35 +1,33 @@
-mod bridge;
 mod catalog;
 mod error;
+mod face;
 mod hub;
-mod management;
 mod model;
 mod publish;
 mod session;
 mod state;
 mod store;
 mod subscribe;
-mod subscriptions;
 mod text;
 
 use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope};
-use dim_app_server::{ProcessActivity, methods::ManagementMethods};
+use dim_app_server::{ProcessActivity, Sessions};
+pub use face::EventHub;
 use hub::Shared;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{HostDispatch, host_key};
 use std::sync::Arc;
 
-pub use bridge::EventHub;
 pub use catalog::{SourceReport, TypeReport};
 pub use error::EventHubError;
 pub use model::{
-    DeclareRequest, ListRequest, PublishRequest, SubscribeRequest, SubscribeTarget, ToTarget,
-    TypeDeclaration, UnsubscribeRequest,
+    DeclareRequest, ListSubscriptionsRequest, Origin, PublishRequest, SourcesReply, SubscribeReply,
+    SubscribeRequest, SubscribeTarget, SubscriptionsReply, ToTarget, TypeDeclaration,
+    UnsubscribeRequest,
 };
+pub use publish::{Delivery, FailedCode, GoneCode, Receipt};
 pub use state::InstanceState;
 pub use store::{GuideRecord, LastFailure, SUBSCRIPTIONS_FILE, Subscription};
-pub use subscriptions::{EventSubscriptions, ListCall, SubscriptionCall, UnsubscribeCall};
 pub use text::{ENTRY, EventHubTexts};
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -66,9 +64,6 @@ pub fn install(builder: &mut AgentBuilder) {
 
 pub fn install_with(builder: &mut AgentBuilder, texts: EventHubTexts) {
     dim_agent_runtime::names::register::<EventHub>(builder.catalog_mut(), None);
-    builder
-        .catalog_mut()
-        .register_shared(dim_agent_runtime::names::name_of::<EventSubscriptions>());
     builder
         .catalog_mut()
         .register_shared(dim_agent_runtime::names::name_of::<EventHub>());
@@ -117,8 +112,7 @@ impl DynPlugin for EventHubAdmissionHost {
 
 pub struct EventHubPlugin {
     files: Key<dim_app_server::plugin_files::PluginFiles>,
-    methods: Key<ManagementMethods>,
-    sessions: Key<dyn HostDispatch>,
+    sessions: Key<Sessions>,
     parts: Key<PartRegistry>,
     hub: Key<EventHub>,
     activity: Key<ProcessActivity>,
@@ -134,8 +128,7 @@ impl EventHubPlugin {
     ) -> rutis::Result<Self> {
         Ok(Self {
             files: names.key()?,
-            methods: names.key()?,
-            sessions: host_key("sessions"),
+            sessions: names.key()?,
             parts: names.key()?,
             hub: names.key()?,
             activity: names.key()?,
@@ -152,7 +145,6 @@ impl DynPlugin for EventHubPlugin {
     fn injects(&self) -> Vec<TypeKey> {
         vec![
             self.files.erase(),
-            self.methods.erase(),
             self.sessions.erase(),
             self.parts.erase(),
             self.activity.erase(),
@@ -176,23 +168,7 @@ impl DynPlugin for EventHubPlugin {
                 store,
                 stop: ctx.cancellation_token(),
             });
-            ctx.provide_as::<EventHub>(Arc::new(EventHub {
-                shared: shared.clone(),
-            }))?;
-            let subscriptions = Arc::new(EventSubscriptions::new(shared.clone()));
-            ctx.provide_as::<EventSubscriptions>(subscriptions.clone())?;
-            ctx.provide_at::<dyn HostDispatch>(
-                host_key("eventSubscriptions"),
-                Arc::new(bridge::ForeignEventSubscriptions {
-                    service: subscriptions,
-                }),
-            )?;
-            ctx.provide_at::<dyn HostDispatch>(
-                host_key("eventHub"),
-                Arc::new(bridge::ForeignEventHub {
-                    shared: shared.clone(),
-                }),
-            )?;
+            ctx.provide_as::<EventHub>(Arc::new(EventHub::new(shared.clone())))?;
             {
                 let shared = shared.clone();
                 let reconciliation = tokio::spawn(publish::reconcile(shared));
@@ -205,14 +181,6 @@ impl DynPlugin for EventHubPlugin {
                     Ok(())
                 })?;
             }
-            let methods = ctx.require_at(&self.methods)?;
-            ManagementMethods::register_handler(
-                &methods,
-                ctx,
-                management::NAMESPACE,
-                management::declarations(),
-                management::handler(shared.clone()),
-            )?;
             {
                 let shared = shared.clone();
                 ctx.listen::<dim_app_server::SessionDeleted>()

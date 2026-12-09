@@ -820,7 +820,8 @@ pub(super) fn install(
             if !allow {
                 def.risk = Some("session".into());
             }
-            tools.register(
+            ToolRegistry::register_contribution(
+                tools,
                 ctx,
                 ToolContribution {
                     definition: def,

@@ -3,7 +3,8 @@ use crate::{
     host::{ModelSettings, ToolExecutionContext},
     prompt::{Prompt, ToolAdoptOutcome},
     tool_registry::{
-        ToolCallPublication, ToolClaim, ToolContribution, ToolRegistry, ToolSourceSet, project,
+        AdoptionId, ClaimCalls, ReleaseClaims, ToolCallPublication, ToolRegistry, ToolSourcesView,
+        project,
     },
 };
 use dim_agent_runtime::{
@@ -23,17 +24,17 @@ use std::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 struct Snapshot {
-    tools: HashMap<String, Arc<ToolContribution>>,
+    adoption: AdoptionId,
+    definitions: HashMap<String, ToolDefinition>,
     visible: HashSet<String>,
     delegated: HashSet<String>,
-    _sets: Vec<Arc<ToolSourceSet>>,
     legacy: HashMap<String, crate::mcp_names::LegacyAlias>,
-    claims: HashMap<String, Box<dyn ToolClaim>>,
+    claimed_calls: Vec<String>,
 }
 
 #[derive(Default)]
 struct State {
-    pins: Vec<(u64, Vec<Arc<ToolSourceSet>>)>,
+    pins: Vec<(u64, AdoptionId)>,
     adopted: Option<ToolSetAdoption>,
     declares_tools: bool,
     snapshots: HashMap<String, Snapshot>,
@@ -45,8 +46,29 @@ pub enum AdmitError {
     Unoffered(String),
 }
 
+struct PinGuard<'a> {
+    registry: &'a ToolRegistry,
+    id: Option<AdoptionId>,
+}
+
+impl PinGuard<'_> {
+    fn keep(mut self) -> AdoptionId {
+        self.id.take().expect("pin is held")
+    }
+}
+
+impl Drop for PinGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.registry.release(id);
+        }
+    }
+}
+
 pub struct ToolBinding {
     registry: Arc<ToolRegistry>,
+    ctx: Ctx,
+    branch_id: String,
     origins: Arc<crate::mcp_names::LegacyOrigins>,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
@@ -106,24 +128,30 @@ fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
     }
 }
 
-fn current(registry: &ToolRegistry) -> (ToolSetAdoption, Vec<Arc<ToolSourceSet>>) {
-    let (tools, sets) = registry.snapshot();
-    let adoption = ToolSetAdoption {
-        tools,
-        tool_sources: sets
-            .iter()
-            .map(|set| ToolSourceVersion {
-                key: set.key.clone(),
-                version: set.version.clone(),
-            })
-            .collect(),
-    };
-    (adoption, sets)
-}
-
 impl ToolBinding {
+    fn current(&self) -> dim_agent_runtime::Result<(ToolSetAdoption, PinGuard<'_>)> {
+        let declared = self.registry.declarations();
+        let adoption = self
+            .registry
+            .adopt(&self.ctx, declared.tools.clone(), declared.sources.clone())
+            .map_err(|error| match error {
+                crate::tool_registry::ToolError::Closed { message } => AgentError::Closed(message),
+                other => AgentError::InvalidInput(other.to_string()),
+            })?;
+        Ok((
+            ToolSetAdoption {
+                tools: declared.tools,
+                tool_sources: declared.sources,
+            },
+            PinGuard {
+                registry: &self.registry,
+                id: Some(adoption.adoption),
+            },
+        ))
+    }
+
     pub fn effective_mode(&self) -> ToolMode {
-        self.registry.effective_tool_mode_now()
+        self.registry.effective_mode()
     }
 
     pub fn bind(
@@ -134,34 +162,36 @@ impl ToolBinding {
         tool_sources: &[ToolSourceVersion],
         mode: ToolMode,
     ) -> Result<Vec<ToolDefinition>, String> {
-        let sets = tool_sources
-            .iter()
-            .map(|source| {
-                self.registry
-                    .source(&source.key, &source.version)
-                    .ok_or_else(|| {
-                        format!(
-                            "tool source {}@{} is unavailable",
-                            source.key, source.version
-                        )
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let mode = match mode.entry_tool() {
             Some(entry) if tools.iter().any(|tool| tool.name == entry) => mode,
             _ => ToolMode::Normal,
         };
         let (visible, delegated) = project(mode, tools);
-        self.bind_snapshot(request_id, &visible, &delegated, sets)?;
-        let mut state = self.state.lock().unwrap();
-        if let Some(newest) = state
-            .pins
-            .iter()
-            .map(|(sequence, _)| *sequence)
-            .filter(|sequence| *sequence <= through)
-            .max()
-        {
-            state.pins.retain(|(sequence, _)| *sequence >= newest);
+        self.bind_snapshot(request_id, &visible, &delegated, tool_sources)?;
+        let evicted = {
+            let mut state = self.state.lock().unwrap();
+            let mut evicted = Vec::new();
+            if let Some(newest) = state
+                .pins
+                .iter()
+                .map(|(sequence, _)| *sequence)
+                .filter(|sequence| *sequence <= through)
+                .max()
+            {
+                let mut kept = Vec::with_capacity(state.pins.len());
+                for (sequence, id) in std::mem::take(&mut state.pins) {
+                    if sequence >= newest {
+                        kept.push((sequence, id));
+                    } else {
+                        evicted.push(id);
+                    }
+                }
+                state.pins = kept;
+            }
+            evicted
+        };
+        for id in evicted {
+            self.registry.release(id);
         }
         Ok(visible)
     }
@@ -172,10 +202,23 @@ impl ToolBinding {
         mode: ToolMode,
         declared: Option<&[ToolDefinition]>,
     ) -> Result<Vec<ToolDefinition>, String> {
-        let (definitions, sets) = self.registry.snapshot();
-        let tools = declared.unwrap_or(&definitions);
-        let (visible, delegated) = project(self.registry.effective_of_mode(mode), tools);
-        self.bind_snapshot(request_id, &visible, &delegated, sets)?;
+        let current = self.registry.declarations();
+        let pin = PinGuard {
+            registry: &self.registry,
+            id: Some(
+                self.registry
+                    .adopt(&self.ctx, current.tools.clone(), current.sources.clone())
+                    .map_err(|error| error.to_string())?
+                    .adoption,
+            ),
+        };
+        let effective = match mode.entry_tool() {
+            Some(entry) if current.tools.iter().any(|tool| tool.name == entry) => mode,
+            _ => ToolMode::Normal,
+        };
+        let tools = declared.unwrap_or(&current.tools);
+        let (visible, delegated) = project(effective, tools);
+        self.bind_from_pin(request_id, &visible, &delegated, &current.tools, pin)?;
         Ok(visible)
     }
 
@@ -185,11 +228,20 @@ impl ToolBinding {
         mode: ToolMode,
         prepare: impl FnOnce(&[ToolDefinition]) -> dim_agent_runtime::Result<ModelSettings>,
     ) -> dim_agent_runtime::Result<ModelSettings> {
-        let (definitions, sets) = self.registry.snapshot();
-        let (available, delegated) = project(mode, &definitions);
+        let current = self.registry.declarations();
+        let pin = PinGuard {
+            registry: &self.registry,
+            id: Some(
+                self.registry
+                    .adopt(&self.ctx, current.tools.clone(), current.sources.clone())
+                    .map_err(|error| AgentError::InvalidInput(error.to_string()))?
+                    .adoption,
+            ),
+        };
+        let (available, delegated) = project(mode, &current.tools);
         let settings = prepare(&available)?;
         let visible = settings.tools.as_deref().unwrap_or_default();
-        self.bind_snapshot(request_id, visible, &delegated, sets)
+        self.bind_from_pin(request_id, visible, &delegated, &current.tools, pin)
             .map_err(AgentError::InvalidInput)?;
         Ok(settings)
     }
@@ -199,38 +251,65 @@ impl ToolBinding {
         request_id: &str,
         visible: &[ToolDefinition],
         delegated: &[ToolDefinition],
-        sets: Vec<Arc<ToolSourceSet>>,
+        sources: &[ToolSourceVersion],
     ) -> Result<(), String> {
-        let mut bound = HashMap::new();
+        let mut bound = Vec::new();
+        let mut seen = HashSet::new();
         for tool in visible.iter().chain(delegated.iter()) {
-            let handler = self
-                .registry
-                .fixed(&tool.name)
-                .filter(|candidate| candidate.definition == *tool)
-                .or_else(|| {
-                    sets.iter()
-                        .flat_map(|set| set.tools.iter())
-                        .find(|candidate| candidate.definition == *tool)
-                        .cloned()
-                })
-                .ok_or_else(|| format!("tool {} has no handler", tool.name))?;
-            bound.insert(tool.name.clone(), handler);
+            if seen.insert(tool.name.as_str()) {
+                bound.push(tool.clone());
+            }
         }
+        let adoption = self
+            .registry
+            .adopt(&self.ctx, bound, sources.to_vec())
+            .map_err(|error| error.to_string())?
+            .adoption;
+        let pin = PinGuard {
+            registry: &self.registry,
+            id: Some(adoption),
+        };
+        self.register_snapshot(request_id, visible, delegated, pin)
+    }
+
+    fn bind_from_pin(
+        &self,
+        request_id: &str,
+        visible: &[ToolDefinition],
+        delegated: &[ToolDefinition],
+        adopted_tools: &[ToolDefinition],
+        pin: PinGuard<'_>,
+    ) -> Result<(), String> {
+        for tool in visible.iter().chain(delegated.iter()) {
+            if !adopted_tools.iter().any(|candidate| candidate == tool) {
+                return Err(format!("tool {} has no handler", tool.name));
+            }
+        }
+        self.register_snapshot(request_id, visible, delegated, pin)
+    }
+
+    fn register_snapshot(
+        &self,
+        request_id: &str,
+        visible: &[ToolDefinition],
+        delegated: &[ToolDefinition],
+        pin: PinGuard<'_>,
+    ) -> Result<(), String> {
+        let adoption_id = pin.id.as_deref().expect("pin is held");
+        let source_tools = ToolRegistry::adoption_source_tools(&self.registry, adoption_id);
+        let mut definitions = HashMap::new();
         let mut legacy = HashMap::new();
         for tool in visible.iter().chain(delegated.iter()) {
+            if definitions.contains_key(&tool.name) {
+                continue;
+            }
             let alias = match crate::mcp_names::identity(tool) {
                 Some((server, original)) => {
-                    let owners: Vec<(Option<&str>, &str)> = sets
+                    let owners: Vec<(Option<&str>, &str)> = source_tools
                         .iter()
-                        .flat_map(|set| {
-                            set.tools.iter().filter_map(|candidate| {
-                                (crate::mcp_names::identity(&candidate.definition)
-                                    == Some((server, original)))
-                                .then_some((
-                                    Some(set.key.as_str()),
-                                    candidate.definition.name.as_str(),
-                                ))
-                            })
+                        .filter_map(|(key, candidate)| {
+                            (crate::mcp_names::identity(candidate) == Some((server, original)))
+                                .then_some((Some(key.as_str()), candidate.name.as_str()))
                         })
                         .collect();
                     let origin = self.origins.get(server, original);
@@ -239,27 +318,33 @@ impl ToolBinding {
                 None => crate::mcp_names::LegacyAlias::None,
             };
             legacy.insert(tool.name.clone(), alias);
+            definitions.insert(tool.name.clone(), tool.clone());
         }
         let mut state = self.state.lock().unwrap();
-        register(
-            &mut state, request_id, bound, sets, legacy, visible, delegated,
-        )
+        if state.snapshots.contains_key(request_id) {
+            return Err(format!("request {request_id} is already bound"));
+        }
+        state.snapshots.insert(
+            request_id.to_owned(),
+            Snapshot {
+                adoption: pin.keep(),
+                definitions,
+                visible: visible.iter().map(|tool| tool.name.clone()).collect(),
+                delegated: delegated.iter().map(|tool| tool.name.clone()).collect(),
+                legacy,
+                claimed_calls: Vec::new(),
+            },
+        );
+        Ok(())
     }
 
-    pub fn handler(&self, request_id: &str, name: &str) -> Result<Arc<ToolContribution>, String> {
+    pub fn adoption(&self, request_id: &str) -> Result<AdoptionId, String> {
         let state = self.state.lock().unwrap();
-        let snapshot = state
+        state
             .snapshots
             .get(request_id)
-            .ok_or_else(|| format!("request {request_id} has no active tool binding"))?;
-        snapshot.tools.get(name).cloned().ok_or_else(|| {
-            let candidates: HashSet<String> = snapshot
-                .visible
-                .union(&snapshot.delegated)
-                .cloned()
-                .collect();
-            unknown_tool(name, &candidates)
-        })
+            .map(|snapshot| snapshot.adoption.clone())
+            .ok_or_else(|| format!("request {request_id} has no active tool binding"))
     }
 
     pub fn definitions(&self, request_id: &str) -> Result<Vec<ToolDefinition>, String> {
@@ -294,7 +379,7 @@ impl ToolBinding {
     }
 
     pub(crate) fn current_alias(&self, name: &str) -> crate::mcp_names::LegacyAlias {
-        let Some((definition, owners)) = self.registry.owners_of(name) else {
+        let Some((definition, owners)) = ToolRegistry::owners_of(&self.registry, name) else {
             return crate::mcp_names::LegacyAlias::None;
         };
         let Some((server, original)) = crate::mcp_names::identity(&definition) else {
@@ -312,7 +397,10 @@ impl ToolBinding {
         let Some(origin) = self.origins.get(server, original) else {
             return false;
         };
-        origin.owns(self.registry.source_of(name).as_deref(), name)
+        origin.owns(
+            ToolRegistry::source_of(&self.registry, name).as_deref(),
+            name,
+        )
     }
 
     fn definitions_where(
@@ -326,10 +414,10 @@ impl ToolBinding {
             .get(request_id)
             .ok_or_else(|| format!("request {request_id} has no active tool binding"))?;
         let mut definitions = snapshot
-            .tools
+            .definitions
             .values()
-            .filter(|tool| include(snapshot, &tool.definition.name))
-            .map(|tool| tool.definition.clone())
+            .filter(|tool| include(snapshot, &tool.name))
+            .cloned()
             .collect::<Vec<_>>();
         definitions.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(definitions)
@@ -375,15 +463,43 @@ impl ToolBinding {
     }
 
     pub fn release(&self, request_id: &str) {
-        self.state.lock().unwrap().snapshots.remove(request_id);
+        let removed = self.state.lock().unwrap().snapshots.remove(request_id);
+        if let Some(snapshot) = removed {
+            self.release_snapshot(request_id.to_owned(), snapshot);
+        }
     }
 
     pub fn retain_only(&self, request_id: Option<&str>) {
-        self.state
-            .lock()
-            .unwrap()
-            .snapshots
-            .retain(|id, _| Some(id.as_str()) == request_id);
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            let mut removed = Vec::new();
+            let keys: Vec<String> = state
+                .snapshots
+                .keys()
+                .filter(|id| Some(id.as_str()) != request_id)
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(snapshot) = state.snapshots.remove(&key) {
+                    removed.push((key, snapshot));
+                }
+            }
+            removed
+        };
+        for (id, snapshot) in removed {
+            self.release_snapshot(id, snapshot);
+        }
+    }
+
+    fn release_snapshot(&self, request_id: String, snapshot: Snapshot) {
+        if !snapshot.claimed_calls.is_empty() {
+            self.registry.release_claims(ReleaseClaims {
+                branch_id: self.branch_id.clone(),
+                request_id,
+                call_ids: snapshot.claimed_calls,
+            });
+        }
+        self.registry.release(snapshot.adoption);
     }
 
     pub fn claim(
@@ -393,35 +509,47 @@ impl ToolBinding {
         context: &ToolExecutionContext,
     ) -> ToolCallPublication {
         let publication = ToolCallPublication::default();
-        let mut state = self.state.lock().unwrap();
-        let Some(snapshot) = state.snapshots.get_mut(request_id) else {
+        let target = {
+            let state = self.state.lock().unwrap();
+            state.snapshots.get(request_id).map(|snapshot| {
+                let visible: Vec<ToolCall> = calls
+                    .iter()
+                    .filter(|call| snapshot.visible.contains(&call.name))
+                    .cloned()
+                    .collect();
+                (snapshot.adoption.clone(), visible)
+            })
+        };
+        let Some((adoption, visible_calls)) = target else {
             return publication;
         };
-        let claims: Vec<_> = calls
-            .iter()
-            .filter_map(|call| {
-                if !snapshot.visible.contains(&call.name) {
-                    return None;
-                }
-                let tool = snapshot.tools.get(&call.name)?;
-                Some((
-                    call.id.clone(),
-                    tool.handler.claim_in_batch(call, context, &publication)?,
-                ))
-            })
-            .collect();
-        snapshot.claims.extend(claims);
+        if visible_calls.is_empty() {
+            return publication;
+        }
+        if let Ok(claimed) = ToolRegistry::claim_in_batch(
+            &self.registry,
+            &self.ctx,
+            ClaimCalls {
+                adoption,
+                calls: visible_calls,
+                context: context.clone(),
+            },
+            &publication,
+        ) && !claimed.claimed.is_empty()
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(snapshot) = state.snapshots.get_mut(request_id) {
+                snapshot.claimed_calls.extend(claimed.claimed);
+            } else {
+                drop(state);
+                self.registry.release_claims(ReleaseClaims {
+                    branch_id: context.branch_id.clone(),
+                    request_id: context.request_id.clone(),
+                    call_ids: claimed.claimed,
+                });
+            }
+        }
         publication
-    }
-
-    pub fn take_claim(&self, request_id: &str, call_id: &str) -> Option<Box<dyn ToolClaim>> {
-        self.state
-            .lock()
-            .unwrap()
-            .snapshots
-            .get_mut(request_id)?
-            .claims
-            .remove(call_id)
     }
 
     async fn restore_origins(&self, timeline: &Timeline) -> dim_agent_runtime::Result<()> {
@@ -545,7 +673,7 @@ impl ToolBinding {
         cancel: &CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
         self.restore_origins(timeline).await?;
-        let (adoption, sets) = current(&self.registry);
+        let (adoption, pin) = self.current()?;
         let reply = timeline
             .query(TimelineQuery {
                 scope: TimelineQueryScope::Chain,
@@ -596,12 +724,13 @@ impl ToolBinding {
             let mut state = self.state.lock().unwrap();
             if state.adopted.is_none() {
                 if state.declares_tools {
-                    state.pins.push((0, sets));
+                    state.pins.push((0, pin.keep()));
                 }
                 state.adopted = Some(adoption);
             }
             Ok(())
         } else {
+            drop(pin);
             self.adopt(prompt, timeline, cancel).await
         }
     }
@@ -612,7 +741,7 @@ impl ToolBinding {
         timeline: &Timeline,
         cancel: &CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
-        let (adoption, sets) = current(&self.registry);
+        let (adoption, pin) = self.current()?;
         {
             let mut state = self.state.lock().unwrap();
             if state.adopted.as_ref() == Some(&adoption) {
@@ -627,7 +756,7 @@ impl ToolBinding {
             ToolAdoptOutcome::Adopted { sequence } => {
                 {
                     let mut state = self.state.lock().unwrap();
-                    state.pins.push((sequence, sets));
+                    state.pins.push((sequence, pin.keep()));
                     state.declares_tools = true;
                     state.adopted = None;
                 }
@@ -637,7 +766,7 @@ impl ToolBinding {
             ToolAdoptOutcome::Unchanged => {
                 {
                     let mut state = self.state.lock().unwrap();
-                    state.pins.push((0, sets));
+                    state.pins.push((0, pin.keep()));
                 }
                 self.restore_origins(timeline).await?;
                 self.state.lock().unwrap().adopted = Some(adoption);
@@ -689,35 +818,10 @@ fn backfilled_origin(
     }
 }
 
-fn register(
-    state: &mut State,
-    request_id: &str,
-    tools: HashMap<String, Arc<ToolContribution>>,
-    sets: Vec<Arc<ToolSourceSet>>,
-    legacy: HashMap<String, crate::mcp_names::LegacyAlias>,
-    visible: &[ToolDefinition],
-    delegated: &[ToolDefinition],
-) -> Result<(), String> {
-    if state.snapshots.contains_key(request_id) {
-        return Err(format!("request {request_id} is already bound"));
-    }
-    state.snapshots.insert(
-        request_id.to_owned(),
-        Snapshot {
-            tools,
-            visible: visible.iter().map(|tool| tool.name.clone()).collect(),
-            delegated: delegated.iter().map(|tool| tool.name.clone()).collect(),
-            _sets: sets,
-            legacy,
-            claims: HashMap::new(),
-        },
-    );
-    Ok(())
-}
-
 pub struct ToolBindingPlugin {
     binding: Key<ToolBinding>,
     registry: Key<ToolRegistry>,
+    view: Key<ToolSourcesView>,
     prompt: Key<Prompt>,
     timeline: Key<Timeline>,
     phase: Key<BranchLifecycle>,
@@ -729,6 +833,7 @@ impl ToolBindingPlugin {
         Ok(Self {
             binding: names.key()?,
             registry: names.key()?,
+            view: names.key()?,
             prompt: names.key()?,
             timeline: names.key()?,
             phase: names.key()?,
@@ -744,6 +849,7 @@ impl DynPlugin for ToolBindingPlugin {
     fn injects(&self) -> Vec<TypeKey> {
         vec![
             self.registry.erase(),
+            self.view.erase(),
             self.prompt.erase(),
             self.timeline.erase(),
             self.phase.erase(),
@@ -754,6 +860,7 @@ impl DynPlugin for ToolBindingPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
+            let view = ctx.require_at(&self.view)?;
             let prompt = ctx.require_at(&self.prompt)?;
             let timeline = ctx.require_at(&self.timeline)?;
             let phase = ctx.require_at(&self.phase)?;
@@ -761,6 +868,8 @@ impl DynPlugin for ToolBindingPlugin {
             let opening = ctx.require_at(&self.opening)?;
             let binding = Arc::new(ToolBinding {
                 registry: registry.clone(),
+                ctx: ctx.clone(),
+                branch_id: phase.identity().branch_id,
                 origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
                 state: Mutex::default(),
                 changed: tokio::sync::Notify::new(),
@@ -768,17 +877,28 @@ impl DynPlugin for ToolBindingPlugin {
             let lifecycle = ctx.cancellation_token();
             let tasks = TaskTracker::new();
             let opening_tasks = tasks.clone();
-            let mut sources = registry.sources_state();
-            let (forward, forward_cancel) = (binding.clone(), lifecycle.clone());
+            let (forward, forward_view, forward_ctx, forward_cancel) = (
+                binding.clone(),
+                view.clone(),
+                ctx.clone(),
+                lifecycle.clone(),
+            );
             tasks.spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = forward_cancel.cancelled() => return,
-                        changed = sources.changed() => match changed {
-                            Ok(()) => forward.changed.notify_one(),
-                            Err(_) => return,
-                        },
-                    }
+                let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let notify = forward.clone();
+                let observing = forward_view.observe(&forward_ctx, move |_| {
+                    let notify = notify.clone();
+                    let emit = !first.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    Box::pin(async move {
+                        if emit {
+                            notify.changed.notify_one();
+                        }
+                        Ok(())
+                    })
+                });
+                tokio::select! {
+                    _ = forward_cancel.cancelled() => {}
+                    _ = observing => {}
                 }
             });
             let (owner, opening_prompt, opening_timeline, opening_cancel) = (
@@ -1066,6 +1186,8 @@ mod tests {
             .unwrap();
         let binding = Arc::new(ToolBinding {
             registry: Arc::new(ToolRegistry::empty_for_test()),
+            ctx: rutis::Ctx::root().unwrap(),
+            branch_id: ROOT_BRANCH_ID.into(),
             origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
             state: Mutex::default(),
             changed: tokio::sync::Notify::new(),

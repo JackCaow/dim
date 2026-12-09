@@ -56,10 +56,10 @@ impl Catalog {
             let existing = state.get(&request.source).cloned();
             if let Some(existing) = existing {
                 if existing.owner != owner {
-                    return Err(EventHubError::new(
-                        "duplicate_source",
-                        format!("another row holds source {}", request.source),
-                    ));
+                    return Err(EventHubError::duplicate_source(format!(
+                        "another row holds source {}",
+                        request.source
+                    )));
                 }
                 token = existing.token;
                 state.insert(
@@ -94,10 +94,9 @@ impl Catalog {
             Ok(_) => Ok(()),
             Err(error) => {
                 self.withdraw(&request.source, token);
-                Err(EventHubError::new(
-                    "invalid_declaration",
-                    format!("the calling row is unloading: {error}"),
-                ))
+                Err(EventHubError::invalid_declaration(format!(
+                    "the calling row is unloading: {error}"
+                )))
             }
         }
     }
