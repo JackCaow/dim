@@ -119,7 +119,7 @@ func (p *accountPeers) retire(match func(string, accountPeer) bool) {
 	}
 }
 
-func (p *accountPeers) retireUnavailable(ctx context.Context, snapshot accountPeerSnapshot, current hostView, mobileEnabled, temporary bool) {
+func (p *accountPeers) retireUnavailable(ctx context.Context, snapshot accountPeerSnapshot, current hostView, saved sharingHost, temporary bool) {
 	now := time.Now()
 	p.retire(func(id string, peer accountPeer) bool {
 		// A pending receiver may have become active during the grant read. A different
@@ -131,7 +131,16 @@ func (p *accountPeers) retireUnavailable(ctx context.Context, snapshot accountPe
 			return d.ID == id && d.Generation == peer.generation && d.ClientDeviceID == peer.clientID
 		})
 		expired := !peer.confirming && !now.Before(peer.expires) && !peer.attached()
-		return !allowed || peer.mobile != nil && !mobileEnabled || peer.link.active(ctx) != nil || expired
+		if peer.mobile != nil {
+			if !saved.MobileEnabled {
+				return true
+			}
+			if policy := peer.mobile.ticket.ClientPolicy; policy != nil &&
+				(!slices.Contains(saved.MobileIOSPolicies, policy.Name) || !temporary && !current.iosEligibilityAvailable) {
+				return true
+			}
+		}
+		return !allowed || peer.link.active(ctx) != nil || expired
 	})
 }
 
@@ -164,6 +173,8 @@ func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, 
 	var stop context.CancelFunc
 	var connected *sharingHost
 	var mobileReady, connectedMobile bool
+	var mobilePolicyReady bool
+	var connectedPolicies []string
 	var mobileProbeAt time.Time
 	defer func() {
 		if done != nil {
@@ -194,13 +205,17 @@ func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, 
 			lastOK = now
 		}
 		if !saved.Enabled || !saved.MobileEnabled {
-			mobileReady, mobileProbeAt = false, time.Time{}
+			mobileReady, mobilePolicyReady, mobileProbeAt = false, false, time.Time{}
 		} else if v.control != nil && !now.Before(mobileProbeAt) {
-			mobileReady = probeMobileBackend(ctx, endpoint)
+			mobileReady, mobilePolicyReady = probeMobileBackend(ctx, endpoint)
 			mobileProbeAt = now.Add(10 * time.Second)
 		}
-		peers.retireUnavailable(ctx, currentPeers, v, saved.MobileEnabled, temporary)
-		if done != nil && (mobileReady != connectedMobile || !temporary && (v.control == nil || v.Owner != connected.Owner || v.control.ComputerID != connected.ComputerID || v.control.Token.AccessToken != connected.Token.AccessToken)) {
+		var policies []string
+		if mobilePolicyReady && v.control != nil && v.iosEligibilityAvailable {
+			policies = v.control.MobileIOSPolicies
+		}
+		peers.retireUnavailable(ctx, currentPeers, v, saved, temporary)
+		if done != nil && (mobileReady != connectedMobile || !temporary && (v.control == nil || v.Owner != connected.Owner || v.control.ComputerID != connected.ComputerID || v.control.Token.AccessToken != connected.Token.AccessToken || !slices.Equal(policies, connectedPolicies))) {
 			stop()
 		}
 		if done == nil && v.control != nil && !now.Before(retryAt) {
@@ -208,13 +223,14 @@ func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, 
 			stop = cancel
 			connected = v.control
 			connectedMobile = mobileReady
+			connectedPolicies = policies
 			started = now
 			done = make(chan struct{})
-			go func(finished chan struct{}, allowMobile bool) {
+			go func(finished chan struct{}, allowMobile bool, policies []string) {
 				defer close(finished)
 				defer cancel()
-				_ = accountPresence(control, ctx, dir, runtimeDir, endpoint, v, peers, allowMobile)
-			}(done, mobileReady)
+				_ = accountPresence(control, ctx, dir, runtimeDir, endpoint, v, peers, allowMobile, policies)
+			}(done, mobileReady, policies)
 		}
 		select {
 		case <-ctx.Done():
@@ -227,7 +243,7 @@ func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, 
 			if time.Since(started) >= 30*time.Second {
 				backoff = time.Second
 			}
-			if v.control != nil && connected.Token.AccessToken == v.control.Token.AccessToken && connectedMobile == mobileReady {
+			if v.control != nil && connected.Token.AccessToken == v.control.Token.AccessToken && connectedMobile == mobileReady && slices.Equal(policies, connectedPolicies) {
 				retryAt = time.Now().Add(backoff)
 				backoff = min(2*backoff, 30*time.Second)
 			} else {
@@ -238,7 +254,7 @@ func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, 
 	}
 }
 
-func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint string, v hostView, peers *accountPeers, allowMobile bool) error {
+func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint string, v hostView, peers *accountPeers, allowMobile bool, policies []string) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	state := v.control
@@ -291,11 +307,12 @@ func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint
 	defer stop()
 	write := func(msg any) error { ws.SetWriteDeadline(time.Now().Add(3 * time.Second)); return ws.WriteJSON(msg) }
 	hello := struct {
-		Type         string   `json:"type"`
-		DeviceID     string   `json:"deviceId"`
-		Endpoints    []string `json:"endpoints"`
-		Capabilities []string `json:"capabilities"`
-	}{"daemon.hello", state.ComputerID, []string{id}, []string{"control.heartbeat", "connection.result.v1"}}
+		Type                    string   `json:"type"`
+		DeviceID                string   `json:"deviceId"`
+		Endpoints               []string `json:"endpoints"`
+		Capabilities            []string `json:"capabilities"`
+		SupportedClientPolicies []string `json:"supportedClientPolicies,omitempty"`
+	}{"daemon.hello", state.ComputerID, []string{id}, []string{"control.heartbeat", "connection.result.v1"}, policies}
 	if err = write(hello); err != nil {
 		return err
 	}
@@ -349,7 +366,8 @@ func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint
 			current, replacing := currentPeers.active[t.AuthorizedClientID]
 			staged, waiting := currentPeers.pending[t.AuthorizedClientID]
 			code := ""
-			if t.ComputerID != state.ComputerID || t.AccountID != registered.Endpoint.AccountID || !validSegment(t.ID) || !time.Now().Before(t.ExpiresAt) {
+			if t.ComputerID != state.ComputerID || t.AccountID != registered.Endpoint.AccountID || !validSegment(t.ID) || !time.Now().Before(t.ExpiresAt) ||
+				t.ClientPolicy != nil && !slices.Contains(policies, t.ClientPolicy.Name) {
 				code = "host_not_ready"
 			} else if current.ticket == t.ID || staged.ticket == t.ID {
 				continue

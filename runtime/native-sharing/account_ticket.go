@@ -16,17 +16,17 @@ import (
 )
 
 type accountTicket struct {
-	ID                 string          `json:"id"`
-	AccountID          string          `json:"accountId"`
-	ComputerID         string          `json:"computerId"`
-	AuthorizedClientID string          `json:"authorizedClientId"`
-	ClientDeviceID     string          `json:"clientDeviceId"`
-	Generation         string          `json:"authorizationGeneration"`
-	ClientKey          []byte          `json:"clientPublicKey"`
-	HostKey            []byte          `json:"hostPublicKey"`
-	Relay              string          `json:"relayUrl"`
-	ExpiresAt          time.Time       `json:"expiresAt"`
-	ClientPolicy       json.RawMessage `json:"clientPolicy"`
+	ID                 string            `json:"id"`
+	AccountID          string            `json:"accountId"`
+	ComputerID         string            `json:"computerId"`
+	AuthorizedClientID string            `json:"authorizedClientId"`
+	ClientDeviceID     string            `json:"clientDeviceId"`
+	Generation         string            `json:"authorizationGeneration"`
+	ClientKey          []byte            `json:"clientPublicKey"`
+	HostKey            []byte            `json:"hostPublicKey"`
+	Relay              string            `json:"relayUrl"`
+	ExpiresAt          time.Time         `json:"expiresAt"`
+	ClientPolicy       *accountIOSPolicy `json:"clientPolicy"`
 }
 
 type accountReceiver uint8
@@ -53,6 +53,10 @@ func (op accountOperation) hostAuthorization(ctx context.Context, ticket account
 }
 
 func (t accountTicket) receiver(device accountDevice) (accountReceiver, error) {
+	if policy := t.ClientPolicy; policy != nil &&
+		(device.Platform != "ios" || !knownIOSPolicy(policy.Name) || policy.Issuer == "" || policy.Subject != t.AccountID) {
+		return 0, errIOSMobilePolicy
+	}
 	stableKey := installationID(t.ClientKey) == device.ClientDeviceID
 	switch device.Platform {
 	case "":
@@ -68,7 +72,7 @@ func (t accountTicket) receiver(device accountDevice) (accountReceiver, error) {
 }
 
 func (op accountOperation) validateTicket(t accountTicket) error {
-	if !validSegment(t.ID) || t.AccountID == "" || t.ComputerID != op.ComputerID || t.AuthorizedClientID == "" || op.AuthorizedClientID != "" && t.AuthorizedClientID != op.AuthorizedClientID || t.Generation != op.Generation || !time.Now().Before(t.ExpiresAt) || len(t.ClientPolicy) > 0 && string(t.ClientPolicy) != "null" {
+	if !validSegment(t.ID) || t.AccountID == "" || t.ComputerID != op.ComputerID || t.AuthorizedClientID == "" || op.AuthorizedClientID != "" && t.AuthorizedClientID != op.AuthorizedClientID || t.Generation != op.Generation || !time.Now().Before(t.ExpiresAt) {
 		return errors.New("invalid or expired connection ticket")
 	}
 	return nil
@@ -152,6 +156,9 @@ func accountCredential(ctx context.Context, dir string, op accountOperation) (rc
 			return empty, err
 		}
 		ticket = answer.Ticket
+		if ticket.ClientPolicy != nil {
+			return empty, errIOSMobilePolicy
+		}
 		if !bytes.Equal(ticket.HostKey, peer) || !bytes.Equal(ticket.ClientKey, own) || ticket.ClientDeviceID != clientID {
 			return empty, errors.New("ticket belongs to another computer")
 		}

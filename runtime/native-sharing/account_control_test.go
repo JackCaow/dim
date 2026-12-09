@@ -55,7 +55,7 @@ func TestAccountPollFencesMobilePromotion(t *testing.T) {
 				}
 			}
 			current := hostView{Owner: "account", control: &sharingHost{ComputerID: "host"}, grants: []accountDevice{{ID: "grant", ClientDeviceID: "installation", Generation: test.generation}}}
-			peers.retireUnavailable(t.Context(), inFlight, current, true, false)
+			peers.retireUnavailable(t.Context(), inFlight, current, sharingHost{MobileEnabled: true}, false)
 			if err := active.link.active(t.Context()); (err != nil) != test.wantClosed {
 				t.Fatalf("poll left the promoted receiver in the wrong state: %v", err)
 			}
@@ -119,7 +119,7 @@ func TestFirstMobilePingReservesItsPendingInstance(t *testing.T) {
 				// A poll must let the reserved write's deadline decide whether it succeeded.
 				inFlight := accountPeerSnapshot{pending: map[string]accountPeer{"grant": pending}}
 				current := hostView{Owner: "account", control: &sharingHost{ComputerID: "host"}, grants: []accountDevice{{ID: "grant", ClientDeviceID: "installation", Generation: "generation"}}}
-				peers.retireUnavailable(t.Context(), inFlight, current, true, false)
+				peers.retireUnavailable(t.Context(), inFlight, current, sharingHost{MobileEnabled: true}, false)
 			}
 			close(finish)
 			err := <-finished

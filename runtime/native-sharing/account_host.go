@@ -25,6 +25,7 @@ import (
 
 type hostLogin struct {
 	Available                                                bool
+	IOSEligibilityAvailable                                  bool
 	Owner, Display, Issuer, Subject, Manager, DelegationCode string
 	Host                                                     *hostClient
 }
@@ -41,27 +42,33 @@ type delegationRequest struct {
 
 func readHostLogin(ctx context.Context, dir string, request delegationRequest) (hostLogin, error) {
 	var login hostLogin
+	err := callAccountOwner(ctx, dir, request, &login)
+	return login, err
+}
+
+func callAccountOwner(ctx context.Context, dir string, request, reply any) error {
 	data, err := json.Marshal(request)
 	if err != nil {
-		return login, err
+		return err
 	}
 	cmd := exec.CommandContext(ctx, sibling("dimcode"), "sharing-account-owner", filepath.Dir(filepath.Dir(dir)))
 	cmd.Stdin = bytes.NewReader(data)
 	out, err := cmd.Output()
 	if err != nil {
-		return login, errAccountUnavailable
+		return errAccountUnavailable
 	}
-	if err = json.Unmarshal(out, &login); err != nil {
-		return login, errors.New("invalid local account response")
+	if err = json.Unmarshal(out, reply); err != nil {
+		return errors.New("invalid local account response")
 	}
-	return login, nil
+	return nil
 }
 
 type sharingHost struct {
 	Version                                               int `json:"version"`
 	Owner, Issuer, Subject, Manager, ClientID, ComputerID string
 	Enabled                                               bool
-	MobileEnabled                                         bool `json:"mobileEnabled,omitempty"`
+	MobileEnabled                                         bool     `json:"mobileEnabled,omitempty"`
+	MobileIOSPolicies                                     []string `json:"mobileIOSPolicies,omitempty"`
 	Scopes                                                []string
 	Token                                                 oauth2.Token
 	Pending                                               *oauth2.Token `json:"pending,omitempty"`
@@ -72,18 +79,19 @@ type authorizedDevice struct {
 	Generation string `json:"generation"`
 }
 type hostView struct {
-	control       *sharingHost
-	grants        []accountDevice
-	receiver      accountReceiver
-	Changed       bool               `json:"changed,omitempty"`
-	Available     bool               `json:"available"`
-	Account       string             `json:"account,omitempty"`
-	Owner         string             `json:"owner,omitempty"`
-	Enabled       bool               `json:"enabled"`
-	MobileEnabled bool               `json:"mobileEnabled,omitempty"`
-	Authorized    bool               `json:"authorized"`
-	Devices       []authorizedDevice `json:"devices,omitempty"`
-	Invitation    *accountInvitation `json:"invitation,omitempty"`
+	control                 *sharingHost
+	iosEligibilityAvailable bool
+	grants                  []accountDevice
+	receiver                accountReceiver
+	Changed                 bool               `json:"changed,omitempty"`
+	Available               bool               `json:"available"`
+	Account                 string             `json:"account,omitempty"`
+	Owner                   string             `json:"owner,omitempty"`
+	Enabled                 bool               `json:"enabled"`
+	MobileEnabled           bool               `json:"mobileEnabled,omitempty"`
+	Authorized              bool               `json:"authorized"`
+	Devices                 []authorizedDevice `json:"devices,omitempty"`
+	Invitation              *accountInvitation `json:"invitation,omitempty"`
 }
 
 type accountOwner func(context.Context, string, delegationRequest) (hostLogin, error)
@@ -203,7 +211,16 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		if len(args) != 1 {
 			return view, errors.New("invalid status request")
 		}
-	case "enable", "authorize", "disable", "devices", "invite", "mobile-enable", "mobile-disable":
+	case "mobile-enable":
+		if len(args) < 2 || len(args) > 4 {
+			return view, errors.New("invalid mobile account selection")
+		}
+		for i, policy := range args[2:] {
+			if !knownIOSPolicy(policy) || slices.Contains(args[2:2+i], policy) {
+				return view, errors.New("invalid mobile iOS policy selection")
+			}
+		}
+	case "enable", "authorize", "disable", "devices", "invite", "mobile-disable":
 		if len(args) != 2 {
 			return view, errors.New("missing account selection")
 		}
@@ -227,7 +244,7 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 	if err != nil {
 		return view, err
 	}
-	view = hostView{Available: login.Available, Owner: login.Owner, Account: login.Display}
+	view = hostView{Available: login.Available, Owner: login.Owner, Account: login.Display, iosEligibilityAvailable: login.IOSEligibilityAvailable}
 	if !login.Available && action == "status" {
 		return view, nil
 	}
@@ -346,6 +363,11 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 			if err == nil && result.receiver == accountReceiverMobile && !st.MobileEnabled {
 				err = errors.New("mobile account receiver is disabled")
 			}
+			if policy := credential.Ticket.ClientPolicy; err == nil && policy != nil &&
+				(!login.IOSEligibilityAvailable || !slices.Contains(st.MobileIOSPolicies, policy.Name) ||
+					policy.Issuer != login.Issuer || policy.Subject != login.Subject) {
+				err = errIOSMobilePolicy
+			}
 			if err == nil {
 				err = checkOwner()
 			}
@@ -384,10 +406,15 @@ func (st *sharingHost) apply(ctx context.Context, dir string, args []string, vie
 		if action == "mobile-enable" && !st.Enabled {
 			return view, errors.New("enable account sharing before enabling mobile sharing")
 		}
+		if len(args) > 2 && !view.iosEligibilityAvailable {
+			return view, errIOSMobilePolicy
+		}
 		if err := checkOwner(); err != nil {
 			return hostView{}, err
 		}
 		st.MobileEnabled = action == "mobile-enable"
+		st.MobileIOSPolicies = append([]string(nil), args[2:]...)
+		sort.Strings(st.MobileIOSPolicies)
 		view.MobileEnabled = st.MobileEnabled
 		return view, writeJSON(filepath.Join(dir, "rcp-host.json"), st, replaceDurably)
 	}
