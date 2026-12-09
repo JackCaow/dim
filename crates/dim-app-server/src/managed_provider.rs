@@ -3,6 +3,7 @@ pub mod management;
 use crate::managed_oauth::{self, google};
 use crate::model_catalog::{MAX_MODEL_TOKENS, ModelEntry, ModelStatus};
 use dim_agent_capabilities::host::ModelProtocol;
+pub use dim_agent_types::{IosClientPolicy, IosExecutionPolicy, IosPolicyName, ModelId};
 use management::{
     ApplyReset, BrowserLogin, BrowserLoginBegin, DeviceLogin, LoginBegin, LoginState,
     ManagedBrowserLoginComplete, ManagedLoginAttempt, Referral, ResetApplied, ResetBatches, Usage,
@@ -247,6 +248,15 @@ pub trait ManagedProvider: Send + Sync + 'static {
     ) -> ManagedFuture<WebSearchResponse>;
     fn catalog(&self, provider: &str, cancel: CancellationToken) -> ManagedFuture<ManagedCatalog>;
     fn credential(&self, provider: &str, model: &str) -> ManagedFuture<CredentialLease>;
+    fn authorize_ios_execution(
+        &self,
+        _lease: &CredentialLease,
+        _target: &ModelId,
+        _policies: &[IosExecutionPolicy],
+        _cancel: CancellationToken,
+    ) -> ManagedFuture<()> {
+        Box::pin(async { Err(ManagedError::InvalidInput) })
+    }
     fn recover_rejected(&self, lease: &CredentialLease) -> ManagedFuture<CredentialLease>;
     fn finish_rejected(&self, lease: &CredentialLease) -> ManagedFuture<()>;
     fn quiesce(&self) -> BoxFuture<'static, ()>;
@@ -719,6 +729,20 @@ impl ManagedProviders {
             },
             binding: 0,
         })
+    }
+    pub(crate) async fn authorize_ios_execution(
+        &self,
+        lease: &CredentialLease,
+        target: &ModelId,
+        policies: &[IosExecutionPolicy],
+        cancel: &CancellationToken,
+    ) -> Result<(), ManagedProviderError> {
+        self.issuer(lease, cancel)?
+            .provider
+            .authorize_ios_execution(lease, target, policies, cancel.clone())
+            .await?;
+        self.issuer(lease, cancel)?;
+        Ok(())
     }
     pub async fn finish_rejected(
         &self,

@@ -471,7 +471,7 @@ impl SqliteTimelineStore {
     }
     fn reader(&self, request_bodies: RequestBodies) -> Reader {
         let binary_hashes = self.db.format >= super::sqlite::FORMAT_BEFORE_CONTENT_COMPRESSION;
-        let encoded = self.db.format >= super::sqlite::FORMAT;
+        let encoded = self.db.encoded_content;
         match request_bodies {
             RequestBodies::Rebuild => {
                 Reader::with_format(self.content_budget, binary_hashes, encoded)

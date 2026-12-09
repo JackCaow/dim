@@ -492,6 +492,7 @@ impl SessionStages {
             Err(error) => return Err(StageError::failed(error.message)),
         }
         let input = InputMessageData {
+            ios_execution_policy: None,
             submission_id: Some(session.submission_id.clone()),
             mode: Some(InputMode::Queue),
             blocks: vec![InputBlock::Raw {

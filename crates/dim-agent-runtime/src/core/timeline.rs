@@ -222,10 +222,9 @@ impl Timeline {
         original: EventDraft,
         create_at: u64,
     ) -> std::result::Result<Arc<AgentEvent>, AgentError> {
-        let mut events =
-            self.append_batch_registered_with_create_at(vec![original], Some(create_at), |_| {
-                Ok(())
-            })?;
+        let mut events = self
+            .append_batch_checked(vec![original], Some(create_at), None, |_| Ok(()))?
+            .expect("an unconditional append does not check the input cutoff");
         Ok(events.pop().expect("single-event batch returned one event"))
     }
     #[service(skip)]
@@ -244,14 +243,26 @@ impl Timeline {
         originals: Vec<EventDraft>,
         register: impl FnOnce(&[Arc<AgentEvent>]) -> Result<()>,
     ) -> Result<Vec<Arc<AgentEvent>>> {
-        self.append_batch_registered_with_create_at(originals, None, register)
+        Ok(self
+            .append_batch_checked(originals, None, None, register)?
+            .expect("an unconditional append does not check the input cutoff"))
     }
-    fn append_batch_registered_with_create_at(
+
+    pub fn append_batch_if_inputs_unchanged_since(
+        &self,
+        originals: Vec<EventDraft>,
+        input_cutoff: u64,
+    ) -> std::result::Result<Option<Vec<Arc<AgentEvent>>>, AgentError> {
+        self.append_batch_checked(originals, None, Some(input_cutoff), |_| Ok(()))
+    }
+
+    fn append_batch_checked(
         &self,
         mut originals: Vec<EventDraft>,
         create_at: Option<u64>,
+        input_cutoff: Option<u64>,
         register: impl FnOnce(&[Arc<AgentEvent>]) -> Result<()>,
-    ) -> Result<Vec<Arc<AgentEvent>>> {
+    ) -> Result<Option<Vec<Arc<AgentEvent>>>> {
         if let Ok(parent) = PARENT_CALL_ID.try_with(Clone::clone) {
             for draft in &mut originals {
                 if draft.parent_call_id.is_none() {
@@ -261,7 +272,12 @@ impl Timeline {
         }
         let _append = AppendGuard::enter()?;
         let _commit = self.0.commit.lock().unwrap();
-        self.commit(originals, create_at, register)
+        if input_cutoff
+            .is_some_and(|cutoff| self.0.data.lock().unwrap().last_input_sequence > cutoff)
+        {
+            return Ok(None);
+        }
+        self.commit(originals, create_at, register).map(Some)
     }
     pub(crate) async fn input_checked(
         &self,

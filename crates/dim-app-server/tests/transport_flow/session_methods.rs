@@ -1006,6 +1006,164 @@ async fn tool_origin_reads_complete_arguments_at_a_fixed_cut_without_executing_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_input_update_preserves_restricted_ios_receipts() {
+    let home = tempfile::tempdir().unwrap();
+    let (server, mut requests, release) = session_typescript::start(ServerConfig {
+        product_home: Some(home.path().to_owned()),
+        database_path: Some(home.path().join("dimcode.sqlite")),
+        ..Default::default()
+    })
+    .await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    process_typescript::select_model(&mut client).await;
+    let mut params = create(json!(["native_slow"]));
+    params["permissionPolicy"]["allowedTools"] = json!(["native_slow"]);
+    let created = client.rpc("session.create", params).await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap();
+    let submit =
+        |text, mode| json!({"sessionId":session_id,"branchId":"main","text":text,"mode":mode});
+    assert_ok(
+        &client
+            .rpc("session.submit", submit("tool:native_slow {}", "queue"))
+            .await,
+    );
+    settled("the first turn is running", requests.recv())
+        .await
+        .unwrap();
+
+    let before = client
+        .rpc("session.submit", submit("before iOS", "queue"))
+        .await;
+    assert_ok(&before);
+    let mut restricted = Vec::new();
+    for name in ["ios_store_v1", "ios_nano_v1"] {
+        let submission = uuid::Uuid::new_v4().to_string();
+        let accepted = client
+            .rpc(
+                "session.submit.ios",
+                json!({
+                    "sessionId":session_id, "branchId":"main", "text":name,
+                    "submissionId":submission,
+                    "policy":{
+                        "owner":"fixture/1",
+                        "clientPolicy":{"name":name,"issuer":"https://accounts.example.test","subject":"fixture"}
+                    }
+                }),
+            )
+            .await;
+        assert_ok(&accepted);
+        restricted.push((
+            submission,
+            accepted["result"]["event"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ));
+    }
+    let after = client
+        .rpc("session.submit", submit("after iOS", "queue"))
+        .await;
+    assert_ok(&after);
+
+    let pending = json!({"sessionId":session_id,"branchId":"main"});
+    let original = client.rpc("session.input.pending", pending.clone()).await;
+    let update = |input_id, text| {
+        json!({
+            "sessionId":session_id,"branchId":"main","inputId":input_id,
+            "user":{"content":[{"type":"text","text":text}]}
+        })
+    };
+    let before_id = before["result"]["event"]["id"].as_str().unwrap();
+    for id in [
+        before_id,
+        restricted[0].1.as_str(),
+        restricted[1].1.as_str(),
+    ] {
+        let blocked = client
+            .rpc("session.input.update", update(id, "blocked edit"))
+            .await;
+        assert_eq!(
+            blocked["error"]["data"]["appError"], "input_blocked",
+            "{blocked}"
+        );
+        assert!(
+            blocked["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("queued iOS input"),
+            "{blocked}"
+        );
+    }
+    let unchanged = client.rpc("session.input.pending", pending.clone()).await;
+    assert_eq!(unchanged["result"]["inputs"], original["result"]["inputs"]);
+
+    let after_id = after["result"]["event"]["id"].as_str().unwrap();
+    let edited = client
+        .rpc("session.input.update", update(after_id, "edited after iOS"))
+        .await;
+    assert_eq!(edited["result"]["status"], "updated", "{edited}");
+    let edited_id = edited["result"]["inputId"].as_str().unwrap();
+    assert_ne!(edited_id, after_id);
+    let queue = client.rpc("session.input.pending", pending.clone()).await;
+    assert_ok(&queue);
+    let held = queue["result"]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["applied"] == false)
+        .map(|entry| entry["inputId"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        held,
+        [
+            before_id,
+            restricted[0].1.as_str(),
+            restricted[1].1.as_str(),
+            edited_id
+        ]
+    );
+
+    drop(client);
+    let mut reconnected = Client::new_version(&server, false, 4).await;
+    let lookup =
+        |submission| json!({"sessionId":session_id,"branchId":"main","submissionId":submission});
+    for (submission, input_id) in &restricted {
+        let result = reconnected
+            .rpc("session.input_lookup", lookup(submission))
+            .await;
+        assert_eq!(result["result"]["status"], "accepted", "{result}");
+        assert_eq!(result["result"]["event"]["id"], *input_id, "{result}");
+    }
+
+    release.notify_one();
+    assert_ok(&reconnected.rpc("session.idle", pending).await);
+    for (submission, input_id) in &restricted {
+        settled(
+            "the original receipt records the authorization outcome",
+            async {
+                loop {
+                    let result = reconnected
+                        .rpc("session.input_lookup", lookup(submission))
+                        .await;
+                    assert_ok(&result);
+                    assert_eq!(result["result"]["event"]["id"], *input_id, "{result}");
+                    if let Some(rejection) = result["result"]["executionRejection"].as_str() {
+                        assert_eq!(rejection, "execution_authorization_unavailable", "{result}");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await;
+    }
+    drop(reconnected);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_input_update_replaces_queued_message_in_order_and_rejects_races() {
     let (server, mut requests, release) = session_typescript::start(ServerConfig::default()).await;
     let mut first = Client::new_version(&server, false, 3).await;

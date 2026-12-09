@@ -201,7 +201,10 @@ fn origin(family: usize, sequence: u64, other_group: bool) -> EventKind {
 fn terminal(family: usize, sequence: u64) -> EventKind {
     let input_id = format!("event-{sequence}");
     match family {
-        0 if sequence.is_multiple_of(2) => EventKind::InputDeleted(InputDeletedData { input_id }),
+        0 if sequence.is_multiple_of(2) => EventKind::InputDeleted(InputDeletedData {
+            reason: None,
+            input_id,
+        }),
         0 => EventKind::InputConsumed(InputConsumedData { input_id }),
         1 => EventKind::ExecEnded(ExecEndedData {
             task_id: format!("task-{sequence}"),
@@ -491,6 +494,7 @@ async fn pending_members_preserve_in_batch_positions_and_fail_on_a_missing_old_r
         record(
             1,
             EventKind::InputDeleted(InputDeletedData {
+                reason: None,
                 input_id: "event-3".into(),
             }),
         ),
@@ -505,6 +509,7 @@ async fn pending_members_preserve_in_batch_positions_and_fail_on_a_missing_old_r
         record(
             5,
             EventKind::InputDeleted(InputDeletedData {
+                reason: None,
                 input_id: "event-3".into(),
             }),
         ),

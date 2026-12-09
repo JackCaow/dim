@@ -1,7 +1,11 @@
 use dim_agent_capabilities::workspace_tools::files::inline_text_read_display_fields;
+use dim_agent_runtime::{
+    QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec,
+    TimelineQuery, TimelineQueryReply, TimelineQueryScope,
+};
 use dim_agent_types::{
-    AgentEvent, ContentBlock, EventKind, JsonObject, MessagePart, ToolCall, ToolContent,
-    ToolResult, TurnOutcome, markup::runtime_context,
+    AgentEvent, ContentBlock, EventKind, InputMessageData, JsonObject, MessagePart, ToolCall,
+    ToolContent, ToolResult, TurnOutcome, markup::runtime_context,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -182,31 +186,98 @@ fn portable_tool_calls(request_id: &str, calls: &[ToolCall], dispatched: bool) -
 }
 
 impl MobileEvent {
+    pub async fn project<F, E>(
+        event: &AgentEvent,
+        read: impl FnOnce(TimelineQuery) -> F,
+    ) -> Result<Option<Self>, E>
+    where
+        F: Future<Output = Result<TimelineQueryReply, E>>,
+    {
+        let EventKind::InputApplied(applied) = &event.kind else {
+            return Ok(Self::new(event));
+        };
+        if applied.ios_execution.is_none() {
+            return Ok(None);
+        }
+        let original = read(TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: None,
+            through: Some(event.sequence.saturating_sub(1)),
+            include_publishing: false,
+            query: QuerySpec {
+                filter: Some(QueryFilter::Compare {
+                    left: QueryOperand::Field { path: "id".into() },
+                    comparison: QueryComparison::Eq,
+                    right: QueryOperand::Value {
+                        value: applied.input_id.clone().into(),
+                    },
+                }),
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            page: Some(QueryPage {
+                limit: std::num::NonZeroU64::MIN,
+                after: None,
+            }),
+        })
+        .await?;
+        let QueryOutput::Events { events } = original.result else {
+            unreachable!("original submission selects events")
+        };
+        let Some(input) = events.first().map(|row| &row.event) else {
+            return Ok(Some(Self::incomplete(event)));
+        };
+        let EventKind::InputMessage(data) = &input.kind else {
+            return Ok(Some(Self::incomplete(event)));
+        };
+        Ok(Self::user(data).map(|fact| Self {
+            id: input.id.clone(),
+            sequence: event.sequence,
+            create_at: input.create_at,
+            fact,
+        }))
+    }
+
+    pub fn incomplete(event: &AgentEvent) -> Self {
+        Self {
+            id: event.id.clone(),
+            sequence: event.sequence,
+            create_at: event.create_at,
+            fact: MobileFact::Incomplete,
+        }
+    }
+
+    fn user(input: &InputMessageData) -> Option<MobileFact> {
+        let user = input.user.as_ref()?;
+        let text = user
+            .content
+            .iter()
+            .enumerate()
+            .filter_map(|(index, content)| match content {
+                ContentBlock::Text { text } if runtime_context(index, text) => None,
+                ContentBlock::Text { text } => Some(Ok(text.clone())),
+                _ => Some(Err(())),
+            })
+            .collect::<Result<Vec<_>, _>>();
+        match text {
+            Ok(text) if text.iter().all(String::is_empty) => None,
+            Ok(text) => Some(MobileFact::User {
+                text,
+                submission_id: input.submission_id.clone(),
+            }),
+            Err(()) => Some(MobileFact::Incomplete),
+        }
+    }
+
     pub fn new(event: &AgentEvent) -> Option<Self> {
         if event.parent_call_id.is_some() {
             return None;
         }
         let fact = match &event.kind {
-            EventKind::InputMessage(input) => {
-                let user = input.user.as_ref()?;
-                let text = user
-                    .content
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, content)| match content {
-                        ContentBlock::Text { text } if runtime_context(index, text) => None,
-                        ContentBlock::Text { text } => Some(Ok(text.clone())),
-                        _ => Some(Err(())),
-                    })
-                    .collect::<Result<Vec<_>, _>>();
-                match text {
-                    Ok(text) if text.iter().all(String::is_empty) => return None,
-                    Ok(text) => MobileFact::User {
-                        text,
-                        submission_id: input.submission_id.clone(),
-                    },
-                    Err(()) => MobileFact::Incomplete,
-                }
+            EventKind::InputMessage(input) if input.ios_execution_policy.is_none() => {
+                Self::user(input)?
             }
             EventKind::Text(data) => MobileFact::Text {
                 request_id: data.request_id.clone(),

@@ -896,6 +896,29 @@ impl ContextPreparationOwner {
             .await?;
         validate_capability_snapshot(&request)?;
         crate::context_policy::check_cancel(&cancel)?;
+        let source_policies = source
+            .request
+            .metadata
+            .iter()
+            .flat_map(|metadata| &metadata.ios_execution_policies);
+        let restricted = source_policies.clone().next().is_some();
+        let prepared_policies = request
+            .metadata
+            .iter()
+            .flat_map(|metadata| &metadata.ios_execution_policies);
+        if !source_policies.eq(prepared_policies) {
+            return Err(HostError::failed(
+                "Context preparation changed an iOS execution policy",
+            ));
+        }
+        if restricted
+            && (request.provider_id != source.request.provider_id
+                || request.model_id != source.request.model_id)
+        {
+            return Err(HostError::failed(
+                "Context preparation changed the authorized iOS model",
+            ));
+        }
         if request.messages.len() < source.request.messages.len()
             || !source
                 .request

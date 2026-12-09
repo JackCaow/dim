@@ -679,6 +679,19 @@ export type InputBlock = { type: "raw"; text: string; key?: string | null; retir
 
 export type InputMode = "queue" | "steer" | "append"
 
+export type IosPolicyName = "ios_nano_v1" | "ios_store_v1"
+
+export type IosClientPolicy = {
+  name: IosPolicyName
+  issuer: string
+  subject: string
+}
+
+export type IosExecutionPolicy = {
+  owner: string
+  clientPolicy: IosClientPolicy
+}
+
 export type InputHandover = {
   turn_id: string
   request_id: string
@@ -689,6 +702,8 @@ export type InputMessageData = {
   user?: UserInput | null
   blocks?: InputBlock[]
   mode?: InputMode | null
+  /** Verified by the sharing host before handing this input to the branch. */
+  ios_execution_policy?: IosExecutionPolicy | null
   web_search?: boolean
   handover?: InputHandover | null
 }
@@ -1058,6 +1073,7 @@ export type RequestMetadata = {
   traceId?: string | null
   turnId?: string | null
   startup?: ModelStartup | null
+  iosExecutionPolicies?: IosExecutionPolicy[]
   agentId?: string | null
 } & import('./plugin.js').BridgeJsonObject
 
@@ -1922,6 +1938,8 @@ export interface Timeline {
   append(original: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }): Promise<import('./plugin.js').BranchEvent>
   /** @throws {AgentErrorThrown} */
   appendWithCreateAt(original: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }, createAt: number | bigint): Promise<import('./plugin.js').BranchEvent>
+  /** @throws {AgentErrorThrown} */
+  appendBatchIfInputsUnchangedSince(originals: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }[], inputCutoff: number | bigint): Promise<import('./plugin.js').BranchEvent[] | null>
   sequence(): Promise<number | bigint>
   committed(): Promise<number | bigint>
   hasPending(): Promise<boolean>

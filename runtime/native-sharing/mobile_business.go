@@ -111,7 +111,7 @@ func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend,
 						return
 					default:
 					}
-					reply := mobileResponse{Version: "2.0", ID: frame.request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil)}
+					reply := mobileResponse{Version: "2.0", ID: frame.request.ID, Result: mobileBusinessPing(backend.mobileRead, input != nil, checkPolicy != nil)}
 					if err := r.write(reply, time.Time{}); err != nil {
 						return
 					}
@@ -303,7 +303,7 @@ type mobilePing struct {
 	Capabilities    []string `json:"capabilities"`
 }
 
-func mobileBusinessPing(read, input bool) mobilePing {
+func mobileBusinessPing(read, input, restricted bool) mobilePing {
 	capabilities := []string{"dim.app-server.v4"}
 	if read {
 		capabilities = append(capabilities,
@@ -314,6 +314,9 @@ func mobileBusinessPing(read, input bool) mobilePing {
 	}
 	if input {
 		capabilities = append(capabilities, mobileInputCapability)
+		if restricted {
+			capabilities = append(capabilities, mobileIOSExecutionCapability)
+		}
 	}
 	return mobilePing{true, time.Now().UnixMilli(), mobileRCPVersion, capabilities}
 }

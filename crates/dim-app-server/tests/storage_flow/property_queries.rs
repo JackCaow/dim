@@ -359,6 +359,7 @@ async fn indexed_input_controls_do_not_compare_every_selected_identity_against_e
                 2 * i + 2,
                 &format!("applied-{i}"),
                 EventKind::InputApplied(InputAppliedData {
+                    ios_execution: None,
                     input_id: id.clone(),
                     mode: Some(InputMode::Append),
                 }),
@@ -2297,6 +2298,7 @@ async fn indexed_text_hits_and_misses_do_not_scan_the_growing_history() {
             vec![record(
                 size + 1,
                 EventKind::InputDeleted(InputDeletedData {
+                    reason: None,
                     input_id: format!("event-{size}"),
                 }),
             )],
@@ -2475,6 +2477,7 @@ async fn input_relation_pages(store: Arc<dyn TimelineStore>) {
         record(
             2,
             EventKind::InputDeleted(InputDeletedData {
+                reason: None,
                 input_id: "event-1".into(),
             }),
         ),
@@ -2601,6 +2604,7 @@ async fn input_relation_pages(store: Arc<dyn TimelineStore>) {
     let mut tail = record(
         4,
         EventKind::InputDeleted(InputDeletedData {
+            reason: None,
             input_id: "child-1".into(),
         }),
     );

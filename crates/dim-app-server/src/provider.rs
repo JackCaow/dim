@@ -61,8 +61,9 @@ use dim_agent_capabilities::context_model::output_allowance;
 use dim_agent_capabilities::host::*;
 use dim_agent_runtime::{AgentError, Names};
 use dim_agent_types::{
-    MessageContent, MessagePart, ModalityModelSnapshot, ModelCapabilitySnapshot, ModelConfig,
-    ModelFailureKind, ModelId, ModelRequest, ModelSelection, ProviderPresentation, in_word_family,
+    IosExecutionPolicy, MessageContent, MessagePart, ModalityModelSnapshot,
+    ModelCapabilitySnapshot, ModelConfig, ModelFailureKind, ModelId, ModelRequest, ModelSelection,
+    ProviderPresentation, in_word_family,
 };
 use futures_util::future::BoxFuture as SharedFuture;
 use reqwest::Client;
@@ -3186,6 +3187,16 @@ impl ConnectionUse<'_> {
         request.metadata.as_ref()?.session_id.as_deref()
     }
 
+    fn ios_execution_policies(&self) -> &[IosExecutionPolicy] {
+        match self {
+            Self::Chat(request) => request
+                .metadata
+                .as_ref()
+                .map_or(&[], |metadata| metadata.ios_execution_policies.as_slice()),
+            Self::Modality { .. } => &[],
+        }
+    }
+
     fn realtime(&self, model: &ProviderModel) -> Result<Option<RealtimeDeclaration>, HostError> {
         match self {
             Self::Modality { operation } if operation.starts_with("realtime.") => model
@@ -3244,6 +3255,9 @@ impl ProviderService {
             .await
             .map_err(failure)?
         {
+            if !use_.ios_execution_policies().is_empty() {
+                return Err(ios_execution_denied());
+            }
             let lookup = provider_id.to_owned();
             let target = model_id.to_owned();
             let db = self.db.clone();
@@ -3471,6 +3485,10 @@ impl ProviderService {
         let recovered = plugin_connection(
             self.clone(),
             lease,
+            ModelId {
+                provider_id: provider_id.to_owned(),
+                model_id: model_id.to_owned(),
+            },
             match provider_id {
                 crate::managed_provider::chatgpt::ID => Some(crate::managed_provider::chatgpt::ID),
                 crate::managed_oauth::google::ID => Some(crate::managed_oauth::google::ID),
@@ -3613,6 +3631,13 @@ impl ResolveContextModel for RouteContextModel {
     }
 }
 
+fn ios_execution_denied() -> HostError {
+    HostError::classified(
+        HostErrorKind::InvalidRequest,
+        "The selected model is unavailable for this iOS channel",
+    )
+}
+
 struct ProductResolver(Arc<ProviderService>);
 impl ResolveModelConnection for ProductResolver {
     fn resolve(
@@ -3637,6 +3662,12 @@ impl ResolveModelConnection for ProductResolver {
                 .and_then(|metadata| metadata.startup.as_ref())
                 .and_then(|startup| startup.connection.as_ref())
             {
+                if !ConnectionUse::Chat(&request)
+                    .ios_execution_policies()
+                    .is_empty()
+                {
+                    return Err(ios_execution_denied());
+                }
                 if source.id != request.provider_id {
                     return Err(failure(
                         "Temporary model connection identity does not match request",
@@ -3785,11 +3816,13 @@ impl RecoverModelConnection for ManagedRecovery {
 struct PluginRecovery {
     owner: Arc<ProviderService>,
     lease: CredentialLease,
+    target: ModelId,
     preset: Option<&'static str>,
 }
 fn plugin_connection(
     owner: Arc<ProviderService>,
     lease: CredentialLease,
+    target: ModelId,
     preset: Option<&'static str>,
 ) -> RecoveredModelConnection {
     RecoveredModelConnection {
@@ -3805,11 +3838,38 @@ fn plugin_connection(
         recovery: Arc::new(PluginRecovery {
             owner,
             lease,
+            target,
             preset,
         }),
     }
 }
 impl RecoverModelConnection for PluginRecovery {
+    fn authorize_attempt<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        cancel: CancellationToken,
+    ) -> Option<HostFuture<'a, ()>> {
+        let metadata = request.metadata.as_ref()?;
+        Some(Box::pin(async move {
+            self.owner.check(&cancel)?;
+            if self.target.provider_id != request.provider_id
+                || self.target.model_id != request.model_id
+            {
+                return Err(ios_execution_denied());
+            }
+            self.owner
+                .oauth
+                .authorize_ios_execution(
+                    &self.lease,
+                    &self.target,
+                    &metadata.ios_execution_policies,
+                    &cancel,
+                )
+                .await
+                .map_err(|_| ios_execution_denied())?;
+            self.owner.check(&cancel)
+        }))
+    }
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
         if self.preset == Some(crate::managed_provider::chatgpt::ID)
             && matches!(phase, CredentialRecoveryPhase::Recovered)
@@ -3829,7 +3889,12 @@ impl RecoverModelConnection for PluginRecovery {
                 .await
                 .map_err(failure)?;
             self.owner.check(&cancel)?;
-            Ok(plugin_connection(self.owner.clone(), lease, self.preset))
+            Ok(plugin_connection(
+                self.owner.clone(),
+                lease,
+                self.target.clone(),
+                self.preset,
+            ))
         })
     }
     fn finish_rejected(&self, cancel: CancellationToken) -> HostFuture<'_, ()> {

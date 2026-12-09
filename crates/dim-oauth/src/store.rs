@@ -644,7 +644,7 @@ impl Store {
         Some(snapshot(&doc))
     }
 
-    async fn current(&self, rejected: Option<&GrantRef>) -> Result<Option<Grant>> {
+    pub(super) async fn current(&self, rejected: Option<&GrantRef>) -> Result<Option<Grant>> {
         let Some(doc) = self.read_current().await else {
             return Ok(None);
         };

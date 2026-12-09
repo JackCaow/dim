@@ -8,15 +8,18 @@ use dim_agent_capabilities::{
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::{
-        HostError, HostFuture, ModalityConnectionHost, ModalityTarget, ModelConnection,
-        ModelDriver, ModelHost, ModelProtocol, ModelStream, ProviderConnectionResolver,
+        HostError, HostErrorKind, HostFuture, ModalityConnectionHost, ModalityTarget,
+        ModelConnection, ModelDriver, ModelHost, ModelProtocol, ModelStream,
+        ProviderConnectionResolver,
     },
+    model_provider::{RecoveryContext, invoke_with_recovery},
     provider_service::ProviderService as ProviderFace,
     provider_service::SelectableRequest,
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Names};
 use dim_agent_types::{
-    Message, ModelCapabilities, ModelCapabilitySnapshot, ModelId, ModelRequest, Role,
+    IosClientPolicy, IosExecutionPolicy, IosPolicyName, Message, ModelCapabilities,
+    ModelCapabilitySnapshot, ModelId, ModelRequest, RequestMetadata, Role,
 };
 use dim_app_server::{
     RunningServer, ServerConfig,
@@ -2155,6 +2158,622 @@ async fn provider_process(home: &Path) -> Process {
         active(view).await;
     }
     process
+}
+
+struct FixtureChat(reqwest::Client);
+impl ModelDriver for FixtureChat {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async move {
+            let ModelConnection::Http(connection) = connection else {
+                panic!("the managed model must resolve to its relay");
+            };
+            let response = self
+                .0
+                .post(format!("{}/chat/completions", connection.base_url))
+                .bearer_auth(connection.bearer.unwrap())
+                .json(&json!({"model": request.model_id, "messages": request.messages}))
+                .send()
+                .await
+                .unwrap();
+            if !response.status().is_success() {
+                return Err(HostError::classified(
+                    HostErrorKind::Http {
+                        status: Some(response.status().as_u16()),
+                        code: None,
+                    },
+                    "Fixture relay denied the request",
+                ));
+            }
+            EchoModel
+                .invoke(request, ModelConnection::Local, cancel)
+                .await
+        })
+    }
+}
+
+struct QueuedModel {
+    request: tokio::sync::mpsc::UnboundedSender<Arc<ModelRequest>>,
+    hold_first: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
+    inner: FixtureChat,
+}
+
+impl ModelDriver for QueuedModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async move {
+            self.request.send(request.clone()).unwrap();
+            if self.hold_first.swap(false, Ordering::SeqCst) {
+                self.release.notified().await;
+            }
+            self.inner.invoke(request, connection, cancel).await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ios_queue_checks_the_adopted_model_and_pins_the_authorized_configuration() {
+    use dim_agent_runtime::{
+        QueryOutput, QueryPage, QuerySelect, QuerySpec, StoredEvent, TimelineKey,
+        TimelineReadScope, TimelineReadSegment, TimelineStore,
+    };
+    use dim_agent_types::{
+        AgentEvent, EventKind, InputAppliedData, InputMessageData, InputMode, InterruptScope,
+        StopInterruptData,
+    };
+    use dim_app_server::storage::{SqliteStorage, SqliteTimelineStore};
+
+    let fixture = oauth::start().await;
+    let home = home();
+    let (request, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let model = Arc::new(QueuedModel {
+        request,
+        hold_first: true.into(),
+        release: tokio::sync::Notify::new(),
+        inner: FixtureChat(reqwest::Client::new()),
+    });
+    let launch = || async {
+        let capture = Arc::new(OnceLock::new());
+        let owner = capture.clone();
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::install_with_process_model(&mut builder);
+        defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
+        builder.plugin(move |_| Ok(Box::new(Capture(owner.clone())) as Box<dyn DynPlugin>));
+        let server = serve(
+            builder,
+            ServerConfig {
+                product_home: Some(home.clone()),
+                database_path: Some(home.join("native.sqlite")),
+                unix_path: Some(home.join("ios-queue.sock")),
+                managed_provider: Some(dim_oauth::row(ClientIds {
+                    global: "global-client".into(),
+                    cn: "cn-client".into(),
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        (server, capture.get().unwrap().clone())
+    };
+    let (server, providers) = launch().await;
+    let account = login(&providers, &fixture.base).await;
+    let mut native = client_for(&server).await;
+    let mut observer = client_for(&server).await;
+    let mut mobile = client_for(&server).await;
+    assert!(
+        observer
+            .features()
+            .iter()
+            .any(|feature| feature == "session.submit.ios")
+    );
+    native
+        .rpc("provider.refresh", json!({"providerId":PROVIDER}))
+        .await
+        .unwrap();
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"tools":[],"interactive":true,
+        "model":{"provider":PROVIDER,"modelId":"fixture-model"}}),
+        )
+        .await
+        .unwrap();
+    let id = created["sessionId"].as_str().unwrap();
+    mobile
+        .rpc("session.attach", json!({"sessionId":id,"mobile":true}))
+        .await
+        .unwrap();
+    let history_target = json!({"sessionId":id,"branchId":"main","limit":100});
+    let select = |model: &str| json!({"sessionId":id,"branchId":"main","providerId":PROVIDER,"modelId":model});
+    let policy = |channel| IosExecutionPolicy {
+        owner: format!("{}/{}", account.credential_epoch, account.generation),
+        client_policy: IosClientPolicy {
+            name: channel,
+            issuer: fixture.base.clone(),
+            subject: "fixture-subject".into(),
+        },
+    };
+    let input_target = |submission: &str| {
+        json!({
+            "sessionId":id, "branchId":"main", "submissionId":submission,
+        })
+    };
+    let protected_request = |submission: &str, channel, text: &str| {
+        let mut request = input_target(submission);
+        request["text"] = json!(text);
+        request["policy"] = json!(policy(channel));
+        request
+    };
+    let protected_input = |channel, text| InputMessageData {
+        submission_id: Some(uuid::Uuid::new_v4().to_string()),
+        ios_execution_policy: Some(policy(channel)),
+        ..InputMessageData::text(text, None)
+    };
+    native
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"native first turn"}),
+        )
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(HANG, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.model_id, "fixture-model");
+    let submission = uuid::Uuid::new_v4().to_string();
+    let rejected = protected_request(&submission, IosPolicyName::Store, "protected and rejected");
+    assert!(
+        observer
+            .rpc("session.submit", rejected.clone())
+            .await
+            .is_err(),
+        "ordinary submission cannot carry a policy"
+    );
+    assert_eq!(
+        observer
+            .rpc("session.input_lookup", input_target(&submission))
+            .await
+            .unwrap()["status"],
+        "unknown"
+    );
+    let saved = observer
+        .rpc("session.submit.ios", rejected.clone())
+        .await
+        .unwrap();
+    let pending = observer
+        .rpc("session.input_lookup", input_target(&submission))
+        .await
+        .unwrap();
+    assert_eq!(pending["event"]["id"], saved["event"]["id"]);
+    assert!(pending.get("executionAuthorized").is_none(), "{pending}");
+    assert!(pending.get("executionRejection").is_none(), "{pending}");
+    let held = mobile
+        .rpc("session.history.mobile", history_target.clone())
+        .await
+        .unwrap();
+    assert!(
+        !held.to_string().contains("protected and rejected"),
+        "{held}"
+    );
+    native
+        .rpc("session.model.update", select("fixture-claude"))
+        .await
+        .unwrap();
+    model.release.notify_one();
+    tokio::time::timeout(HANG, async {
+        loop {
+            let found = observer
+                .rpc("session.input_lookup", input_target(&submission))
+                .await
+                .unwrap();
+            assert_eq!(found["event"]["id"], saved["event"]["id"]);
+            assert!(found.get("executionAuthorized").is_none(), "{found}");
+            if let Some(reason) = found.get("executionRejection") {
+                assert_eq!(reason, "execution_authorization_denied");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(requests.try_recv().is_err());
+    let repeated = observer.rpc("session.submit.ios", rejected).await.unwrap();
+    assert_eq!(repeated["event"]["id"], saved["event"]["id"]);
+
+    native
+        .rpc("session.model.update", select("fixture-model"))
+        .await
+        .unwrap();
+    fixture.service.ios_wait.store(true, Ordering::SeqCst);
+    let submission = uuid::Uuid::new_v4().to_string();
+    let allowed_receipt = observer
+        .rpc(
+            "session.submit.ios",
+            protected_request(&submission, IosPolicyName::Nano, "protected and authorized"),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(HANG, fixture.service.ios_started.notified())
+        .await
+        .unwrap();
+    native
+        .rpc("session.model.update", select("fixture-claude"))
+        .await
+        .unwrap();
+    fixture.service.ios_release.notify_one();
+    let allowed = tokio::time::timeout(HANG, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(allowed.model_id, "fixture-model");
+    let found = observer
+        .rpc("session.input_lookup", input_target(&submission))
+        .await
+        .unwrap();
+    assert_eq!(found["event"]["id"], allowed_receipt["event"]["id"]);
+    assert_eq!(found["executionAuthorized"], true);
+    assert!(found.get("executionRejection").is_none(), "{found}");
+    let live = tokio::time::timeout(HANG, async {
+        loop {
+            if let dim_client::Message::Notice { method, params } = mobile.next().await.unwrap()
+                && method == "session.mobile.event"
+            {
+                let event = &params["event"];
+                assert!(
+                    event["kind"] != "turn_start"
+                        || event["sequence"].as_u64().unwrap()
+                            < allowed_receipt["event"]["sequence"].as_u64().unwrap(),
+                    "the authorized user row must precede its run start: {event}"
+                );
+                if event["kind"] == "user" && event["id"] == allowed_receipt["event"]["id"] {
+                    break event.clone();
+                }
+                assert_ne!(event["id"], saved["event"]["id"]);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(live["submissionId"], submission);
+    assert_eq!(live["text"], json!(["protected and authorized"]));
+    assert!(
+        live["sequence"].as_u64().unwrap() > allowed_receipt["event"]["sequence"].as_u64().unwrap()
+    );
+    let history = mobile
+        .rpc("session.history.mobile", history_target)
+        .await
+        .unwrap();
+    assert!(
+        !history.to_string().contains("protected and rejected"),
+        "{history}"
+    );
+    assert!(
+        history["items"].as_array().unwrap().contains(&live),
+        "{history}"
+    );
+    let policies = &allowed.metadata.as_ref().unwrap().ios_execution_policies;
+    assert_eq!(policies.len(), 1);
+    assert_eq!(policies[0].client_policy.name, IosPolicyName::Nano);
+    let messages = serde_json::to_string(&allowed.messages).unwrap();
+    assert!(messages.contains("protected and authorized"));
+    assert!(!messages.contains("protected and rejected"), "{messages}");
+    native
+        .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .service
+            .ios_eligibility_requests
+            .lock()
+            .unwrap()
+            .len(),
+        3
+    );
+    let latest = observer
+        .rpc(
+            "session.model.get",
+            json!({"sessionId":id,"branchId":"main"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        latest["configuration"]["model"]["modelId"],
+        "fixture-claude"
+    );
+    drop(observer);
+    drop(native);
+    drop(mobile);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let storage = SqliteStorage::open(home.join("native.sqlite")).unwrap();
+    let timeline = SqliteTimelineStore::new(storage.clone());
+    let key = TimelineKey {
+        session_id: id.into(),
+        branch_id: "main".into(),
+    };
+    let head = timeline.head(&key).await.unwrap();
+    let read = timeline
+        .query(
+            &TimelineReadScope {
+                key: key.clone(),
+                through: head,
+                segments: vec![TimelineReadSegment {
+                    branch_id: key.branch_id.clone(),
+                    from: 1,
+                    through: head,
+                    stored_through: head,
+                    tail: Vec::new(),
+                }],
+            },
+            &QuerySpec {
+                filter: None,
+                select: QuerySelect::Events,
+                group_by: Vec::new(),
+                pick: None,
+                order_by: Vec::new(),
+            },
+            Some(&QueryPage {
+                limit: head.try_into().unwrap(),
+                after: None,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        read.next.is_none(),
+        "the complete test timeline should fit in one page"
+    );
+    let QueryOutput::Events { events: records } = read.result else {
+        panic!("expected timeline events");
+    };
+    let authorization = records
+        .iter()
+        .rev()
+        .find_map(|record| match &record.event.kind {
+            EventKind::InputApplied(applied) => applied.ios_execution.clone(),
+            _ => None,
+        })
+        .expect("the authorized handoff is durable");
+    let record = |id, sequence, kind| StoredEvent {
+        event: Arc::new(AgentEvent {
+            id,
+            sequence,
+            kind,
+            create_at: records.last().unwrap().event.create_at + 1,
+            tags: None,
+            parent_call_id: None,
+        }),
+        trace: None,
+        batch_end: sequence,
+    };
+    let mut interrupted_queue = Vec::new();
+    let mut sequence = head + 1;
+    for (channel, text) in [
+        (IosPolicyName::Nano, "restored Nano"),
+        (IosPolicyName::Store, "restored Store"),
+    ] {
+        let restored = protected_input(channel, text);
+        let input_id = uuid::Uuid::new_v4().to_string();
+        let mut verified = authorization.clone();
+        verified.policy = restored.ios_execution_policy.clone().unwrap();
+        interrupted_queue.extend([
+            record(
+                input_id.clone(),
+                sequence,
+                EventKind::InputMessage(restored),
+            ),
+            record(
+                uuid::Uuid::new_v4().to_string(),
+                sequence + 1,
+                EventKind::InputApplied(InputAppliedData {
+                    input_id,
+                    mode: Some(InputMode::Queue),
+                    ios_execution: Some(verified),
+                }),
+            ),
+        ]);
+        sequence += 2;
+        if channel == IosPolicyName::Nano {
+            interrupted_queue.push(record(
+                uuid::Uuid::new_v4().to_string(),
+                sequence,
+                EventKind::StopInterrupt(StopInterruptData {
+                    reason: "operator stop before consumption".into(),
+                    scope: InterruptScope::Branch,
+                }),
+            ));
+            sequence += 1;
+        }
+    }
+    let (committed, published) = tokio::sync::oneshot::channel();
+    timeline
+        .append(
+            key,
+            interrupted_queue,
+            Box::new(move |result| {
+                let _ = committed.send(result);
+            }),
+        )
+        .unwrap();
+    tokio::time::timeout(HANG, published)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    timeline.close().await.unwrap();
+    storage.close().await.unwrap();
+    let (server, _) = launch().await;
+    let mut observer = client_for(&server).await;
+    observer
+        .rpc("session.attach", json!({"sessionId":id}))
+        .await
+        .unwrap();
+    for (channel, text) in [
+        (IosPolicyName::Nano, "restored Nano"),
+        (IosPolicyName::Store, "restored Store"),
+    ] {
+        let restored = tokio::time::timeout(HANG, requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.model_id, "fixture-model");
+        let scopes = &restored.metadata.as_ref().unwrap().ios_execution_policies;
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes[0].client_policy.name, channel);
+        let messages = serde_json::to_string(&restored.messages).unwrap();
+        assert!(messages.contains(text), "{messages}");
+        if channel == IosPolicyName::Nano {
+            assert!(!messages.contains("restored Store"), "{messages}");
+        }
+    }
+    observer
+        .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .service
+            .ios_eligibility_requests
+            .lock()
+            .unwrap()
+            .len(),
+        5
+    );
+    drop(observer);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ios_model_execution_authorizes_the_selected_lease_and_recovered_credential() {
+    let fixture = oauth::start().await;
+    let home = home();
+    let Process { root, providers } = provider_process(&home).await;
+    let account = login(&providers, &fixture.base).await;
+    root.get::<ProviderService>()
+        .unwrap()
+        .refresh_for(PROVIDER.into(), &cancel())
+        .await
+        .unwrap();
+    let resolver = root.get::<ProviderConnectionResolver>().unwrap();
+    let host = ModelHost(Arc::new(FixtureChat(reqwest::Client::new())));
+    let request = |model: &str, name| {
+        Arc::new(ModelRequest {
+            capability_snapshot: Some(ModelCapabilitySnapshot {
+                target: ModelId {
+                    provider_id: PROVIDER.into(),
+                    model_id: model.into(),
+                },
+                capabilities: ModelCapabilities::with_limits(32000, 128),
+                reasoning: None,
+                service_tier: None,
+            }),
+            metadata: Some(RequestMetadata {
+                ios_execution_policies: vec![IosExecutionPolicy {
+                    owner: format!("{}/{}", account.credential_epoch, account.generation),
+                    client_policy: IosClientPolicy {
+                        name,
+                        issuer: fixture.base.clone(),
+                        subject: "fixture-subject".into(),
+                    },
+                }],
+                ..Default::default()
+            }),
+            ..ModelRequest::new(
+                PROVIDER,
+                model,
+                vec![Message::text(Role::User, "restricted input")],
+            )
+        })
+    };
+
+    for (leased_model, attempted_model, name, allowed) in [
+        (
+            "fixture-claude",
+            "fixture-model",
+            IosPolicyName::Nano,
+            false,
+        ),
+        (
+            "fixture-claude",
+            "fixture-claude",
+            IosPolicyName::Nano,
+            false,
+        ),
+        ("fixture-model", "fixture-model", IosPolicyName::Nano, true),
+        (
+            "fixture-model",
+            "fixture-model",
+            IosPolicyName::Store,
+            false,
+        ),
+    ] {
+        let connection = resolver
+            .0
+            .resolve(request(leased_model, name), cancel())
+            .await
+            .unwrap();
+        let request = request(attempted_model, name);
+        if name == IosPolicyName::Store {
+            fixture
+                .service
+                .rejected
+                .lock()
+                .unwrap()
+                .push("access-0".into());
+            *fixture.service.ios_disallowed_bearer.lock().unwrap() = Some("access-1".into());
+        }
+        let result = invoke_with_recovery(
+            &host,
+            &request,
+            RecoveryContext::Conversation(None),
+            connection,
+            &cancel(),
+            &mut (),
+            |_stream, _, _, _| Box::pin(async { Ok(()) }),
+        )
+        .await;
+        if allowed {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "The selected model is unavailable for this iOS channel"
+            );
+        }
+    }
+    assert_eq!(
+        *fixture.service.chat_bearers.lock().unwrap(),
+        ["access-0", "access-0"]
+    );
+    assert_eq!(fixture.service.refreshes.load(Ordering::SeqCst), 1);
+    let store = Some("ios_store_v1".into());
+    assert_eq!(
+        *fixture.service.ios_eligibility_requests.lock().unwrap(),
+        [
+            (None, "access-0".into()),
+            (None, "access-0".into()),
+            (store.clone(), "access-0".into()),
+            (store, "access-1".into()),
+        ]
+    );
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

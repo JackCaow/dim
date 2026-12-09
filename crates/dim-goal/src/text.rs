@@ -95,6 +95,7 @@ impl Block {
 
 pub fn input(blocks: Vec<Block>, mode: InputMode) -> InputMessageData {
     InputMessageData {
+        ios_execution_policy: None,
         submission_id: Some(format!("goal:{}", uuid::Uuid::new_v4())),
         user: None,
         blocks: blocks.into_iter().map(|block| block.raw()).collect(),

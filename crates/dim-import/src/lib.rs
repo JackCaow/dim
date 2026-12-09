@@ -252,6 +252,7 @@ pub fn facts_at(session: &ImportedSession, now: u64) -> Result<Vec<Fact>, Import
                 push(
                     &mut events,
                     EventKind::InputApplied(InputAppliedData {
+                        ios_execution: None,
                         input_id: id.clone(),
                         mode: Some(InputMode::Append),
                     }),

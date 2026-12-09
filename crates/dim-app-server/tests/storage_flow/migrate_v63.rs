@@ -3,7 +3,13 @@ use super::*;
 use dim_agent_runtime::testing::store_records;
 
 #[tokio::test]
-async fn daemon_migrate_upgrades_a_v62_store_in_place() {
+async fn daemon_migrate_upgrades_pre_policy_stores_in_place() {
+    for (format, compression_columns) in [(62, false), (63, false), (63, true)] {
+        verify_additive_upgrade(format, compression_columns).await;
+    }
+}
+
+async fn verify_additive_upgrade(format: u32, compression_columns: bool) {
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
@@ -11,9 +17,14 @@ async fn daemon_migrate_upgrades_a_v62_store_in_place() {
         .create_session("migrate", &SessionConfig::default())
         .await
         .unwrap();
+    let prompt = if compression_columns {
+        "migrate me ".repeat(4_000)
+    } else {
+        "migrate me".to_owned()
+    };
     let request = request(
         vec![
-            Message::text(Role::User, "migrate me"),
+            Message::text(Role::User, &prompt),
             Message::text(Role::Assistant, "migrated"),
         ],
         false,
@@ -33,13 +44,15 @@ async fn daemon_migrate_upgrades_a_v62_store_in_place() {
 
     let before = {
         let connection = Connection::open(&database.0).unwrap();
-        content_encoding::without_content_encoding(&connection);
+        if !compression_columns {
+            content_encoding::without_content_encoding(&connection);
+        }
         connection
-            .execute_batch(
+            .execute_batch(&format!(
                 "DROP TABLE agent_store_format;
-                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62));
-                 INSERT INTO agent_store_format VALUES (62);",
-            )
+                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {format}));
+                 INSERT INTO agent_store_format VALUES ({format});"
+            ))
             .unwrap();
         connection
             .prepare(
@@ -54,8 +67,14 @@ async fn daemon_migrate_upgrades_a_v62_store_in_place() {
     };
     assert!(!before.is_empty());
 
+    let mut exported = Vec::new();
+    dim_app_server::storage::export_timeline(database.0.clone(), "migrate", &mut exported)
+        .await
+        .unwrap();
+    assert!(String::from_utf8(exported).unwrap().contains(&prompt));
+
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
-    assert_eq!(migrated.from, 62);
+    assert_eq!(migrated.from, format);
     assert_eq!(migrated.to, STORE_FORMAT);
     assert!(
         migrated.backup.is_none(),
@@ -84,16 +103,14 @@ async fn daemon_migrate_upgrades_a_v62_store_in_place() {
             .unwrap(),
         STORE_FORMAT
     );
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT count(*) FROM timeline_content WHERE encoding != 0 OR refs IS NOT NULL",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-        0
-    );
+    let has_encoded_content = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM timeline_content WHERE encoding != 0)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap();
+    assert_eq!(has_encoded_content, compression_columns);
     drop(connection);
 
     let db = SqliteStorage::open(database.0.clone()).unwrap();

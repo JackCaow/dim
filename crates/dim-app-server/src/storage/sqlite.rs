@@ -18,7 +18,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const FORMAT: u32 = 63;
+pub const FORMAT: u32 = 64;
+pub(super) const FORMAT_BEFORE_PROTECTED_INPUTS: u32 = 63;
 pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -99,7 +100,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 63))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 64))",
     ),
     (
         "settings_documents",
@@ -509,11 +510,7 @@ const UPGRADES: [(u32, &[&str]); 47] = [
 
 pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u32) -> Result<()> {
     debug_assert!((FORMAT_BEFORE_CONTENT_COMPRESSION..FORMAT).contains(&from));
-    let actual = schema(connection)?;
-    if actual
-        .iter()
-        .any(|(name, sql)| name == "timeline_content" && sql == TIMELINE_CONTENT_BEFORE_V63)
-    {
+    if has_pre_compression_schema(&schema(connection)?) {
         connection.execute_batch(V63_COLUMNS).map_err(storage)?;
     }
     connection
@@ -532,6 +529,12 @@ pub(super) const TIMELINE_CONTENT_BEFORE_V63: &str = "CREATE TABLE timeline_cont
 const V63_COLUMNS: &str = "ALTER TABLE timeline_content ADD COLUMN refs TEXT;
 ALTER TABLE timeline_content ADD COLUMN encoding INTEGER NOT NULL DEFAULT 0;";
 
+fn has_pre_compression_schema(actual: &[(String, String)]) -> bool {
+    actual
+        .iter()
+        .any(|(name, sql)| name == "timeline_content" && sql == TIMELINE_CONTENT_BEFORE_V63)
+}
+
 pub(super) fn format_table(version: u32) -> String {
     format!(
         "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {version}))"
@@ -544,7 +547,7 @@ fn legacy_v61_sql(name: &str, current: &'static str) -> &'static str {
         .map_or(current, |(_, sql)| *sql)
 }
 fn schema_of(version: u32) -> Vec<(&'static str, String)> {
-    if version == FORMAT || version == FORMAT_BEFORE_CONTENT_COMPRESSION {
+    if (FORMAT_BEFORE_CONTENT_COMPRESSION..=FORMAT).contains(&version) {
         return SCHEMA
             .iter()
             .chain(super::text::SCHEMA)
@@ -724,6 +727,23 @@ pub(super) fn schema(connection: &Connection) -> Result<Vec<(String, String)>> {
 }
 pub(super) fn known_format(actual: &[(String, String)], marker: Option<i64>) -> Option<u32> {
     let matches = |version: u32| same_schema(actual, schema_of(version));
+    if marker == Some(i64::from(FORMAT_BEFORE_PROTECTED_INPUTS))
+        && same_schema(
+            actual,
+            schema_of(FORMAT_BEFORE_CONTENT_COMPRESSION)
+                .into_iter()
+                .map(|(name, sql)| {
+                    if name == "agent_store_format" {
+                        (name, format_table(FORMAT_BEFORE_PROTECTED_INPUTS))
+                    } else {
+                        (name, sql)
+                    }
+                })
+                .collect(),
+        )
+    {
+        return Some(FORMAT_BEFORE_PROTECTED_INPUTS);
+    }
     if let Some(marker) = marker
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| *value <= FORMAT)
@@ -731,20 +751,25 @@ pub(super) fn known_format(actual: &[(String, String)], marker: Option<i64>) -> 
     {
         return Some(marker);
     }
-    [FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, LEGACY_V61_FORMAT]
-        .into_iter()
-        .chain(UPGRADES.iter().map(|(from, _)| *from))
-        .find(|version| matches(*version))
-        .or_else(|| {
-            [42, 43, 44]
-                .into_iter()
-                .find(|version| same_schema(actual, resume_schema(*version)))
-        })
-        .or_else(|| {
-            [37, 38]
-                .into_iter()
-                .find(|version| same_schema(actual, main_schema(*version)))
-        })
+    [
+        FORMAT,
+        FORMAT_BEFORE_PROTECTED_INPUTS,
+        FORMAT_BEFORE_CONTENT_COMPRESSION,
+        LEGACY_V61_FORMAT,
+    ]
+    .into_iter()
+    .chain(UPGRADES.iter().map(|(from, _)| *from))
+    .find(|version| matches(*version))
+    .or_else(|| {
+        [42, 43, 44]
+            .into_iter()
+            .find(|version| same_schema(actual, resume_schema(*version)))
+    })
+    .or_else(|| {
+        [37, 38]
+            .into_iter()
+            .find(|version| same_schema(actual, main_schema(*version)))
+    })
 }
 pub(super) fn markers(connection: &Connection) -> Result<Vec<i64>> {
     connection
@@ -1174,6 +1199,7 @@ pub struct SqliteStorage {
     pub(super) launch_flights: Arc<Mutex<HashMap<String, u64>>>,
     pub(super) output_root: PathBuf,
     pub(super) format: u32,
+    pub(super) encoded_content: bool,
 }
 const READ_CONNECTIONS: usize = 4;
 pub(super) struct Readers {
@@ -1775,6 +1801,7 @@ impl SqliteStorage {
             path,
             launch_flights: Arc::new(Mutex::new(HashMap::new())),
             format: FORMAT,
+            encoded_content: true,
         }))
     }
     pub fn open_read_only(path: PathBuf) -> Result<(Arc<Self>, u32)> {
@@ -1813,8 +1840,9 @@ impl SqliteStorage {
             ))
         };
         let stored_markers = markers(&connection).unwrap_or_default();
-        let format = known_format(&schema(&connection)?, single_marker(&stored_markers))
-            .ok_or_else(unsupported)?;
+        let actual = schema(&connection)?;
+        let format =
+            known_format(&actual, single_marker(&stored_markers)).ok_or_else(unsupported)?;
         if stored_markers != [i64::from(format)] {
             return Err(unsupported());
         }
@@ -1837,6 +1865,8 @@ impl SqliteStorage {
                 path,
                 launch_flights: Arc::new(Mutex::new(HashMap::new())),
                 format,
+                encoded_content: format >= FORMAT_BEFORE_PROTECTED_INPUTS
+                    && !has_pre_compression_schema(&actual),
             }),
             format,
         ))

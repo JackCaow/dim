@@ -146,6 +146,7 @@ pub async fn deliver(shared: &Shared, run_id: &str) -> Delivery {
     };
     let text = report_text(shared, &run);
     let input = InputMessageData {
+        ios_execution_policy: None,
         submission_id: Some(submission_id),
         mode: Some(InputMode::Steer),
         blocks: vec![InputBlock::Raw {

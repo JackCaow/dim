@@ -527,6 +527,13 @@ pub enum CredentialRejection {
     Terminal,
 }
 pub trait RecoverModelConnection: Send + Sync + 'static {
+    fn authorize_attempt<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        _cancel: CancellationToken,
+    ) -> Option<HostFuture<'a, ()>> {
+        None
+    }
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection;
     fn recover(&self, cancel: CancellationToken) -> HostFuture<'_, RecoveredModelConnection>;
     fn finish_rejected(&self, cancel: CancellationToken) -> HostFuture<'_, ()>;

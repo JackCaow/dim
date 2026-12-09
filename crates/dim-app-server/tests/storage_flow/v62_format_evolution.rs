@@ -1752,6 +1752,11 @@ async fn v62_cutover_crash_recovery_preserves_committed_wal_across_rename_and_si
             fail_after_commit_marker,
             "move_canonical_to_old",
         ),
+        (
+            "legacy-v62-journal",
+            fail_after_commit_marker,
+            "resume_legacy_v62",
+        ),
     ] {
         let target = clone_source(label);
         assert!(
@@ -1765,6 +1770,28 @@ async fn v62_cutover_crash_recovery_preserves_committed_wal_across_rename_and_si
         );
 
         match post_fault {
+            "resume_legacy_v62" => {
+                use sha2::{Digest, Sha256};
+
+                let staging = PathBuf::from(format!("{}.migrate-staging", target.display()));
+                let conn = Connection::open(&staging).unwrap();
+                content_encoding::without_content_encoding(&conn);
+                conn.execute_batch(
+                    "DROP TABLE agent_store_format;
+                     CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62));
+                     INSERT INTO agent_store_format VALUES (62);",
+                )
+                .unwrap();
+                conn.close().unwrap();
+                let mut journal: Value =
+                    serde_json::from_slice(&std::fs::read(&commit_marker).unwrap()).unwrap();
+                journal["to"] = json!(62);
+                journal["staging_sha256"] = json!(format!(
+                    "{:x}",
+                    Sha256::digest(std::fs::read(staging).unwrap())
+                ));
+                std::fs::write(&commit_marker, serde_json::to_vec(&journal).unwrap()).unwrap();
+            }
             "inject_stale_wal" => {
                 let stale_wal = PathBuf::from(format!("{}-wal", target.display()));
                 std::fs::write(&stale_wal, &wal_bytes).unwrap();

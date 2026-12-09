@@ -2053,6 +2053,7 @@ impl CollaborationSession {
                 trace_id: None,
                 turn_id: None,
                 startup: metadata.startup,
+                ios_execution_policies: Vec::new(),
                 agent_id: None,
                 extensions: metadata.extensions,
             }),

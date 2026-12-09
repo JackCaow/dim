@@ -1146,6 +1146,7 @@ async fn a_withdrawn_input_in_the_same_batch_gives_one_continuation() {
             vec![
                 turn_end_with("t1", "completed").into(),
                 EventKind::InputDeleted(InputDeletedData {
+                    reason: None,
                     input_id: queued.id.clone(),
                 })
                 .into(),
@@ -1397,6 +1398,7 @@ async fn deleting_committed_goal_triggers_keeps_the_latest_state_without_queries
         let deleted = env.emit(
             "main",
             EventKind::InputDeleted(InputDeletedData {
+                reason: None,
                 input_id: input.clone(),
             }),
         );

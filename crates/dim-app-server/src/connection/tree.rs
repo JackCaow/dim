@@ -15,7 +15,8 @@ use dim_agent_runtime::{
     TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
 };
 use dim_agent_types::{
-    AgentEvent, BranchSource, EventKind, InputBlock, InputMode, McpToolIdentity, TimelinePosition,
+    AgentEvent, BranchSource, EventKind, InputBlock, InputMode, IosExecutionPolicy,
+    McpToolIdentity, TimelinePosition,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -43,7 +44,12 @@ impl Connection {
             .map_err(|CheckInterrupted| RpcError::reloading())
     }
 
-    pub(super) async fn submit(&self, rpc: &RpcService, params: Submit) -> Result<Reply, RpcError> {
+    pub(super) async fn submit(
+        &self,
+        rpc: &RpcService,
+        params: Submit,
+        ios_execution_policy: Option<IosExecutionPolicy>,
+    ) -> Result<Reply, RpcError> {
         if params.text.is_some() && params.user.is_some() {
             return Err(RpcError::invalid("text and user are mutually exclusive"));
         }
@@ -87,6 +93,7 @@ impl Connection {
             user,
             mode: params.mode,
             web_search: params.web_search,
+            ios_execution_policy,
             ..InputMessageData::default()
         };
         data.validate()
@@ -292,24 +299,69 @@ impl Connection {
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
         let branch = params.branch_id.as_deref().expect("validated branchId");
-        Ok(Reply::InputLookup(
-            match self
-                .line_ended_aware(&session, branch)?
-                .context()
-                .lookup(params.submission_id.clone())
-                .await
-                .map_err(RpcError::from)?
-            {
-                Some(event) => InputLookupResult::Accepted {
-                    event: wire::ProductEvent::input_message(
-                        event,
-                        self.protocol_version(),
-                        self.web_search_input(),
-                    ),
-                },
-                None => InputLookupResult::Unknown,
-            },
-        ))
+        let line = self.line_ended_aware(&session, branch)?;
+        let Some(event) = line.context().lookup(params.submission_id).await? else {
+            return Ok(Reply::InputLookup(InputLookupResult::Unknown));
+        };
+        let (execution_authorized, execution_rejection) = if matches!(&event.kind, EventKind::InputMessage(input) if input.ios_execution_policy.is_some())
+        {
+            let receipt = line
+                .query(TimelineQuery {
+                    scope: dim_agent_runtime::TimelineQueryScope::Branch,
+                    from: None,
+                    through: None,
+                    include_publishing: false,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::And {
+                            conditions: vec![
+                                QueryFilter::In {
+                                    value: QueryOperand::Field {
+                                        path: "kind".into(),
+                                    },
+                                    values: vec!["input/applied".into(), "input/deleted".into()],
+                                },
+                                QueryFilter::Compare {
+                                    left: QueryOperand::Field {
+                                        path: "data.input_id".into(),
+                                    },
+                                    comparison: QueryComparison::Eq,
+                                    right: QueryOperand::Value {
+                                        value: event.id.clone().into(),
+                                    },
+                                },
+                            ],
+                        }),
+                        select: QuerySelect::Events,
+                        group_by: vec![],
+                        pick: None,
+                        order_by: vec![],
+                    },
+                    page: Some(QueryPage {
+                        limit: std::num::NonZeroU64::MIN,
+                        after: None,
+                    }),
+                })
+                .await?;
+            let QueryOutput::Events { events } = receipt.result else {
+                unreachable!("execution decision query returns events")
+            };
+            match events.first().map(|row| &row.event.kind) {
+                Some(EventKind::InputApplied(data)) => (data.ios_execution.is_some(), None),
+                Some(EventKind::InputDeleted(data)) => (false, data.reason),
+                _ => (false, None),
+            }
+        } else {
+            (false, None)
+        };
+        Ok(Reply::InputLookup(InputLookupResult::Accepted {
+            event: wire::ProductEvent::input_message(
+                event,
+                self.protocol_version(),
+                self.web_search_input(),
+            ),
+            execution_authorized,
+            execution_rejection,
+        }))
     }
 
     #[tracing::instrument(parent = None, target = "dim_app_server::startup_timing", level = "trace", name = "session.history", skip_all)]
@@ -1721,19 +1773,44 @@ async fn display_transcript(
     ];
     let mobile_only = [(
         false,
-        kinds(&[
-            "input/message",
-            "step/text",
-            "step/thinking",
-            "step/model-content",
-            "step/tool-use",
-            "step/tool-call",
-            "step/tool-start",
-            "step/tool-completed",
-            "step/tool-result",
-            "turn/start",
-            "turn/end",
-        ]),
+        QueryFilter::Or {
+            conditions: vec![
+                kinds(&[
+                    "step/text",
+                    "step/thinking",
+                    "step/model-content",
+                    "step/tool-use",
+                    "step/tool-call",
+                    "step/tool-start",
+                    "step/tool-completed",
+                    "step/tool-result",
+                    "turn/start",
+                    "turn/end",
+                ]),
+                QueryFilter::And {
+                    conditions: vec![
+                        kinds(&["input/message"]),
+                        QueryFilter::Not {
+                            condition: Box::new(QueryFilter::Present {
+                                value: QueryOperand::Field {
+                                    path: "data.ios_execution_policy".into(),
+                                },
+                            }),
+                        },
+                    ],
+                },
+                QueryFilter::And {
+                    conditions: vec![
+                        kinds(&["input/applied"]),
+                        QueryFilter::Present {
+                            value: QueryOperand::Field {
+                                path: "data.ios_execution".into(),
+                            },
+                        },
+                    ],
+                },
+            ],
+        },
     )];
     let filters: &[_] = if mobile { &mobile_only } else { &standard };
     let mut candidates = std::collections::BTreeMap::new();
@@ -1805,7 +1882,12 @@ async fn display_transcript(
             };
             if mobile {
                 for row in events {
-                    let event = crate::mobile_projection::MobileEvent::new(&row.event)
+                    let event =
+                        crate::mobile_projection::MobileEvent::project(&row.event, |query| {
+                            read.read(branch, query)
+                        })
+                        .await
+                        .map_err(history_error)?
                         .map(|item| serde_json::value::to_raw_value(&item))
                         .transpose()
                         .map_err(|error| RpcError::wire(-32603, error.to_string()))?;

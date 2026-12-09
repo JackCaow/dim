@@ -1012,6 +1012,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
                 )))
                 .with_id(&id),
                 EventKind::InputApplied(InputAppliedData {
+                    ios_execution: None,
                     input_id: id.clone(),
                     mode: Some(InputMode::Queue),
                 })
@@ -1028,6 +1029,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
                 EventDraft::from(ended_task(&id)).with_id(&ended),
                 wake(&wake_id, &ended),
                 EventKind::InputApplied(InputAppliedData {
+                    ios_execution: None,
                     input_id: wake_id.clone(),
                     mode: Some(InputMode::Steer),
                 })
@@ -1072,6 +1074,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
         let deleted = timeline
             .append(
                 EventKind::InputDeleted(InputDeletedData {
+                    reason: None,
                     input_id: pending.id.clone(),
                 })
                 .into(),
@@ -1083,6 +1086,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
                 vec![
                     wake("pending-wake", &ended.id),
                     EventKind::InputApplied(InputAppliedData {
+                        ios_execution: None,
                         input_id: "pending-wake".into(),
                         mode: Some(InputMode::Steer),
                     })

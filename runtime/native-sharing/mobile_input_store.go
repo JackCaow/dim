@@ -17,11 +17,12 @@ import (
 type mobileInputPhase string
 
 const (
-	inputCreating   mobileInputPhase = "creating"
-	inputCreated    mobileInputPhase = "created"
-	inputSubmitting mobileInputPhase = "submitting"
-	inputAccepted   mobileInputPhase = "accepted"
-	inputNotWritten mobileInputPhase = "notWritten"
+	inputCreating          mobileInputPhase = "creating"
+	inputCreated           mobileInputPhase = "created"
+	inputSubmitting        mobileInputPhase = "submitting"
+	inputAccepted          mobileInputPhase = "accepted"
+	inputExecutionRejected mobileInputPhase = "executionRejected"
+	inputNotWritten        mobileInputPhase = "notWritten"
 )
 
 type mobileInputRecord struct {
@@ -43,9 +44,13 @@ type mobileInputStore struct {
 var errMobileInputConflict = errors.New("the operation ID already belongs to a different input")
 
 func newMobileInputStore(dir string, ticket accountTicket) mobileInputStore {
-	scope, _ := json.Marshal([5]string{
+	identity := []string{
 		ticket.AccountID, ticket.ComputerID, ticket.ClientDeviceID, ticket.AuthorizedClientID, ticket.Generation,
-	})
+	}
+	if policy := ticket.ClientPolicy; policy != nil {
+		identity = append(identity, policy.Name, policy.Issuer, policy.Subject)
+	}
+	scope, _ := json.Marshal(identity)
 	sum := sha256.Sum256(scope)
 	return mobileInputStore{dir: dir, scope: hex.EncodeToString(sum[:])}
 }

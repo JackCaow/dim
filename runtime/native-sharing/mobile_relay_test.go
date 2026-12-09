@@ -49,7 +49,7 @@ func TestAccountRelayAddressUsesTicketScheme(t *testing.T) {
 }
 
 func TestMobileRelayTicketHandshake(t *testing.T) {
-	for _, name := range []string{"paired", iosNanoPolicy, iosStorePolicy, "ineligible after hello", "incomplete restricted App Server", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server", "re-paired during hello", "cancelled during final authorization"} {
+	for _, name := range []string{"paired", iosNanoPolicy, iosStorePolicy, "updated Nano", "updated Store on older backend", "ineligible after hello", "incomplete restricted App Server", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server", "re-paired during hello", "cancelled during final authorization"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -78,7 +78,10 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				t.Fatal(err)
 			}
 			ticket := accountTicket{ID: "fixed-mobile-ticket", AccountID: "owner", ComputerID: "computer", AuthorizedClientID: "grant", ClientDeviceID: "installation", Generation: "g2", ClientKey: phone.PublicKey().Bytes(), HostKey: host.PublicKey().Bytes(), Relay: "ws" + strings.TrimPrefix(server.URL, "http") + "/relay", ExpiresAt: time.Now().Add(5 * time.Second)}
-			restricted := knownIOSPolicy(name) || name == "ineligible after hello" || name == "incomplete restricted App Server"
+			updated := name == "updated Nano" || name == "updated Store on older backend"
+			iosBackend := knownIOSPolicy(name) || name == "updated Nano"
+			iosRead := knownIOSPolicy(name) || updated
+			restricted := iosRead || name == "ineligible after hello" || name == "incomplete restricted App Server"
 			var checkPolicy mobilePolicyCheck
 			var policyRevoked atomic.Bool
 			if restricted {
@@ -86,18 +89,26 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				if !knownIOSPolicy(policy) {
 					policy = iosStorePolicy
 				}
+				if name == "updated Nano" {
+					policy = iosNanoPolicy
+				}
 				ticket.ClientPolicy = &accountIOSPolicy{Name: policy, Issuer: "https://accounts.example.test", Subject: "owner"}
 				checkPolicy = func(context.Context) (accountIOSEligibility, error) {
 					if name == "ineligible after hello" || policyRevoked.Load() {
 						return accountIOSEligibility{}, errIOSMobilePolicy
 					}
-					return accountIOSEligibility{ProviderID: "dimcode-api-oauth", AllowedModels: []string{"m1"}}, nil
+					return accountIOSEligibility{Owner: "epoch/1", ClientPolicy: *ticket.ClientPolicy, ProviderID: "dimcode-api-oauth", AllowedModels: []string{"m1"}}, nil
 				}
 			}
-			paired := name == "paired" || knownIOSPolicy(name)
+			paired := name == "paired" || iosRead
 			receiver, err := mountMobileRelay(ctx, ticket, host)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if restricted {
+				store := newMobileInputStore(t.TempDir(), ticket)
+				receiver.input = &store
+				receiver.inputAuthorize = func(context.Context) error { return nil }
 			}
 			defer receiver.socket.Close()
 			ws := <-mounted
@@ -149,7 +160,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					opened.Add(1)
 					// Each mount starts its own local App Server connection.
 					local, app := net.Pipe()
-					go mobileFixtureBackend(t, app, name, backendClosed, func() {
+					go mobileFixtureBackend(t, app, name, iosRead, iosBackend, backendClosed, func() {
 						if name == "re-paired during hello" {
 							close(helloStarted)
 							select {
@@ -175,6 +186,9 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			}()
 
 			pair := mobileFixturePair
+			if updated {
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1"`, 1)
+			}
 			if name == "other key" {
 				pair = strings.Replace(pair, "D6po", "A6po", 1)
 			}
@@ -182,7 +196,11 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				t.Fatal(err)
 			}
 			if name != "other key" {
-				if reply := read(); reply != `{"jsonrpc":"2.0","id":0,"result":{"ok":true}}` {
+				want := `{"jsonrpc":"2.0","id":0,"result":{"ok":true}}`
+				if updated {
+					want = `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1","ios_execution_policy_v1"]}}`
+				}
+				if reply := read(); reply != want {
 					t.Fatalf("unexpected pair reply %s", reply)
 				}
 				if name == "paired" {
@@ -226,6 +244,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				cancel()
 			}
 			if paired {
+				writable := updated && iosBackend
 				var ping struct {
 					ID     int
 					Result struct {
@@ -235,7 +254,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						Capabilities    []string
 					}
 				}
-				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(restricted, false).Capabilities) {
+				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(restricted, writable, restricted).Capabilities) {
 					t.Fatalf("unexpected authenticated ping: %+v %v", ping, err)
 				}
 				prefix := []byte{0, 0, 0, 12, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 0, 0}
@@ -243,8 +262,13 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				if err := ws.WriteMessage(websocket.BinaryMessage, frame); err != nil {
 					t.Fatal(err)
 				}
-				if reply := read(); reply != `{"jsonrpc":"2.0","id":"write","error":{"code":-32601,"message":"Method not found"}}` {
-					t.Fatalf("unexpected unsupported-method reply %s", reply)
+				var write mobileResponse
+				code := -32601
+				if writable {
+					code = -32602
+				}
+				if err := json.Unmarshal([]byte(read()), &write); err != nil || write.Error == nil || write.Error.Code != code {
+					t.Fatalf("unexpected malformed send reply: %+v %v", write, err)
 				}
 				send := func(id byte, method string, params string) {
 					t.Helper()
@@ -267,6 +291,19 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					t.Fatalf("encrypted workspace list: %+v %v", workspaces, err)
 				}
 				root := workspaces.Result.Workspaces[0]
+				if restricted && !writable {
+					const id = "a6a285e6-2b40-4cd8-88f5-a64fce7d9e8e"
+					for i, statement := range []struct{ method, params string }{
+						{"session.send_input", fmt.Sprintf(`{"clientMessageId":%q,"message":"keep this draft","target":{"workspaceId":%q}}`, id, root.ID)},
+						{"session.send_status", fmt.Sprintf(`{"clientMessageId":%q}`, id)},
+					} {
+						var rejected mobileResponse
+						if err := json.Unmarshal(call(byte(14+i), statement.method, statement.params), &rejected); err != nil ||
+							rejected.Error == nil || rejected.Error.Code != -32601 || rejected.Result != nil {
+							t.Fatalf("restricted %s reached the write profile: %+v %v", statement.method, rejected, err)
+						}
+					}
+				}
 				var sessions struct {
 					ID     int
 					Result mobileSessionList
@@ -282,7 +319,8 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					ID     int
 					Result mobilePing
 				}
-				if err := json.Unmarshal(call(11, "rcp.ping", `{}`), &activePing); err != nil || activePing.ID != 11 || !activePing.Result.OK {
+				if err := json.Unmarshal(call(11, "rcp.ping", `{}`), &activePing); err != nil || activePing.ID != 11 || !activePing.Result.OK ||
+					!slices.Equal(activePing.Result.Capabilities, ping.Result.Capabilities) {
 					t.Fatalf("ping blocked behind backend catalog: %+v %v", activePing, err)
 				}
 				close(releaseCatalog)
@@ -348,7 +386,8 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			}
 			wantChecked, wantOpened := int32(0), int32(0)
 			switch name {
-			case "paired", iosNanoPolicy, iosStorePolicy, "ineligible after hello", "incomplete restricted App Server", "re-paired during hello", "cancelled during final authorization":
+			case "paired", iosNanoPolicy, iosStorePolicy, "updated Nano", "updated Store on older backend",
+				"ineligible after hello", "incomplete restricted App Server", "re-paired during hello", "cancelled during final authorization":
 				wantOpened = 1
 				wantChecked = 2
 			case "incompatible App Server":
@@ -383,7 +422,7 @@ func mobileHex(t *testing.T, value string) []byte {
 	return data
 }
 
-func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<- error, duringHello, duringCatalog func()) {
+func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, iosRead, iosInput bool, closed chan<- error, duringHello, duringCatalog func()) {
 	t.Helper()
 	defer conn.Close()
 	decoder := json.NewDecoder(conn)
@@ -401,8 +440,14 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 	}
 	duringHello()
 	reply := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"local","features":["provider.models.query"]}}`
-	if knownIOSPolicy(name) || name == "ineligible after hello" {
+	if iosRead || name == "ineligible after hello" {
 		reply = strings.Replace(reply, `["provider.models.query"]`, `["provider.models.query","session.history.mobile","session.catalog","session.catalog.sessionIds","session.workspace.summaries","session.attach.expectedCwd"]`, 1)
+	}
+	if iosRead {
+		reply = strings.Replace(reply, `"session.attach.expectedCwd"]`, `"session.attach.expectedCwd","session.create","session.submit","session.input_lookup"]`, 1)
+	}
+	if iosInput {
+		reply = strings.Replace(reply, `"session.input_lookup"]`, `"session.input_lookup","session.submit.ios"]`, 1)
 	}
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
@@ -416,7 +461,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		closed <- err
 		return
 	}
-	paired := name == "paired" || knownIOSPolicy(name)
+	paired := name == "paired" || iosRead
 	for {
 		var request struct {
 			ID     int
@@ -460,13 +505,13 @@ func TestMobileReadCapabilitiesRequireTheFullNativeReadContract(t *testing.T) {
 	for i, missing := range features {
 		t.Run(missing, func(t *testing.T) {
 			partial := append(append([]string{}, features[:i]...), features[i+1:]...)
-			ping := mobileBusinessPing(mobileBackendCanRead(partial), false)
+			ping := mobileBusinessPing(mobileBackendCanRead(partial), false, false)
 			if len(ping.Capabilities) != 1 || ping.Capabilities[0] != "dim.app-server.v4" {
 				t.Fatalf("missing %s, but ping enabled reads: %v", missing, ping.Capabilities)
 			}
 		})
 	}
-	ping := mobileBusinessPing(mobileBackendCanRead(features), false)
+	ping := mobileBusinessPing(mobileBackendCanRead(features), false, false)
 	if strings.Join(ping.Capabilities, ",") != "dim.app-server.v4,workspace_catalog_v1,workspace_catalog_page_v1,workspace_terminal_sessions_v1,session_catalog_page_v1,session_load_summary_v1" {
 		t.Fatalf("unexpected capabilities for a ready read-only host: %v", ping.Capabilities)
 	}

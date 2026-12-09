@@ -1023,6 +1023,29 @@ impl From<Option<usize>> for TurnInput {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IosPolicyName {
+    #[serde(rename = "ios_nano_v1")]
+    Nano,
+    #[serde(rename = "ios_store_v1")]
+    Store,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IosClientPolicy {
+    pub name: IosPolicyName,
+    pub issuer: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IosExecutionPolicy {
+    pub owner: String,
+    pub client_policy: IosClientPolicy,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestMetadata {
@@ -1060,6 +1083,8 @@ pub struct RequestMetadata {
     pub turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<ModelStartup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ios_execution_policies: Vec<IosExecutionPolicy>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

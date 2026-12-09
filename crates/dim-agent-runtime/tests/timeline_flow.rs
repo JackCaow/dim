@@ -950,6 +950,70 @@ async fn a_checkpoint_resumes_at_the_event_its_id_names() {
 }
 
 #[tokio::test]
+async fn input_cutoff_checks_committed_inputs_before_publication() {
+    use rutis_bridge::session::{HostDispatch, Value, decode_value, host_key, settle};
+
+    let store = Arc::new(ControlledFailureStore::default());
+    store
+        .create_session("input-cutoff", &SessionConfig::default())
+        .await
+        .unwrap();
+    let key = TimelineKey {
+        session_id: "input-cutoff".into(),
+        branch_id: "main".into(),
+    };
+    let ctx = Ctx::root().unwrap();
+    let timeline = Timeline::new(ctx.clone(), key, vec![], store.clone());
+    ctx.provide(timeline.clone()).unwrap();
+    let wire = ctx
+        .get_at::<dyn HostDispatch>(&host_key("timeline"))
+        .unwrap();
+    let cutoff = timeline.append(input("existing")).unwrap().sequence;
+    timeline
+        .append(
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "turn".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    let current = timeline
+        .append_batch_if_inputs_unchanged_since(vec![input("current edit")], cutoff)
+        .unwrap()
+        .expect("a later non-input event leaves the input cutoff current");
+    let cutoff = current[0].sequence;
+
+    *store.mode.lock().unwrap() = AppendBehavior::Hold(None);
+    let later = timeline.append(input("new pending input")).unwrap();
+    assert_eq!(timeline.sequence(), cutoff);
+    let drafts = vec![input("outdated edit")];
+    let typed = timeline
+        .append_batch_if_inputs_unchanged_since(drafts.clone(), cutoff)
+        .unwrap();
+    assert!(typed.is_none());
+    let reply = wire
+        .invoke(
+            "appendBatchIfInputsUnchangedSince",
+            Value::List(vec![
+                serde_json::json!(drafts).into(),
+                serde_json::json!(cutoff).into(),
+            ]),
+        )
+        .unwrap();
+    let reply: Option<Vec<AgentEvent>> = decode_value(settle(reply).await.unwrap()).unwrap();
+    assert!(
+        reply.is_none(),
+        "a stale cutoff must also reject on the wire"
+    );
+    assert_eq!(timeline.committed(), later.sequence);
+    let AppendBehavior::Hold(Some(publish)) = std::mem::take(&mut *store.mode.lock().unwrap())
+    else {
+        panic!("the new input still awaits publication");
+    };
+    publish(Ok(()));
+}
+
+#[tokio::test]
 async fn checkpoint_at_unpublished_through_bounds_resume_lookup_to_published_head() {
     let store = Arc::new(ControlledFailureStore::default());
     store

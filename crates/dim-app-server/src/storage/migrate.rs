@@ -3,11 +3,11 @@ use super::{
     compact::{EventColumns, decode_hex32, encode_event_id},
     identities, members, reclaim,
     sqlite::{
-        DERIVED_INDEXES, FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, LEGACY_V61_FORMAT, SCHEMA,
-        UpgradeStage, WAL_LIMIT_BYTES, error, functions, grew, known_format, markers, schema,
-        single_marker, startup_note_path, store_bytes, try_lock_database,
-        upgrade_additive_format_in_place, upgrade_legacy_to_v61, violations, wal_path,
-        write_startup_progress,
+        DERIVED_INDEXES, FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, FORMAT_BEFORE_PROTECTED_INPUTS,
+        LEGACY_V61_FORMAT, SCHEMA, UpgradeStage, WAL_LIMIT_BYTES, error, functions, grew,
+        known_format, markers, schema, single_marker, startup_note_path, store_bytes,
+        try_lock_database, upgrade_additive_format_in_place, upgrade_legacy_to_v61, violations,
+        wal_path, write_startup_progress,
     },
     text,
     timeline::{Row, insert_timeline_event_row, output_row, read_sequence, sql_sequence},
@@ -150,7 +150,7 @@ fn resolve_database_path(path: PathBuf) -> Result<PathBuf> {
     Ok(parent.canonicalize().map_err(error)?.join(file_name))
 }
 
-fn verify_installed_database(path: &Path) -> Result<()> {
+fn verify_installed_database(path: &Path, version: u32) -> Result<()> {
     let check = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -159,8 +159,8 @@ fn verify_installed_database(path: &Path) -> Result<()> {
     check.busy_timeout(Duration::from_secs(5)).map_err(error)?;
     functions(&check)?;
     check.execute_batch("BEGIN").map_err(error)?;
-    let schema_ok = known_format(&schema(&check)?, Some(i64::from(FORMAT))) == Some(FORMAT)
-        && markers(&check)? == [i64::from(FORMAT)];
+    let schema_ok = known_format(&schema(&check)?, Some(i64::from(version))) == Some(version)
+        && markers(&check)? == [i64::from(version)];
     let quick: String = check
         .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
         .map_err(error)?;
@@ -168,7 +168,7 @@ fn verify_installed_database(path: &Path) -> Result<()> {
     check.close().map_err(|(_, failure)| error(failure))?;
     if !schema_ok || quick != "ok" {
         return Err(error(format!(
-            "installed v{FORMAT} database at {} failed verification ({quick})",
+            "installed v{version} database at {} failed verification ({quick})",
             path.display()
         )));
     }
@@ -180,6 +180,12 @@ fn finish_cutover(
     cutover: &PendingCutover,
     fault: Option<fn(&str) -> Result<()>>,
 ) -> Result<MigratedStore> {
+    if !matches!(
+        cutover.to,
+        FORMAT_BEFORE_CONTENT_COMPRESSION | FORMAT_BEFORE_PROTECTED_INPUTS | FORMAT
+    ) {
+        return Err(error(format!("unsupported cutover target v{}", cutover.to)));
+    }
     let staging_v61 = sibling_with_suffix(path, ".migrate-v61");
     let staging_v62 = sibling_with_suffix(path, ".migrate-staging");
     let old_path = sibling_with_suffix(path, ".migrate-old");
@@ -244,7 +250,7 @@ fn finish_cutover(
     }
 
     remove_sidecars(path)?;
-    verify_installed_database(path)?;
+    verify_installed_database(path, cutover.to)?;
     remove_sqlite_files(&staging_v61);
     let _ = std::fs::remove_file(&old_path);
     let _ = std::fs::remove_file(startup_note_path(path));
@@ -579,9 +585,15 @@ fn migrate_store_inner(
     };
     super::binding::needs_binding(&path, None)?;
 
-    if let Some(pending) = read_pending_cutover(&path)? {
-        return finish_cutover(&path, &pending, fault);
-    }
+    let resumed = if let Some(pending) = read_pending_cutover(&path)? {
+        let resumed = finish_cutover(&path, &pending, fault)?;
+        if resumed.to == FORMAT {
+            return Ok(resumed);
+        }
+        Some(resumed)
+    } else {
+        None
+    };
     if !path.is_file() {
         return Err(error(format!("No dimcode database at {}", path.display())));
     }
@@ -642,11 +654,13 @@ fn migrate_store_inner(
         let _ = upgraded.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         upgraded.close().map_err(|(_, failure)| error(failure))?;
         return Ok(MigratedStore {
-            from,
+            from: resumed.as_ref().map_or(from, |prior| prior.from),
             to: FORMAT,
-            before_bytes,
+            before_bytes: resumed
+                .as_ref()
+                .map_or(before_bytes, |prior| prior.before_bytes),
             after_bytes: store_bytes(&path),
-            backup: None,
+            backup: resumed.and_then(|prior| prior.backup),
         });
     }
 

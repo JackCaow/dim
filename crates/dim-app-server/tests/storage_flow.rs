@@ -2601,6 +2601,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
     };
     let driving = write(EventKind::InputMessage(input("driving", InputMode::Queue)));
     write(EventKind::InputApplied(InputAppliedData {
+        ios_execution: None,
         input_id: driving.id.clone(),
         mode: Some(InputMode::Queue),
     }));
@@ -2665,6 +2666,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
                         EventDraft::new(EventKind::InputMessage(candidate))
                             .with_id("original-input"),
                         EventKind::InputDeleted(InputDeletedData {
+                            reason: None,
                             input_id: old.id.clone(),
                         })
                         .into(),
@@ -2707,6 +2709,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
         )
         .unwrap();
     write(EventKind::InputDeleted(InputDeletedData {
+        reason: None,
         input_id: legacy.id.clone(),
     }));
     for id in [&driving.id, &legacy.id, "unknown"] {
