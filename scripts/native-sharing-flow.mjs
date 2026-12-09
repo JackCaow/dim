@@ -1059,12 +1059,12 @@ async function mobilePeer({ ticket, privateKey, clientPublicKey }) {
     throw error;
   }
   let id = 0;
-  return { ws, closed, ticket, async call(method) {
+  return { ws, closed, ticket, async call(method, params = {}) {
     const reply = response();
     const nonce = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', key, nonce);
     ws.send(Buffer.concat([Buffer.from([0, 0, 0, 12]), nonce, cipher.update(JSON.stringify({
-      jsonrpc: '2.0', id: ++id, method, params: {},
+      jsonrpc: '2.0', id: ++id, method, params,
     })), cipher.final(), cipher.getAuthTag()]));
     const result = await reply;
     assert.equal(result.id, id);
@@ -1167,7 +1167,27 @@ test('account device lifecycle isolates two active computers', {
       const ping = (await phone.call('rcp.ping')).result;
       assert.equal(ping.ok, true);
       assert.equal(ping.protocolVersion, 2);
-      assert.deepEqual(ping.capabilities, ['dim.app-server.v4']);
+      assert.deepEqual(ping.capabilities, [
+        'dim.app-server.v4',
+        'workspace_catalog_v1',
+        'workspace_catalog_page_v1',
+        'workspace_terminal_sessions_v1',
+        'session_catalog_page_v1',
+        'session_load_summary_v1',
+      ]);
+      const listed = await phone.call('session.list', {limit: 50});
+      assert.ifError(listed.error);
+      assert.ok(listed.result.sessions.some(row => row.id === sessionId));
+      const loaded = await phone.call('session.load', {sessionId, readAccess: true, includeTarget: true});
+      assert.ifError(loaded.error);
+      assert.equal(loaded.result.session.id, sessionId);
+      assert.equal(loaded.result.access.mode, 'read_only');
+      assert.ok(loaded.result.branchId);
+      assert.ok(loaded.result.messages.some(message =>
+        message.role === 'user' && message.parts.some(part => part.text === 'Native account test')));
+      for (const method of ['submit', 'session.create_and_submit']) {
+        assert.equal((await phone.call(method, {sessionId, message: 'Keep this draft'})).error.code, -32602);
+      }
       assert.equal((await phone.call('session.send_input')).error.code, -32601);
     }
     for (const [installation, policy] of [['installation-no-platform'], ['installation-unsupported'], ['installation-ios', 'ios_store_v1']]) {

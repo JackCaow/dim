@@ -21,6 +21,7 @@ pub mod managed_provider;
 pub mod mcp;
 mod mcp_identity;
 pub mod methods;
+mod mobile_projection;
 pub mod model_catalog;
 pub mod model_log;
 mod outbound;

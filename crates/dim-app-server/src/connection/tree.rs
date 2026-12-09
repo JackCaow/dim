@@ -324,6 +324,7 @@ impl Connection {
             tail,
             transcript,
             entries,
+            mobile,
         } = options;
         if let Some(entries) = entries {
             if !tail || !transcript {
@@ -472,8 +473,9 @@ impl Connection {
                     self.web_search_input(),
                 ),
             };
+            let mut persisted = open.is_none();
             let reply = if transcript {
-                display_transcript(&read, branch, before, limit, through, entries).await
+                display_transcript(&read, branch, before, limit, through, entries, mobile).await
             } else if tail {
                 display_tail(&read, branch, before, limit, through).await
             } else {
@@ -486,6 +488,7 @@ impl Connection {
                         .as_ref()
                         .is_some_and(|data| data.app_error == "branch_ended") =>
                 {
+                    persisted = true;
                     let ended = HistoryRead::Ended(
                         &tree,
                         self.protocol_version(),
@@ -493,7 +496,8 @@ impl Connection {
                         self.web_search_input(),
                     );
                     if transcript {
-                        display_transcript(&ended, branch, before, limit, through, entries).await
+                        display_transcript(&ended, branch, before, limit, through, entries, mobile)
+                            .await
                     } else if tail {
                         display_tail(&ended, branch, before, limit, through).await
                     } else {
@@ -502,12 +506,38 @@ impl Connection {
                 }
                 other => other,
             };
-            return reply.map(|page| {
-                if display {
-                    Reply::HistoryDisplay(page.into())
+            let page = reply?;
+            if mobile {
+                use crate::mobile_projection::{HistorySource, MobileHistory};
+                let execution = if params.through.is_none() && params.before.is_none() {
+                    let state_read = if persisted {
+                        HistoryRead::Ended(
+                            &tree,
+                            self.protocol_version(),
+                            self.mcp_identity(),
+                            self.web_search_input(),
+                        )
+                    } else {
+                        read
+                    };
+                    Some(mobile_execution_at(&state_read, branch, through).await?)
                 } else {
-                    Reply::History(page)
-                }
+                    None
+                };
+                return Ok(Reply::HistoryMobile(MobileHistory {
+                    page: page.into(),
+                    execution,
+                    history_source: if persisted {
+                        HistorySource::Persisted
+                    } else {
+                        HistorySource::LiveOwner
+                    },
+                }));
+            }
+            return Ok(if display {
+                Reply::HistoryDisplay(page.into())
+            } else {
+                Reply::History(page)
             });
         }
         let tree = session
@@ -1033,6 +1063,7 @@ const DISPLAY_ANCHOR_KINDS: [&str; 13] = [
     "context/compaction",
 ];
 const HISTORY_TURN_LIMIT: usize = 4096;
+const MOBILE_HISTORY_BYTES: usize = 512 * 1024;
 const HISTORY_TURN_BYTES: usize = 4 * 1024 * 1024;
 const REPLY_FRAME_BYTES: usize = crate::outbound::MAX_FRAME_BYTES - 64 * 1024;
 const KEYS_PAGE: u64 = 256;
@@ -1515,6 +1546,67 @@ async fn window_at(
     history_window(read, branch, events, through, turn).await
 }
 
+async fn mobile_execution_at(
+    read: &HistoryRead<'_>,
+    branch: &str,
+    through: u64,
+) -> Result<crate::mobile_projection::Execution, RpcError> {
+    use crate::mobile_projection::Execution;
+    let page = read
+        .read(
+            branch,
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: None,
+                through: Some(through),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec!["turn/start".into(), "turn/end".into()],
+                            },
+                            QueryFilter::Not {
+                                condition: Box::new(QueryFilter::Present {
+                                    value: QueryOperand::Field {
+                                        path: "parent_call_id".into(),
+                                    },
+                                }),
+                            },
+                        ],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["kind".into()],
+                    },
+                    group_by: vec![],
+                    pick: Some(QueryPick::Last),
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: std::num::NonZeroU64::MIN,
+                    after: None,
+                }),
+            },
+        )
+        .await
+        .map_err(history_error)?;
+    let QueryOutput::Rows { rows } = page.result else {
+        unreachable!("root turn state selects fields")
+    };
+    match rows.first().map(|row| row.values.as_slice()) {
+        Some([QueryValue::Value { value }]) if value == "turn/start" => Ok(Execution::Running),
+        Some([QueryValue::Value { value }]) if value == "turn/end" => Ok(Execution::Idle),
+        None => Ok(Execution::Idle),
+        _ => Err(RpcError::wire(
+            -32603,
+            "Could not read the root turn at the history position",
+        )),
+    }
+}
+
 async fn display_transcript(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -1522,6 +1614,7 @@ async fn display_transcript(
     limit: usize,
     through: u64,
     entries: Option<u32>,
+    mobile: bool,
 ) -> Result<wire::HistoryResult, RpcError> {
     let top = before.saturating_sub(1).min(through);
     if top == 0 {
@@ -1593,7 +1686,7 @@ async fn display_transcript(
             more = true;
         }
     }
-    let filters = [
+    let standard = [
         (
             false,
             kinds(&[
@@ -1626,10 +1719,27 @@ async fn display_transcript(
         ),
         (true, kinds(&["context/compaction"])),
     ];
+    let mobile_only = [(
+        false,
+        kinds(&[
+            "input/message",
+            "step/text",
+            "step/thinking",
+            "step/model-content",
+            "step/tool-use",
+            "step/tool-call",
+            "step/tool-start",
+            "step/tool-completed",
+            "step/tool-result",
+            "turn/start",
+            "turn/end",
+        ]),
+    )];
+    let filters: &[_] = if mobile { &mobile_only } else { &standard };
     let mut candidates = std::collections::BTreeMap::new();
     for (compaction, filter) in filters {
         let mut query = template.clone();
-        query.query.filter = Some(filter);
+        query.query.filter = Some(filter.clone());
         let page = read.read(branch, query).await.map_err(history_error)?;
         more |= page.next.is_some();
         let QueryOutput::Rows { rows } = page.result else {
@@ -1641,7 +1751,7 @@ async fn display_transcript(
             else {
                 unreachable!("position value")
             };
-            candidates.insert(value.as_u64().expect("event position"), compaction);
+            candidates.insert(value.as_u64().expect("event position"), *compaction);
         }
     }
     more |= candidates.len() > limit;
@@ -1658,6 +1768,16 @@ async fn display_transcript(
     };
     let version = match read {
         HistoryRead::Open(_, v, _, _) | HistoryRead::Ended(_, v, _, _) => *v,
+    };
+    let byte_limit = if mobile {
+        MOBILE_HISTORY_BYTES
+    } else {
+        HISTORY_TURN_BYTES
+    };
+    let frame_limit = if mobile {
+        byte_limit
+    } else {
+        REPLY_FRAME_BYTES
     };
     let mut kept = Vec::new();
     let mut bytes = 0;
@@ -1683,15 +1803,29 @@ async fn display_transcript(
             let QueryOutput::Events { events } = page.result else {
                 unreachable!("selected transcript events")
             };
-            let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
-            let identities = resolver.resolve(read, branch, &events, version).await?;
-            items.extend(history_items(
-                events,
-                version,
-                &identities,
-                read.mcp_identity(),
-                read.web_search_input(),
-            )?);
+            if mobile {
+                for row in events {
+                    let event = crate::mobile_projection::MobileEvent::new(&row.event)
+                        .map(|item| serde_json::value::to_raw_value(&item))
+                        .transpose()
+                        .map_err(|error| RpcError::wire(-32603, error.to_string()))?;
+                    items.push(HistoryItem {
+                        sequence: row.event.sequence,
+                        bytes: event.as_ref().map_or(0, |raw| raw.get().len()),
+                        event,
+                    });
+                }
+            } else {
+                let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
+                let identities = resolver.resolve(read, branch, &events, version).await?;
+                items.extend(history_items(
+                    events,
+                    version,
+                    &identities,
+                    read.mcp_identity(),
+                    read.web_search_input(),
+                )?);
+            }
         }
         let summaries: Vec<_> = batch
             .iter()
@@ -1725,14 +1859,14 @@ async fn display_transcript(
         }
         items.sort_by_key(|item| std::cmp::Reverse(item.sequence));
         for item in items {
-            if item.bytes > REPLY_FRAME_BYTES {
+            if item.bytes > frame_limit {
                 return Err(RpcError::app(
                     -32000,
                     "history_too_large",
                     "A display event exceeds the reply frame budget",
                 ));
             }
-            if bytes > 0 && bytes + item.bytes > HISTORY_TURN_BYTES {
+            if bytes > 0 && bytes + item.bytes > byte_limit {
                 more = true;
                 break 'body;
             }

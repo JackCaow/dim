@@ -165,6 +165,41 @@ pub(super) async fn run(
     Ok(result)
 }
 
+pub fn inline_text_read_display_fields(fields: &JsonObject) -> Option<JsonObject> {
+    if !fields.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "kind" | "path" | "size" | "revision" | "encoding" | "encodingSource" | "bom" | "eol"
+        )
+    }) || !matches!(fields.get("kind"), None | Some(Value::String(_)))
+        || fields.get("kind").is_some_and(|kind| kind != "text")
+        || fields
+            .get("path")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        || !fields
+            .get("revision")
+            .and_then(Value::as_str)
+            .is_some_and(|revision| {
+                revision.len() == 64 && revision.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        || fields.get("encoding").and_then(Value::as_object).is_none()
+        || fields
+            .get("encodingSource")
+            .and_then(Value::as_str)
+            .is_none()
+        || fields.get("bom").and_then(Value::as_str).is_none()
+        || fields.get("eol").and_then(Value::as_str).is_none()
+    {
+        return None;
+    }
+    let size = fields.get("size")?.as_u64()?;
+    Some(JsonObject::from_iter([
+        ("kind".to_owned(), Value::String("text".to_owned())),
+        ("size".to_owned(), Value::from(size)),
+    ]))
+}
+
 async fn offload(
     tools: &FileTools,
     call_id: &str,

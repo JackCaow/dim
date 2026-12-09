@@ -6,6 +6,7 @@
 mod codec;
 mod edit;
 mod read;
+pub use read::inline_text_read_display_fields;
 mod search;
 mod write;
 

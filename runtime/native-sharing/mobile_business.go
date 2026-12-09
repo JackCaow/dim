@@ -1,0 +1,257 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const mobileBusinessWait = 12 * time.Second
+
+type mobileBackendMessage struct {
+	Version string          `json:"jsonrpc"`
+	ID      *uint64         `json:"id,omitempty"`
+	Result  json.RawMessage `json:"result"`
+	Error   json.RawMessage `json:"error"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type mobileBackendRequest struct {
+	Version string `json:"jsonrpc"`
+	ID      uint64 `json:"id,omitempty"`
+	Method  string `json:"method"`
+	Params  any    `json:"params"`
+}
+
+type mobileSocketFrame struct {
+	pair    []byte
+	request mobileRequest
+}
+
+type mobileBusiness struct {
+	reader      <-chan mobileBackendMessage
+	writer      *json.Encoder
+	closer      io.Closer
+	requestID   uint64
+	directory   mobileDirectory
+	mobileRead  bool
+	modelQuery  bool
+	endpointID  string
+	active      *mobileSubscription
+	attaching   string
+	notices     []v4MobileNotice
+	noticeBytes int
+	noticeErr   error
+}
+
+var (
+	errMobileBackendRead          = errors.New("The session could not be read. Reconnect and try again.")
+	errMobileBackendInvalidParams = errors.New("The session could not be read. Refresh and try again.")
+	errMobileBackendRejected      = errors.New("The App Server rejected the read. Refresh and try again.")
+)
+
+func (r *mobileRelay) serveBusiness(ctx context.Context, backend *mobileBackend, serverFrames <-chan mobileBackendMessage, backendClosed <-chan struct{}) error {
+	if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	phoneFrames := make(chan mobileSocketFrame, 16)
+	go func() {
+		defer close(phoneFrames)
+		defer cancel()
+		for {
+			kind, data, err := r.socket.ReadMessage()
+			if err != nil {
+				return
+			}
+			frame := mobileSocketFrame{}
+			if kind == websocket.TextMessage {
+				frame.pair = data
+			} else {
+				plain, err := r.decrypt(data)
+				if err != nil {
+					return
+				}
+				frame.request, err = parseMobileRequest(plain)
+				if err != nil {
+					return
+				}
+				if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
+					return
+				}
+				if frame.request.Method == "rcp.ping" {
+					select {
+					case <-backendClosed:
+						return
+					default:
+					}
+					reply := mobileResponse{Version: "2.0", ID: frame.request.ID, Result: mobileBusinessPing(backend.mobileRead)}
+					if err := r.write(reply, time.Time{}); err != nil {
+						return
+					}
+					continue
+				}
+			}
+			select {
+			case phoneFrames <- frame:
+			case <-ctx.Done():
+				return
+			default:
+				return
+			}
+		}
+	}()
+
+	business := mobileBusiness{
+		reader: serverFrames, writer: json.NewEncoder(backend.conn), closer: backend.conn, requestID: 1,
+		mobileRead: backend.mobileRead, modelQuery: backend.modelQuery, endpointID: "native-" + r.ticket.ComputerID,
+	}
+	business.directory.call = business.call
+	send := func(notice mobileNotification) error { return r.write(notice, time.Time{}) }
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case serverFrame, open := <-serverFrames:
+			if !open || serverFrame.ID != nil || serverFrame.Method == "" {
+				return errMobileBackendRead
+			}
+			if err := business.bufferNotice(serverFrame); err != nil {
+				return err
+			}
+			if err := business.flushNotices(send); err != nil {
+				return err
+			}
+		case phoneFrame, open := <-phoneFrames:
+			if !open {
+				return io.EOF
+			}
+			if phoneFrame.pair != nil {
+				if err := r.pair(phoneFrame.pair); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := r.write(business.respond(ctx, phoneFrame.request), time.Time{}); err != nil {
+				return err
+			}
+			if err := business.flushNotices(send); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (b *mobileBusiness) call(ctx context.Context, method string, params, result any) error {
+	b.requestID++
+	id := b.requestID
+	stop := context.AfterFunc(ctx, func() { _ = b.closer.Close() })
+	defer stop()
+	if err := b.writer.Encode(mobileBackendRequest{"2.0", id, method, params}); err != nil {
+		return errMobileBackendRead
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return errMobileBackendRead
+		case message, open := <-b.reader:
+			if !open {
+				return errMobileBackendRead
+			}
+			if message.ID == nil && message.Method != "" {
+				if err := b.bufferNotice(message); err != nil {
+					b.noticeErr = err
+					return err
+				}
+				continue
+			}
+			if message.ID == nil || *message.ID != id {
+				return errMobileBackendRead
+			}
+			if len(message.Error) != 0 {
+				var failure struct {
+					Code int `json:"code"`
+				}
+				if len(message.Result) != 0 || json.Unmarshal(message.Error, &failure) != nil || failure.Code == 0 {
+					return errMobileBackendRead
+				}
+				if failure.Code == -32602 {
+					return errMobileBackendInvalidParams
+				}
+				return errMobileBackendRejected
+			}
+			if len(message.Result) == 0 || string(message.Result) == "null" {
+				return errMobileBackendRead
+			}
+			if err := json.Unmarshal(message.Result, result); err != nil {
+				return errMobileBackendRead
+			}
+			return nil
+		}
+	}
+}
+
+func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mobileResponse {
+	reply := mobileResponse{Version: "2.0", ID: request.ID}
+	read, cancel := context.WithTimeout(ctx, mobileBusinessWait)
+	defer cancel()
+	var err error
+	switch request.Method {
+	case "workspace.list":
+		reply.Result, err = b.directory.workspaceList(read, request.Params)
+	case "session.list":
+		reply.Result, err = b.directory.sessionList(read, request.Params)
+	case "model.list":
+		if !b.modelQuery {
+			reply.Error = &mobileError{Code: -32601, Message: errMobileModelCatalog.Error()}
+		} else {
+			reply.Result, err = b.modelList(read, request.Params)
+		}
+	case "session.load", "session.messages.load_older":
+		if !b.mobileRead {
+			reply.Error = &mobileError{Code: -32601, Message: "Conversation reads are unavailable on this host."}
+		} else if request.Method == "session.load" {
+			reply.Result, err = b.load(read, request.Params)
+		} else {
+			reply.Result, err = b.loadOlder(read, request.Params)
+		}
+	case "submit", "session.create_and_submit", "session.steer":
+		reply.Error = &mobileError{Code: -32602, Message: "This host is available for read-only mobile access. The message was not sent."}
+	default:
+		reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
+	}
+	if err != nil {
+		reply.Result = nil
+		if errors.Is(err, errMobileDirectoryParams) {
+			reply.Error = &mobileError{Code: -32602, Message: errMobileDirectoryParams.Error()}
+		} else {
+			reply.Error = &mobileError{Code: -32000, Message: err.Error()}
+		}
+	}
+	return reply
+}
+
+type mobilePing struct {
+	OK              bool     `json:"ok"`
+	HostTime        int64    `json:"hostTimeMs"`
+	ProtocolVersion int      `json:"protocolVersion"`
+	Capabilities    []string `json:"capabilities"`
+}
+
+func mobileBusinessPing(read bool) mobilePing {
+	capabilities := []string{"dim.app-server.v4"}
+	if read {
+		capabilities = append(capabilities,
+			"workspace_catalog_v1", "workspace_catalog_page_v1",
+			"workspace_terminal_sessions_v1", "session_catalog_page_v1",
+			"session_load_summary_v1",
+		)
+	}
+	return mobilePing{true, time.Now().UnixMilli(), mobileRCPVersion, capabilities}
+}

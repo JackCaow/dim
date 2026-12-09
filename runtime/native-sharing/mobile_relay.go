@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,6 +35,7 @@ type mobileRelay struct {
 	socket   *websocket.Conn
 	key      cipher.AEAD
 	attached atomic.Bool
+	writeMu  sync.Mutex
 }
 
 // The relay dial precedes Manager readiness. Mounting the relay does not attach a business connection.
@@ -157,7 +159,6 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 	if err := r.pair(data); err != nil {
 		return err
 	}
-	var backend *mobileBackend
 	for {
 		kind, data, err := r.socket.ReadMessage()
 		if err != nil {
@@ -177,83 +178,65 @@ func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context)
 		if err != nil {
 			return err
 		}
-		firstPing := backend == nil
-		var admissionDeadline time.Time
-		if firstPing {
-			if request.Method != "rcp.ping" {
-				return errors.New("expected an authenticated mobile ping before business requests")
-			}
-			admissionDeadline = time.Now().Add(accountCheckTimeout)
-			if admissionDeadline.After(r.ticket.ExpiresAt) {
-				admissionDeadline = r.ticket.ExpiresAt
-			}
-			attach, cancel := context.WithDeadline(ctx, admissionDeadline)
+		if request.Method != "rcp.ping" {
+			return errors.New("expected an authenticated mobile ping before business requests")
+		}
+		admissionDeadline := time.Now().Add(accountCheckTimeout)
+		if admissionDeadline.After(r.ticket.ExpiresAt) {
+			admissionDeadline = r.ticket.ExpiresAt
+		}
+		attach, cancel := context.WithDeadline(ctx, admissionDeadline)
+		err = attach.Err()
+		if err == nil {
+			err = authorize(attach)
+		}
+		var backend *mobileBackend
+		if err == nil {
+			backend, err = openMobileBackend(attach, dialBackend)
+		}
+		var backendFrames <-chan mobileBackendMessage
+		var backendClosed <-chan struct{}
+		if backend != nil {
+			defer backend.conn.Close()
+			backendFrames, backendClosed = backend.readFrames(ctx)
+		}
+		if err == nil {
+			err = authorize(attach)
+		}
+		if err == nil {
 			err = attach.Err()
-			if err == nil {
-				err = authorize(attach)
-			}
-			if err == nil {
-				backend, err = openMobileBackend(attach, dialBackend)
-			}
-			if err == nil {
-				err = authorize(attach)
-			}
-			if err == nil {
-				err = attach.Err()
-			}
-			cancel()
-			if err != nil {
-				if backend != nil {
-					backend.conn.Close()
-				}
-				return err
-			}
-			stopped := make(chan struct{})
-			go func() {
-				defer close(stopped)
-				for backend.frames.Scan() {
-					// PR 2 has no mobile-facing App Server notifications.
-				}
-				r.socket.Close()
-			}()
-			defer func() {
-				backend.conn.Close()
-				<-stopped
-			}()
 		}
-		if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
+		cancel()
+		if err != nil {
 			return err
 		}
-		reply := mobileResponse{Version: "2.0", ID: request.ID}
-		if request.Method == "rcp.ping" {
-			reply.Result = struct {
-				OK              bool     `json:"ok"`
-				HostTime        int64    `json:"hostTimeMs"`
-				ProtocolVersion int      `json:"protocolVersion"`
-				Capabilities    []string `json:"capabilities"`
-			}{true, time.Now().UnixMilli(), mobileRCPVersion, []string{"dim.app-server.v4"}}
-		} else {
-			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
-		}
-		if firstPing {
-			if err := confirm(func() error {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if !time.Now().Before(admissionDeadline) {
-					return context.DeadlineExceeded
-				}
-				if err := r.write(reply, admissionDeadline); err != nil {
-					return err
-				}
-				r.attached.Store(true)
-				return nil
-			}); err != nil {
+		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: mobileBusinessPing(backend.mobileRead)}
+		if err := confirm(func() error {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-		} else if err := r.write(reply, time.Time{}); err != nil {
+			if !time.Now().Before(admissionDeadline) {
+				return context.DeadlineExceeded
+			}
+			select {
+			case <-backendClosed:
+				return errMobileBackendRead
+			default:
+			}
+			if err := r.write(reply, admissionDeadline); err != nil {
+				return err
+			}
+			select {
+			case <-backendClosed:
+				return errMobileBackendRead
+			default:
+			}
+			r.attached.Store(true)
+			return nil
+		}); err != nil {
 			return err
 		}
+		return r.serveBusiness(ctx, backend, backendFrames, backendClosed)
 	}
 }
 
@@ -281,7 +264,7 @@ func (r *mobileRelay) decrypt(data []byte) ([]byte, error) {
 	return r.key.Open(nil, data[4:nonceEnd], data[nonceEnd:], nil)
 }
 
-func (r *mobileRelay) write(response mobileResponse, limit time.Time) error {
+func (r *mobileRelay) write(response any, limit time.Time) error {
 	plaintext, err := json.Marshal(response)
 	if err != nil {
 		return err
@@ -297,6 +280,8 @@ func (r *mobileRelay) write(response mobileResponse, limit time.Time) error {
 	if !limit.IsZero() && limit.Before(deadline) {
 		deadline = limit
 	}
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 	if err := r.socket.SetWriteDeadline(deadline); err != nil {
 		return err
 	}

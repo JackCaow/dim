@@ -625,6 +625,9 @@ impl Connection {
                                                         .push("session.history.display.transcript");
                                                     features
                                                         .push("session.history.display.entries");
+                                                    if local && params.protocol_version == 4 {
+                                                        features.push("session.history.mobile");
+                                                    }
                                                 }
                                             }
                                         }
@@ -1092,6 +1095,16 @@ impl Connection {
             )
         {
             return Err(integration_pending());
+        }
+        if matches!(
+            call,
+            Call::HistoryDisplay(_, crate::protocol::DisplayOptions { mobile: true, .. })
+                | Call::Attach(Attach { mobile: true, .. })
+        ) && (self.protocol_version() != 4 || self.entry != Entry::Local)
+        {
+            return Err(RpcError::invalid(
+                "Mobile projection requires a local v4 connection",
+            ));
         }
         if self.protocol_version() < 3
             && matches!(

@@ -9,10 +9,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -111,6 +113,8 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			var rePaired atomic.Bool
 			closed := make(chan error, 1)
 			backendClosed := make(chan error, 1)
+			catalogReached := make(chan struct{})
+			releaseCatalog := make(chan struct{})
 			helloStarted, finishHello, finalAuthorization := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			go func() {
 				closed <- receiver.serve(ctx, func(check context.Context) error {
@@ -134,6 +138,12 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 							case <-finishHello:
 							case <-ctx.Done():
 							}
+						}
+					}, func() {
+						close(catalogReached)
+						select {
+						case <-releaseCatalog:
+						case <-ctx.Done():
 						}
 					})
 					return local, nil
@@ -218,6 +228,79 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				if reply := read(); reply != `{"jsonrpc":"2.0","id":"write","error":{"code":-32601,"message":"Method not found"}}` {
 					t.Fatalf("unexpected unsupported-method reply %s", reply)
 				}
+				send := func(id byte, method string, params string) {
+					t.Helper()
+					prefix[15] = id
+					body := fmt.Appendf(nil, `{"jsonrpc":"2.0","id":%d,"method":%q,"params":%s}`, id, method, params)
+					frame := key.Seal(prefix, prefix[4:], body, nil)
+					if err := ws.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+						t.Fatal(err)
+					}
+				}
+				call := func(id byte, method string, params string) []byte {
+					send(id, method, params)
+					return []byte(read())
+				}
+				var workspaces struct {
+					ID     int
+					Result mobileWorkspaceList
+				}
+				if err := json.Unmarshal(call(4, "workspace.list", `{"includeTerminalSessions":true}`), &workspaces); err != nil || workspaces.ID != 4 || len(workspaces.Result.Workspaces) != 1 {
+					t.Fatalf("encrypted workspace list: %+v %v", workspaces, err)
+				}
+				root := workspaces.Result.Workspaces[0]
+				var sessions struct {
+					ID     int
+					Result mobileSessionList
+				}
+				params := fmt.Sprintf(`{"workspaceRootHash":%q}`, root.RootHash)
+				send(5, "session.list", params)
+				select {
+				case <-catalogReached:
+				case <-ctx.Done():
+					t.Fatal("encrypted catalog request did not reach the backend")
+				}
+				var activePing struct {
+					ID     int
+					Result mobilePing
+				}
+				if err := json.Unmarshal(call(11, "rcp.ping", `{}`), &activePing); err != nil || activePing.ID != 11 || !activePing.Result.OK {
+					t.Fatalf("ping blocked behind backend catalog: %+v %v", activePing, err)
+				}
+				close(releaseCatalog)
+				if err := json.Unmarshal([]byte(read()), &sessions); err != nil || sessions.ID != 5 || len(sessions.Result.Sessions) != 1 ||
+					sessions.Result.Sessions[0].ID != "session-fixture" || sessions.Result.Sessions[0].RootHash != root.RootHash {
+					t.Fatalf("encrypted scoped session list: %+v %v", sessions, err)
+				}
+				modelParams := fmt.Sprintf(`{"projectId":%q,"workspaceRootHash":%q,"endpointId":"native-computer","refresh":true}`, "native-computer:"+root.ID, root.RootHash)
+				modelWire := call(11, "model.list", modelParams)
+				var models struct {
+					ID     int
+					Result mobileModelList
+				}
+				if err := json.Unmarshal(modelWire, &models); err != nil || models.ID != 11 || len(models.Result.Providers) != 1 ||
+					len(models.Result.Providers[0].EnabledModelIDs) != 2 || bytes.Contains(modelWire, []byte("owner-only")) {
+					t.Fatalf("encrypted model catalog: %+v %v", models, err)
+				}
+				var wrongWorkspace mobileResponse
+				if err := json.Unmarshal(call(12, "model.list", `{"workspaceRoot":"/owner-only"}`), &wrongWorkspace); err != nil ||
+					wrongWorkspace.Error == nil || wrongWorkspace.Error.Code != -32602 {
+					t.Fatalf("accepted a phone-supplied host path: %+v %v", wrongWorkspace, err)
+				}
+				for i, params := range []string{`{"cursor":"owner-native-cursor"}`, `{"workspaceRootHash":null}`, `{"workspaceRootHash":""}`} {
+					var rejection mobileResponse
+					if err := json.Unmarshal(call(byte(8+i), "session.list", params), &rejection); err != nil ||
+						rejection.Error == nil || rejection.Error.Code != -32602 || rejection.Result != nil {
+						t.Fatalf("invalid scope reached the encrypted directory: %+v %v", rejection, err)
+					}
+				}
+				for i, method := range []string{"submit", "session.create_and_submit"} {
+					var rejection mobileResponse
+					if err := json.Unmarshal(call(byte(6+i), method, `{"message":"keep this draft"}`), &rejection); err != nil ||
+						rejection.Error == nil || rejection.Error.Code != -32602 || !strings.Contains(rejection.Error.Message, "read-only") {
+						t.Fatalf("%s response did not confirm a pre-write rejection: %+v %v", method, rejection, err)
+					}
+				}
 				cancel()
 			} else {
 				ws.SetReadDeadline(time.Now().Add(time.Second))
@@ -269,7 +352,7 @@ func mobileHex(t *testing.T, value string) []byte {
 	return data
 }
 
-func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<- error, duringHello func()) {
+func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<- error, duringHello, duringCatalog func()) {
 	t.Helper()
 	defer conn.Close()
 	decoder := json.NewDecoder(conn)
@@ -286,7 +369,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		return
 	}
 	duringHello()
-	reply := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"local"}}`
+	reply := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"local","features":["provider.models.query"]}}`
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
 	}
@@ -294,10 +377,62 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		closed <- err
 		return
 	}
-	var unexpected json.RawMessage
-	if err := decoder.Decode(&unexpected); err == nil {
-		closed <- errors.New("phone business traffic was forwarded to the private App Server")
+	workspace, err := filepath.Abs("fixture-project")
+	if err != nil {
+		closed <- err
 		return
 	}
-	closed <- nil
+	for {
+		var request struct {
+			ID     int
+			Method string
+			Params struct {
+				Cwd            string
+				SelectableOnly bool
+				Limit          int
+				After          *mobileModelTarget
+			}
+		}
+		if err := decoder.Decode(&request); err != nil {
+			closed <- nil
+			return
+		}
+		var result string
+		switch {
+		case name == "paired" && request.Method == "session.workspace.summaries" && request.ID == 2:
+			result = fmt.Sprintf(`{"workspaces":[{"cwd":%q,"nonAcpSessionCount":1}]}`, workspace)
+		case name == "paired" && request.Method == "session.catalog" && request.ID == 3 && request.Params.Cwd == workspace:
+			duringCatalog()
+			result = fmt.Sprintf(`{"sessions":[{"sessionId":"session-fixture","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
+		case name == "paired" && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 4 && request.Params.After == nil:
+			result = `{"models":[{"providerId":"fixture","providerName":"Fixture","model":{"id":"m1","name":"Model 1","config":{"internal":"owner-only"}}}],"next":{"providerId":"fixture","modelId":"m1"},"empty":[]}`
+		case name == "paired" && request.Method == mobileModelQuery && request.Params.SelectableOnly && request.Params.Limit == 128 && request.ID == 5 &&
+			request.Params.After != nil && *request.Params.After == (mobileModelTarget{"fixture", "m1"}):
+			result = `{"models":[{"providerId":"fixture","providerName":"Fixture","model":{"id":"m2","name":"Model 2"}}],"next":null,"empty":[]}`
+		default:
+			closed <- errors.New("unexpected method reached the private App Server")
+			return
+		}
+		if _, err := fmt.Fprintf(conn, `{"jsonrpc":"2.0","id":%d,"result":%s}`+"\n", request.ID, result); err != nil {
+			closed <- err
+			return
+		}
+	}
+}
+
+func TestMobileReadCapabilitiesRequireTheFullNativeReadContract(t *testing.T) {
+	features := []string{"session.history.mobile", "session.catalog", "session.catalog.sessionIds", "session.workspace.summaries", "session.attach.expectedCwd"}
+	for i, missing := range features {
+		t.Run(missing, func(t *testing.T) {
+			partial := append(append([]string{}, features[:i]...), features[i+1:]...)
+			ping := mobileBusinessPing(mobileBackendCanRead(partial))
+			if len(ping.Capabilities) != 1 || ping.Capabilities[0] != "dim.app-server.v4" {
+				t.Fatalf("missing %s, but ping enabled reads: %v", missing, ping.Capabilities)
+			}
+		})
+	}
+	ping := mobileBusinessPing(mobileBackendCanRead(features))
+	if strings.Join(ping.Capabilities, ",") != "dim.app-server.v4,workspace_catalog_v1,workspace_catalog_page_v1,workspace_terminal_sessions_v1,session_catalog_page_v1,session_load_summary_v1" {
+		t.Fatalf("unexpected capabilities for a ready read-only host: %v", ping.Capabilities)
+	}
 }

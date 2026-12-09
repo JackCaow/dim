@@ -319,6 +319,7 @@ struct Forward {
     session_id: String,
     generation: u64,
     display: bool,
+    mobile: bool,
     ended: AtomicBool,
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
@@ -390,11 +391,22 @@ impl Forward {
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
                     }
-                    let identities =
-                        (version >= 3 && connection.mcp_identity() && names_identity(&event.kind))
-                            .then(|| mcp_identity::live(&self.session, branch_id))
-                            .flatten();
-                    let approval_tool = (version >= 3 && connection.offers(APPROVAL_TOOL_FEATURE))
+                    let notice = if self.mobile {
+                        crate::mobile_projection::MobileEvent::new(event).map(|event| {
+                            Notification::MobileEvent(crate::mobile_projection::MobileNotice {
+                                session_id: self.session_id.clone(),
+                                branch_id: branch_id.clone(),
+                                event,
+                            })
+                        })
+                    } else {
+                        let identities = (version >= 3
+                            && connection.mcp_identity()
+                            && names_identity(&event.kind))
+                        .then(|| mcp_identity::live(&self.session, branch_id))
+                        .flatten();
+                        let approval_tool = (version >= 3
+                            && connection.offers(APPROVAL_TOOL_FEATURE))
                         .then(|| match &event.kind {
                             EventKind::ApprovalRequest(data) => self
                                 .session
@@ -409,19 +421,21 @@ impl Forward {
                             _ => None,
                         })
                         .flatten();
-                    if let Some(notice) = project(
-                        version,
-                        self.display,
-                        &self.session_id,
-                        branch_id,
-                        event.clone(),
-                        Projection {
-                            identities,
-                            mcp_identity: connection.mcp_identity(),
-                            web_search: connection.web_search_input(),
-                            approval_tool,
-                        },
-                    ) {
+                        project(
+                            version,
+                            self.display,
+                            &self.session_id,
+                            branch_id,
+                            event.clone(),
+                            Projection {
+                                identities,
+                                mcp_identity: connection.mcp_identity(),
+                                web_search: connection.web_search_input(),
+                                approval_tool,
+                            },
+                        )
+                    };
+                    if let Some(notice) = notice {
                         connection.notify(&self.session_id, self.generation, notice);
                     }
                 }
@@ -780,6 +794,7 @@ impl Connection {
             session_id: session_id.clone(),
             generation,
             display: params.display,
+            mobile: params.mobile,
             ended: AtomicBool::new(false),
             watched: watched.clone(),
             signals,
