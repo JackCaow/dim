@@ -162,13 +162,27 @@ func (b *mobileBusiness) sendInput(ctx context.Context, raw json.RawMessage) (mo
 		ID: params.ID, NativeID: b.input.nativeID(id), Intent: hex.EncodeToString(intent[:]), Original: target,
 		Target: v4MobileTarget{SessionID: target.SessionID, BranchID: target.BranchID}, Phase: inputSubmitting,
 	}
+	storeText := target.WorkspaceID == "" && len(params.Attachments) == 0 &&
+		b.eligibility != nil && b.eligibility.ClientPolicy.Name == iosStorePolicy
+	if storeText {
+		lock, err := b.input.lockStoreDispatch(ctx)
+		if err != nil {
+			return record.reply(params.ID), nil
+		}
+		defer lock.Unlock()
+	}
 	prior, err := b.input.find(record.NativeID)
 	if err == nil {
 		if prior.Intent != record.Intent {
 			return mobileInputReply{State: "conflict", ID: params.ID, Reason: "intent_changed"}, nil
 		}
 		if prior.Phase != inputNotWritten {
-			return b.inputReceipt(ctx, prior, params.ID), nil
+			reply, absent := b.inputReceipt(ctx, prior, params.ID)
+			if storeText && absent && prior.Target == record.Target &&
+				b.active != nil && b.active.v4MobileTarget == prior.Target && b.inputAuthorize(ctx) == nil {
+				return b.submitInput(ctx, prior, *params.Message, true), nil
+			}
+			return reply, nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return mobileInputReply{State: "unknown", ID: params.ID}, nil
@@ -206,7 +220,8 @@ func (b *mobileBusiness) sendInput(ctx context.Context, raw json.RawMessage) (mo
 		return mobileInputReply{State: "unknown", ID: params.ID}, nil
 	}
 	if !dispatch {
-		return b.inputReceipt(ctx, record, params.ID), nil
+		reply, _ := b.inputReceipt(ctx, record, params.ID)
+		return reply, nil
 	}
 	if err := b.inputAuthorize(ctx); err != nil {
 		return b.inputRejected(record, "authorization_changed"), nil
@@ -239,12 +254,16 @@ func (b *mobileBusiness) sendInput(ctx context.Context, raw json.RawMessage) (mo
 			return mobileInputReply{State: "unknown", ID: record.ID}, nil
 		}
 	}
+	return b.submitInput(ctx, record, *params.Message, false), nil
+}
+
+func (b *mobileBusiness) submitInput(ctx context.Context, record mobileInputRecord, text string, recovering bool) mobileInputReply {
 	lookup := v4MobileInputLookup{record.Target, record.NativeID.String()}
 	var receipt v4MobileInputReceipt
 	method := "session.submit"
-	var nativeParams any = v4MobileSubmit{lookup, "queue", *params.Message}
+	var nativeParams any = v4MobileSubmit{lookup, "queue", text}
 	if policy := b.eligibility; policy != nil {
-		input := v4MobileIOSSubmit{v4MobileInputLookup: lookup, Text: *params.Message}
+		input := v4MobileIOSSubmit{v4MobileInputLookup: lookup, Text: text}
 		input.Policy.Owner = policy.Owner
 		input.Policy.ClientPolicy = policy.ClientPolicy
 		method, nativeParams = mobileIOSSubmitMethod, input
@@ -254,21 +273,28 @@ func (b *mobileBusiness) sendInput(ctx context.Context, raw json.RawMessage) (mo
 		if errors.As(err, &failure) {
 			switch failure.Data.Kind {
 			case "invalid_params", "session_invalid_input", "session_closed", "session_build_failed", "service_reloading", "unknown_method", "input_blocked":
-				return b.inputRejected(record, failure.Data.Kind), nil
+				if !recovering {
+					return b.inputRejected(record, failure.Data.Kind)
+				}
 			case "submission_ambiguous":
-				return mobileInputReply{State: "conflict", ID: record.ID, Reason: "input_ambiguous"}, nil
+				return mobileInputReply{State: "conflict", ID: record.ID, Reason: "input_ambiguous"}
 			}
 		}
-		return record.reply(record.ID), nil
+		if recovering {
+			reply, _ := b.inputReceipt(ctx, record, record.ID)
+			return reply
+		}
+		return record.reply(record.ID)
 	}
 	if receipt.matches(record.NativeID) {
 		if b.eligibility != nil {
-			return b.inputReceipt(ctx, record, record.ID), nil
+			reply, _ := b.inputReceipt(ctx, record, record.ID)
+			return reply
 		}
 		record.Phase, record.Event = inputAccepted, receipt.Event.ID
 		_ = b.input.save(record)
 	}
-	return record.reply(record.ID), nil
+	return record.reply(record.ID)
 }
 
 func (b *mobileBusiness) selectIOSInputModel(ctx context.Context, selected *mobileModelTarget) *mobileModelTarget {
@@ -314,19 +340,24 @@ func (b *mobileBusiness) sendStatus(ctx context.Context, raw json.RawMessage) (m
 	if err != nil {
 		return mobileInputReply{State: "unknown", ID: params.ID}, nil
 	}
-	return b.inputReceipt(ctx, record, params.ID), nil
+	reply, _ := b.inputReceipt(ctx, record, params.ID)
+	return reply, nil
 }
 
-func (b *mobileBusiness) inputReceipt(ctx context.Context, record mobileInputRecord, id string) mobileInputReply {
+func (b *mobileBusiness) inputReceipt(ctx context.Context, record mobileInputRecord, id string) (reply mobileInputReply, absentFromNative bool) {
 	if err := b.inputAuthorize(ctx); err != nil {
-		return mobileInputReply{State: "unknown", ID: id}
+		return mobileInputReply{State: "unknown", ID: id}, false
 	}
 	if record.Phase == inputSubmitting && record.Target.SessionID != "" && record.Target.BranchID != "" {
 		var receipt v4MobileInputReceipt
 		err := b.call(ctx, "session.input_lookup", v4MobileInputLookup{record.Target, record.NativeID.String()}, &receipt)
 		var failure *mobileBackendError
 		if errors.As(err, &failure) && failure.Data.Kind == "submission_ambiguous" {
-			return mobileInputReply{State: "conflict", ID: id, Reason: "input_ambiguous"}
+			return mobileInputReply{State: "conflict", ID: id, Reason: "input_ambiguous"}, false
+		}
+		if err == nil && receipt.Status == "unknown" && receipt.Event.ID == "" &&
+			!receipt.ExecutionAuthorized && receipt.ExecutionRejection == "" {
+			return record.reply(id), true
 		}
 		if err == nil && receipt.Status == "accepted" && receipt.matches(record.NativeID) {
 			if b.eligibility == nil {
@@ -340,14 +371,14 @@ func (b *mobileBusiness) inputReceipt(ctx context.Context, record mobileInputRec
 						receipt.ExecutionRejection == "execution_authorization_denied"):
 					record.Phase, record.Reason = inputExecutionRejected, receipt.ExecutionRejection
 				default:
-					return record.reply(id)
+					return record.reply(id), false
 				}
 				record.Event = receipt.Event.ID
 				_ = b.input.save(record)
 			}
 		}
 	}
-	return record.reply(id)
+	return record.reply(id), false
 }
 
 func (r v4MobileInputReceipt) matches(id uuid.UUID) bool {

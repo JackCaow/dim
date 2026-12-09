@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -306,6 +307,145 @@ func TestRestrictedMobileInputRecoversTheExecutionDecision(t *testing.T) {
 				t.Fatalf("retry lost the terminal execution decision: %+v", got)
 			}
 		})
+	}
+}
+
+func TestStoreInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testing.T) {
+	policy := accountIOSPolicy{Name: iosStorePolicy, Issuer: "https://accounts.example.test", Subject: "owner"}
+	ticket := accountTicket{
+		AccountID: "owner", ComputerID: "host", ClientDeviceID: "phone",
+		AuthorizedClientID: "grant", Generation: "g1", ClientPolicy: &policy,
+	}
+	store := newMobileInputStore(t.TempDir(), ticket)
+	id := store.nativeID(uuid.MustParse(fixtureInputID))
+	target := v4MobileTarget{SessionID: "s", BranchID: "real-branch"}
+	lookup := v4MobileInputLookup{target, id.String()}
+	params := fmt.Sprintf(`{"target":{"sessionId":"s","branchId":"real-branch"},"clientMessageId":%q,"message":"restore the original Store text"}`, fixtureInputID)
+	status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
+	unknown := mobileInputReply{State: "unknown", ID: fixtureInputID}
+	accepted := mobileInputReply{State: "accepted", ID: fixtureInputID, Session: "s", Branch: "real-branch", Event: "original-event"}
+	event := fmt.Sprintf(`"event":{"id":"original-event","type":"input","name":"message","data":{"submission_id":%q}}`, id)
+
+	original := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
+		if request.Method != mobileIOSSubmitMethod {
+			t.Errorf("unexpected original request: %s", request.Method)
+		}
+		return ""
+	})
+	original.eligibility = &accountIOSEligibility{Owner: "epoch/1", ClientPolicy: policy}
+	if got := inputTestCall(t, original, "session.send_input", params); got != unknown {
+		t.Fatalf("interrupted submit settled unexpectedly: %+v", got)
+	}
+	if pending, err := store.find(id); err != nil || pending.Phase != inputSubmitting || pending.Target != target {
+		t.Fatalf("the original intent was not in the Host journal: %+v, %v", pending, err)
+	}
+
+	for _, scenario := range []struct {
+		name          string
+		lookupResult  string
+		changedBranch bool
+		revoked       bool
+	}{
+		{name: "unavailable native lookup", lookupResult: `{"code":-32000,"data":{"appError":"service_reloading"}}`},
+		{name: "different active branch", lookupResult: `{"status":"unknown"}`, changedBranch: true},
+		{name: "revocation during lookup", lookupResult: `{"status":"unknown"}`, revoked: true},
+		{name: "native input awaiting execution authorization", lookupResult: `{"status":"accepted",` + event + "}"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var lookedUp atomic.Bool
+			reopened := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
+				if request.Method != "session.input_lookup" {
+					t.Errorf("the request resubmitted without proof of absence on the original target: %s", request.Method)
+					return ""
+				}
+				lookedUp.Store(true)
+				return scenario.lookupResult
+			})
+			reopened.eligibility = &accountIOSEligibility{Owner: "epoch/2", ClientPolicy: policy}
+			reopened.inputAuthorize = func(context.Context) error {
+				if scenario.revoked && lookedUp.Load() {
+					return errors.New("the authorization was revoked")
+				}
+				return nil
+			}
+			if scenario.changedBranch {
+				reopened.active.BranchID = "other-branch"
+			}
+			if got := inputTestCall(t, reopened, "session.send_input", params); got != unknown {
+				t.Fatalf("the pending original input settled unexpectedly: %+v", got)
+			}
+		})
+	}
+
+	var submissions atomic.Int32
+	recoveryStarted, releaseRecovery := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRecovery) }) }
+	t.Cleanup(release)
+	reconnected := inputTestBusiness(t, newMobileInputStore(store.dir, ticket), func(request mobileInputTestRequest) string {
+		switch request.Method {
+		case "session.input_lookup":
+			var received v4MobileInputLookup
+			if json.Unmarshal(request.Params, &received) != nil || received != lookup {
+				t.Errorf("lookup changed the native submission or target: %s", request.Params)
+				return ""
+			}
+			if submissions.Load() == 0 {
+				return `{"status":"unknown"}`
+			}
+			return `{"status":"accepted","executionAuthorized":true,` + event + "}"
+		case mobileIOSSubmitMethod:
+			var received v4MobileIOSSubmit
+			if json.Unmarshal(request.Params, &received) != nil || received.v4MobileInputLookup != lookup ||
+				received.Policy.Owner != "epoch/2" || received.Policy.ClientPolicy != policy ||
+				received.Text != "restore the original Store text" || submissions.Add(1) != 1 {
+				t.Errorf("recovery changed or repeated the authorized native input: %s", request.Params)
+				return ""
+			}
+			close(recoveryStarted)
+			select {
+			case <-releaseRecovery:
+			case <-t.Context().Done():
+				return ""
+			}
+			return "{" + event + "}"
+		default:
+			t.Errorf("unexpected recovery request: %s", request.Method)
+			return ""
+		}
+	})
+	reconnected.eligibility = &accountIOSEligibility{Owner: "epoch/2", ClientPolicy: policy}
+	if got := inputTestCall(t, reconnected, "session.send_status", status); got != unknown || submissions.Load() != 0 {
+		t.Fatalf("a status request dispatched the input: %+v", got)
+	}
+	changed := strings.Replace(params, "restore the original Store text", "other text", 1)
+	if got := inputTestCall(t, reconnected, "session.send_input", changed); got.State != "conflict" || submissions.Load() != 0 {
+		t.Fatalf("the original input UUID accepted another intent: %+v", got)
+	}
+	recovered := make(chan mobileInputReply, 1)
+	go func() { recovered <- inputTestCall(t, reconnected, "session.send_input", params) }()
+	select {
+	case <-recoveryStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the original Store input did not resume after reconnection")
+	}
+	concurrent := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
+		t.Errorf("concurrent Store recovery reached the App Server: %s", request.Method)
+		return ""
+	})
+	concurrent.eligibility = reconnected.eligibility
+	short, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	got, err := concurrent.sendInput(short, json.RawMessage(params))
+	cancel()
+	if err != nil || got != unknown {
+		t.Fatalf("the concurrent replay did not wait for the original recovery: %+v, %v", got, err)
+	}
+	release()
+	if got := <-recovered; got != accepted {
+		t.Fatalf("the original Store input did not resume: %+v", got)
+	}
+	if got := inputTestCall(t, reconnected, "session.send_input", params); got != accepted || submissions.Load() != 1 {
+		t.Fatalf("the settled input did not preserve its original receipt: %+v", got)
 	}
 }
 

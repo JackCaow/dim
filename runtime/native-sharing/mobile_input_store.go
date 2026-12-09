@@ -92,6 +92,18 @@ func (s mobileInputStore) projectedID(id string, target v4MobileTarget) string {
 	return record.ID
 }
 
+func (s mobileInputStore) lockStoreDispatch(ctx context.Context) (*flock.Flock, error) {
+	lock := flock.New(filepath.Join(s.dir, "rcp-input-v1-store-"+s.scope+".lock"))
+	ok, err := lock.TryLockContext(ctx, 20*time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errors.New("Store input dispatch is busy")
+	}
+	return lock, nil
+}
+
 func (s mobileInputStore) claim(ctx context.Context, next mobileInputRecord) (mobileInputRecord, bool, error) {
 	lock := flock.New(filepath.Join(s.dir, "rcp-input-v1.lock"))
 	ok, err := lock.TryLockContext(ctx, 20*time.Millisecond)
