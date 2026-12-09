@@ -1,0 +1,303 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// These fixtures were produced with GitLab's Node crypto derivation and frame format.
+const mobileFixtureKey = "a19dde73038ab80466273b48977b2dad48cb17b79e2b02c7500a17153b17e1dd"
+const mobileFixturePing = "0000000c000102030405060708090a0b583de33ae8025d8a06855837767ebf5d4e3e99c5108339fe409d80c955b58961cfa47f0c81146363010cf0cdec3b24eeb8a4a549d11e24d3d2e789ecf1a009fa666c0d1a8c4c3f20"
+const mobileFixturePair = `{"jsonrpc":"2.0","id":0,"method":"rcp.pair","params":{"publicKey":"D6poTtKIZ7l/Smot7l34zpdOdrcBjj8iocTPJnhXDyA=","capabilities":["input_accepted_v1","host_message_chunks_v1"]}}`
+
+func TestAccountRelayAddressUsesTicketScheme(t *testing.T) {
+	for _, test := range []struct {
+		address string
+		want    string
+	}{
+		{"https://relay.example.test/base", "wss://relay.example.test/base/connect/ticket?role=daemon&ticket=ticket"},
+		{"wss://relay.example.test", "wss://relay.example.test/connect/ticket?role=daemon&ticket=ticket"},
+		{"http://127.0.0.1:8080", "ws://127.0.0.1:8080/connect/ticket?role=daemon&ticket=ticket"},
+		{"http://relay.example.test", ""},
+		{"https://relay.example.test/base?query=1", ""},
+		{"https://user:password@relay.example.test", ""},
+	} {
+		got, err := (accountTicket{ID: "ticket", Relay: test.address}).relayAddress("daemon")
+		if got != test.want || (err == nil) != (test.want != "") {
+			t.Errorf("relay address %q: %q, %v", test.address, got, err)
+		}
+	}
+}
+
+func TestMobileRelayTicketHandshake(t *testing.T) {
+	for _, name := range []string{"paired", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server", "re-paired during hello", "cancelled during final authorization"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			mounted := make(chan *websocket.Conn, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/relay/connect/fixed-mobile-ticket" || r.URL.Query().Get("role") != "daemon" || r.URL.Query().Get("ticket") != "fixed-mobile-ticket" {
+					t.Error("relay did not mount the daemon role for the ticket")
+					http.NotFound(w, r)
+					return
+				}
+				upgrader := websocket.Upgrader{}
+				ws, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				mounted <- ws
+			}))
+			defer server.Close()
+			host, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{17}, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			phone, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{34}, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ticket := accountTicket{ID: "fixed-mobile-ticket", AccountID: "owner", ComputerID: "computer", AuthorizedClientID: "grant", ClientDeviceID: "installation", Generation: "g2", ClientKey: phone.PublicKey().Bytes(), HostKey: host.PublicKey().Bytes(), Relay: "ws" + strings.TrimPrefix(server.URL, "http") + "/relay", ExpiresAt: time.Now().Add(5 * time.Second)}
+			receiver, err := mountMobileRelay(ctx, ticket, host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer receiver.socket.Close()
+			ws := <-mounted
+			defer ws.Close()
+			ws.SetReadDeadline(ticket.ExpiresAt)
+			ws.SetWriteDeadline(ticket.ExpiresAt)
+			block, err := aes.NewCipher(mobileHex(t, mobileFixtureKey))
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, err := cipher.NewGCM(block)
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := func() string {
+				t.Helper()
+				kind, frame, err := ws.ReadMessage()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if kind != websocket.BinaryMessage || len(frame) < 32 || !bytes.Equal(frame[:4], []byte{0, 0, 0, 12}) {
+					t.Fatal("expected an encrypted RCP frame")
+				}
+				plaintext, err := key.Open(nil, frame[4:16], frame[16:], nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(plaintext)
+			}
+			var checked, opened, promoted atomic.Int32
+			var rePaired atomic.Bool
+			closed := make(chan error, 1)
+			backendClosed := make(chan error, 1)
+			helloStarted, finishHello, finalAuthorization := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			go func() {
+				closed <- receiver.serve(ctx, func(check context.Context) error {
+					attempt := checked.Add(1)
+					if name == "revoked" || rePaired.Load() {
+						return errors.New("grant no longer current")
+					}
+					if name == "cancelled during final authorization" && attempt == 2 {
+						close(finalAuthorization)
+						<-check.Done()
+					}
+					return nil
+				}, func(context.Context) (io.ReadWriteCloser, error) {
+					opened.Add(1)
+					// Each mount starts its own local App Server connection.
+					local, app := net.Pipe()
+					go mobileFixtureBackend(t, app, name, backendClosed, func() {
+						if name == "re-paired during hello" {
+							close(helloStarted)
+							select {
+							case <-finishHello:
+							case <-ctx.Done():
+							}
+						}
+					})
+					return local, nil
+				}, func(firstPing func() error) error {
+					if err := firstPing(); err != nil {
+						return err
+					}
+					promoted.Add(1)
+					return nil
+				})
+			}()
+
+			pair := mobileFixturePair
+			if name == "other key" {
+				pair = strings.Replace(pair, "D6po", "A6po", 1)
+			}
+			if err := ws.WriteMessage(websocket.TextMessage, []byte(pair)); err != nil {
+				t.Fatal(err)
+			}
+			if name != "other key" {
+				if reply := read(); reply != `{"jsonrpc":"2.0","id":0,"result":{"ok":true}}` {
+					t.Fatalf("unexpected pair reply %s", reply)
+				}
+				if name == "paired" {
+					if err := ws.WriteMessage(websocket.TextMessage, []byte(pair)); err != nil {
+						t.Fatal(err)
+					}
+					if reply := read(); reply != `{"jsonrpc":"2.0","id":0,"result":{"ok":true}}` {
+						t.Fatalf("unexpected pair retry reply %s", reply)
+					}
+				}
+				if checked.Load() != 0 || opened.Load() != 0 {
+					t.Fatal("pairing text alone opened a business connection")
+				}
+				ping := mobileHex(t, mobileFixturePing)
+				if name == "invalid encryption" {
+					ping[len(ping)-1] ^= 1
+				}
+				if name == "non-ping first request" {
+					prefix := []byte{0, 0, 0, 12, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 0, 0}
+					ping = key.Seal(prefix, prefix[4:], []byte(`{"jsonrpc":"2.0","id":3,"method":"session.send_input","params":{}}`), nil)
+				}
+				if err := ws.WriteMessage(websocket.BinaryMessage, ping); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch name {
+			case "re-paired during hello":
+				select {
+				case <-helloStarted:
+				case <-ctx.Done():
+					t.Fatal("App Server hello did not start")
+				}
+				rePaired.Store(true)
+				close(finishHello)
+			case "cancelled during final authorization":
+				select {
+				case <-finalAuthorization:
+				case <-ctx.Done():
+					t.Fatal("the host did not recheck authorization after hello")
+				}
+				cancel()
+			}
+			if name == "paired" {
+				var ping struct {
+					ID     int
+					Result struct {
+						OK              bool
+						HostTimeMs      int64
+						ProtocolVersion int
+						Capabilities    []string
+					}
+				}
+				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || len(ping.Result.Capabilities) != 1 || ping.Result.Capabilities[0] != "dim.app-server.v4" {
+					t.Fatalf("unexpected authenticated ping: %+v %v", ping, err)
+				}
+				prefix := []byte{0, 0, 0, 12, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 0, 0}
+				frame := key.Seal(prefix, prefix[4:], []byte(`{"jsonrpc":"2.0","id":"write","method":"session.send_input","params":{}}`), nil)
+				if err := ws.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+					t.Fatal(err)
+				}
+				if reply := read(); reply != `{"jsonrpc":"2.0","id":"write","error":{"code":-32601,"message":"Method not found"}}` {
+					t.Fatalf("unexpected unsupported-method reply %s", reply)
+				}
+				cancel()
+			} else {
+				ws.SetReadDeadline(time.Now().Add(time.Second))
+				_, _, err := ws.ReadMessage()
+				var timeout net.Error
+				if err == nil || errors.As(err, &timeout) && timeout.Timeout() {
+					t.Fatalf("a failed handshake did not close the link: %v", err)
+				}
+			}
+			select {
+			case <-closed:
+			case <-time.After(time.Second):
+				t.Fatal("relay did not close after cancellation or unsuccessful admission")
+			}
+			wantChecked, wantOpened := int32(0), int32(0)
+			switch name {
+			case "paired", "re-paired during hello", "cancelled during final authorization":
+				wantOpened = 1
+				wantChecked = 2
+			case "incompatible App Server":
+				wantOpened = 1
+				wantChecked = 1
+			case "revoked":
+				wantChecked = 1
+			}
+			if checked.Load() != wantChecked || opened.Load() != wantOpened || (promoted.Load() == 1) != (name == "paired") {
+				t.Fatal("unexpected grant or App Server access")
+			}
+			if wantOpened != 0 {
+				select {
+				case err := <-backendClosed:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("relay did not release its App Server connection")
+				}
+			}
+		})
+	}
+}
+
+func mobileHex(t *testing.T, value string) []byte {
+	t.Helper()
+	data, err := hex.DecodeString(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<- error, duringHello func()) {
+	t.Helper()
+	defer conn.Close()
+	decoder := json.NewDecoder(conn)
+	var hello struct {
+		ID     int
+		Method string
+		Params struct {
+			ProtocolVersion int
+			ClientKind      string
+		}
+	}
+	if err := decoder.Decode(&hello); err != nil || hello.ID != 1 || hello.Method != "hello" || hello.Params.ProtocolVersion != 4 || hello.Params.ClientKind != "other" {
+		closed <- errors.New("expected a separate App Server v4 hello")
+		return
+	}
+	duringHello()
+	reply := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"local"}}`
+	if name == "incompatible App Server" {
+		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
+	}
+	if _, err := conn.Write([]byte(reply + "\n")); err != nil {
+		closed <- err
+		return
+	}
+	var unexpected json.RawMessage
+	if err := decoder.Decode(&unexpected); err == nil {
+		closed <- errors.New("phone business traffic was forwarded to the private App Server")
+		return
+	}
+	closed <- nil
+}

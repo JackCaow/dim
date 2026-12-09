@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash, createHmac, createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import tls from 'node:tls';
 import { once } from 'node:events';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
@@ -1016,6 +1016,62 @@ test('the negotiated RCP limit carries a larger native request and reply over a 
   }
 });
 
+async function requestMobileTicket(installation, policy) {
+  const { privateKey, publicKey } = generateKeyPairSync('x25519');
+  const clientPublicKey = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64');
+  const response = await fetch(process.env.DIM_TEST_RCP_MANAGER + '/v1/remote/connections?awaitHostReady=true', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(7000),
+    body: JSON.stringify({ computerId: 'host', clientDeviceId: installation, clientPublicKey, requestedClientPolicy: policy }),
+  });
+  const ticket = response.ok ? (await response.json()).ticket : null;
+  if (ticket) assert.equal(ticket.clientPublicKey, clientPublicKey);
+  return { status: response.status, ticket, privateKey, clientPublicKey };
+}
+
+async function mobilePeer({ ticket, privateKey, clientPublicKey }) {
+  const hostKey = createPublicKey({ format: 'der', type: 'spki', key: Buffer.concat([
+    Buffer.from('302a300506032b656e032100', 'hex'), Buffer.from(ticket.hostPublicKey, 'base64'),
+  ]) });
+  const secret = diffieHellman({ privateKey, publicKey: hostKey });
+  const key = Buffer.from(hkdfSync('sha256', secret, Buffer.from(ticket.id), 'dim-rcp-v1', 32));
+  const url = new URL(ticket.relayUrl + '/connect/' + encodeURIComponent(ticket.id));
+  url.search = new URLSearchParams({ role: 'client', ticket: ticket.id }).toString();
+  const ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+  const closed = once(ws, 'close');
+  const response = async () => {
+    const [event] = await once(ws, 'message', { signal: AbortSignal.timeout(5000) });
+    const frame = Buffer.from(event.data);
+    assert.equal(frame.readUInt32BE(), 12);
+    const decrypt = createDecipheriv('aes-256-gcm', key, frame.subarray(4, 16));
+    decrypt.setAuthTag(frame.subarray(-16));
+    return JSON.parse(Buffer.concat([decrypt.update(frame.subarray(16, -16)), decrypt.final()]));
+  };
+  try {
+    await once(ws, 'open', { signal: AbortSignal.timeout(5000) });
+    const pair = response();
+    ws.send(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'rcp.pair', params: {
+      publicKey: clientPublicKey, capabilities: ['input_accepted_v1', 'host_message_chunks_v1'],
+    } }));
+    assert.deepEqual(await pair, { jsonrpc: '2.0', id: 0, result: { ok: true } });
+  } catch (error) {
+    ws.close();
+    throw error;
+  }
+  let id = 0;
+  return { ws, closed, ticket, async call(method) {
+    const reply = response();
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, nonce);
+    ws.send(Buffer.concat([Buffer.from([0, 0, 0, 12]), nonce, cipher.update(JSON.stringify({
+      jsonrpc: '2.0', id: ++id, method, params: {},
+    })), cipher.final(), cipher.getAuthTag()]));
+    const result = await reply;
+    assert.equal(result.id, id);
+    return result;
+  } };
+}
+
 test('account device lifecycle isolates two active computers', {
   skip: !process.env.DIM_TEST_RCP_HOMES, timeout: 120_000,
 }, async t => {
@@ -1032,7 +1088,7 @@ test('account device lifecycle isolates two active computers', {
   const target = path.join(home('host'), 'daemon.sock');
   const server = start(['app-server', '--home', home('host'), '--model-config', tui?.modelFile ?? model, '--no-ws', '--unix', target, '--sharing-helper', helper]);
   await once(server.stdout, 'data');
-  const tunnels = [];
+  const tunnels = [], mobile = [];
   async function tunnel(name) {
     const child = start(['--home', home(name), 'tunnel', 'rcp://host'], helper);
     const closed = once(child, 'close');
@@ -1060,6 +1116,13 @@ test('account device lifecycle isolates two active computers', {
     assert.notEqual((await connect(selected.label)).code, 0);
     const command = await connect(selector);
     assert.equal(command.code, 0, command.err);
+    const otherAccount = path.join(root, 'other-ticket-account');
+    await writeFile(otherAccount, '');
+    try {
+      assert.notEqual((await connect(selector)).code, 0, 'a ticket for another account must not reach the shared terminal');
+    } finally {
+      await rm(otherAccount);
+    }
     first = await tunnel('first');
     second = await tunnel('second');
     assert.equal(first.hello.instanceId, direct.hello.instanceId);
@@ -1085,6 +1148,69 @@ test('account device lifecycle isolates two active computers', {
     };
     const {owner} = await status('status');
     const {devices} = await status('devices', owner);
+    assert.equal((await requestMobileTicket('installation-android')).status, 409);
+    assert.equal((await status('mobile-enable', owner)).mobileEnabled, true);
+    const readyBy = Date.now() + 12000;
+    let android;
+    do {
+      android = await requestMobileTicket('installation-android');
+      if (android.status === 200) break;
+      assert.equal(android.status, 409);
+      assert.ok(Date.now() < readyBy, 'mobile endpoint could not reach the private App Server');
+      await delay(100);
+    } while (true);
+    const androidPeer = await mobilePeer(android);
+    mobile.push(androidPeer);
+    const iosPeer = await mobilePeer(await requestMobileTicket('installation-ios'));
+    mobile.push(iosPeer);
+    for (const phone of [androidPeer, iosPeer]) {
+      const ping = (await phone.call('rcp.ping')).result;
+      assert.equal(ping.ok, true);
+      assert.equal(ping.protocolVersion, 2);
+      assert.deepEqual(ping.capabilities, ['dim.app-server.v4']);
+      assert.equal((await phone.call('session.send_input')).error.code, -32601);
+    }
+    for (const [installation, policy] of [['installation-no-platform'], ['installation-unsupported'], ['installation-ios', 'ios_store_v1']]) {
+      assert.equal((await requestMobileTicket(installation, policy)).status, 409);
+    }
+    const oldPending = await mobilePeer(await requestMobileTicket('installation-android'));
+    mobile.push(oldPending);
+    assert.ok((await androidPeer.call('rcp.ping')).result.ok, 'pending replacement interrupted an active grant');
+    const newPending = await mobilePeer(await requestMobileTicket('installation-android'));
+    mobile.push(newPending);
+    await oldPending.closed;
+    assert.ok((await androidPeer.call('rcp.ping')).result.ok, 'retiring a pending attempt interrupted an active grant');
+    newPending.ws.close();
+    await newPending.closed;
+    assert.ok((await androidPeer.call('rcp.ping')).result.ok, 'failed replacement interrupted an active grant');
+    const replacement = await mobilePeer(await requestMobileTicket('installation-android'));
+    mobile.push(replacement);
+    assert.ok((await androidPeer.call('rcp.ping')).result.ok, 'pairing alone interrupted an active grant');
+    assert.equal(replacement.ticket.authorizationGeneration, androidPeer.ticket.authorizationGeneration);
+    assert.ok((await replacement.call('rcp.ping')).result.ok);
+    await androidPeer.closed;
+    const prior = replacement.ticket;
+    const repair = await fetch(process.env.DIM_TEST_RCP_MANAGER + '/fixture/re-pair/installation-android', { method: 'POST' });
+    assert.equal(repair.status, 200);
+    const repaired = await repair.json();
+    assert.equal(repaired.id, prior.authorizedClientId);
+    assert.notEqual(repaired.generation, prior.authorizationGeneration);
+    const repairedPeer = await mobilePeer(await requestMobileTicket('installation-android'));
+    mobile.push(repairedPeer);
+    assert.ok((await repairedPeer.call('rcp.ping')).result.ok);
+    await replacement.closed;
+    const staleNotice = 'rcp-revoked-' + createHash('sha256').update(
+      [owner, 'host', prior.authorizedClientId, prior.authorizationGeneration].join('\0'),
+    ).digest('hex');
+    await writeFile(path.join(home('host'), 'sharing', staleNotice), '', { mode: 0o600 });
+    await status('revoke', owner, 'ios', iosPeer.ticket.authorizationGeneration);
+    await iosPeer.closed;
+    assert.ok((await repairedPeer.call('rcp.ping')).result.ok);
+    assert.equal((await requestMobileTicket('installation-ios')).status, 403);
+    assert.ok(!(await status('mobile-disable', owner)).mobileEnabled);
+    await repairedPeer.closed;
+    assert.equal((await requestMobileTicket('installation-android')).status, 409);
+    assert.ok((await first.call('session.active', {})).result);
     const saved = path.join(home('host'), 'sharing', 'rcp-host.json');
     const state = JSON.parse(await readFile(saved));
     state.Token.access_token = 'renewed-test-token';
@@ -1169,6 +1295,7 @@ test('account device lifecycle isolates two active computers', {
       assert.ok(active.result.some(s => s.cwd === cwd));
     }
   } finally {
+    for (const phone of mobile) phone.ws.close();
     for (const peer of [direct, first, second]) peer?.stream.destroy();
     for (const {child} of tunnels) child.stdin.end();
     await Promise.all(tunnels.map(t => t.closed));

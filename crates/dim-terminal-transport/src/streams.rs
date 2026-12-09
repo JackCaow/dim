@@ -2,8 +2,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    io,
-    path::PathBuf,
+    io::{self, IsTerminal, Read},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -19,6 +19,81 @@ pub const CHUNK: usize = 48 * 1024;
 pub trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
 type Socket = Box<dyn Duplex>;
+
+#[cfg(unix)]
+async fn open_private_app_server(endpoint: &Path) -> io::Result<Socket> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = std::fs::symlink_metadata(endpoint)?;
+    let uid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_socket() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected private App Server socket",
+        ));
+    }
+    let stream = tokio::net::UnixStream::connect(endpoint).await?;
+    if stream.peer_cred()?.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected App Server owner",
+        ));
+    }
+    Ok(Box::new(stream))
+}
+
+#[cfg(windows)]
+async fn open_private_app_server(endpoint: &Path) -> io::Result<Socket> {
+    let pipe = dim_client::pipe::connect(
+        endpoint
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid pipe name"))?,
+    )
+    .await
+    .map_err(|(_, error)| error)?;
+    Ok(Box::new(pipe))
+}
+
+pub async fn serve_mobile_app_server(endpoint: &Path) -> io::Result<()> {
+    if io::stdin().is_terminal() || io::stdout().is_terminal() {
+        return Err(io::Error::other("expected private mobile backend pipes"));
+    }
+    let socket = open_private_app_server(endpoint).await?;
+    let (mut input, mut output) = tokio::io::split(socket);
+    let (send, mut recv) = tokio::sync::mpsc::channel(1);
+    // A read on the inherited stdin pipe is not cancellable. This dedicated worker process
+    // can still exit immediately when its App Server socket closes.
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut buffer = [0; CHUNK];
+        loop {
+            let data = match stdin.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => Ok(buffer[..count].to_vec()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => Err(error),
+            };
+            if send.blocking_send(data).is_err() {
+                break;
+            }
+        }
+    });
+    let from_parent = async {
+        while let Some(data) = recv.recv().await {
+            output.write_all(&data?).await?;
+        }
+        Ok::<_, io::Error>(())
+    };
+    let from_server = async {
+        let mut stdout = tokio::io::stdout();
+        tokio::io::copy(&mut input, &mut stdout).await?;
+        stdout.flush().await
+    };
+    tokio::select! {
+        result = from_parent => result,
+        result = from_server => result,
+    }
+}
+
 struct Stream {
     close_on_input_eof: bool,
     read: AsyncMutex<tokio::io::ReadHalf<Socket>>,
@@ -80,36 +155,9 @@ impl TerminalTransport {
 #[rutis::service]
 impl TerminalTransport {
     pub async fn open(&self) -> io::Result<String> {
-        #[cfg(unix)]
-        let socket = {
-            use std::os::unix::fs::{FileTypeExt, MetadataExt};
-            let meta = std::fs::symlink_metadata(&self.endpoint)?;
-            let uid = unsafe { libc::geteuid() };
-            if !meta.file_type().is_socket() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "expected private App Server socket",
-                ));
-            }
-            let stream = tokio::net::UnixStream::connect(&self.endpoint).await?;
-            if stream.peer_cred()?.uid() != uid {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "unexpected App Server owner",
-                ));
-            }
-            stream
-        };
-        #[cfg(windows)]
-        let socket = dim_client::pipe::connect(
-            self.endpoint
-                .to_str()
-                .ok_or_else(|| io::Error::other("invalid pipe name"))?,
-        )
-        .await
-        .map_err(|(_, error)| error)?;
+        let socket = open_private_app_server(&self.endpoint).await?;
         let id = Uuid::new_v4().to_string();
-        self.insert(id.clone(), Box::new(socket), cfg!(windows));
+        self.insert(id.clone(), socket, cfg!(windows));
         Ok(id)
     }
     pub async fn prepare_leaf(&self) -> io::Result<ReturnAddress> {

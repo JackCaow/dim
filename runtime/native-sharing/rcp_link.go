@@ -91,11 +91,26 @@ func mountRCP(ctx, startup context.Context, dir string, cfg rcpTerminalConfig) (
 
 type accountPeer struct {
 	link                                               *linkHost
+	mobile                                             *mobileRelay
 	owner, computer, generation, clientID, ticket, dir string
 	expires                                            time.Time
+	confirming                                         bool
 }
 
-func (p accountPeer) close() { p.link.close(); os.RemoveAll(p.dir) }
+func (p accountPeer) close() {
+	if p.link != nil {
+		p.link.close()
+		os.RemoveAll(p.dir)
+	}
+}
+
+func (p accountPeer) attached() bool {
+	if p.mobile != nil {
+		return p.mobile.attached.Load()
+	}
+	_, err := os.Stat(filepath.Join(p.dir, "attached"))
+	return !errors.Is(err, os.ErrNotExist)
+}
 
 func storedController(dir string) (controllerGrant, error) {
 	var grant controllerGrant
