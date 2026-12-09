@@ -639,7 +639,7 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	restricted.AccountID, restricted.AuthorizedClientID, restricted.ClientDeviceID, restricted.Generation = login.Subject, "ios", "ios-installation", "ios-g1"
 	restricted.ClientPolicy = &accountIOSPolicy{Name: iosNanoPolicy, Issuer: issuer, Subject: login.Subject}
 	route := func(ticket accountTicket) (accountReceiver, error) {
-		return currentHostReceiver(t.Context(), dir, login.Owner, ticket, owner)
+		return currentHostReceiver(t.Context(), dir, login.Owner, ticket, owner, false)
 	}
 	if receiver, err := route(restricted); err != nil || receiver != accountReceiverMobile {
 		t.Fatalf("Nano did not reach the mobile receiver: %v", err)
@@ -670,6 +670,17 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	android.ClientPolicy = nil
 	if receiver, err := route(android); err != nil || receiver != accountReceiverMobile {
 		t.Fatalf("iOS policy selection affected an unrestricted Android: %v", err)
+	}
+	android.ExpiresAt = time.Now().Add(-time.Minute)
+	if _, err := route(android); err == nil {
+		t.Fatal("an expired ticket opened a new mobile receiver")
+	}
+	if receiver, err := currentHostReceiver(t.Context(), dir, login.Owner, android, owner, true); err != nil || receiver != accountReceiverMobile {
+		t.Fatalf("a live mobile connection could not verify its current grant after ticket expiry: %v", err)
+	}
+	android.Generation = "old-generation"
+	if _, err := currentHostReceiver(t.Context(), dir, login.Owner, android, owner, true); err == nil {
+		t.Fatal("a live mobile connection kept authority after its grant changed")
 	}
 	logoutDuringList.Store(true)
 	issue(false)

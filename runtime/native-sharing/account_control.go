@@ -395,14 +395,14 @@ func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint
 	}
 }
 
-func currentHostReceiver(ctx context.Context, dir, owner string, t accountTicket, login accountOwner) (accountReceiver, error) {
-	op := accountOperation{ComputerID: t.ComputerID, AuthorizedClientID: t.AuthorizedClientID, Generation: t.Generation, Ticket: &t}
+func currentHostReceiver(ctx context.Context, dir, owner string, t accountTicket, login accountOwner, admitted bool) (accountReceiver, error) {
+	op := accountOperation{ComputerID: t.ComputerID, AuthorizedClientID: t.AuthorizedClientID, Generation: t.Generation, Ticket: &t, Admitted: admitted}
 	v, err := hostSession(ctx, dir, []string{"host-receiver", owner}, &op, nil, login)
 	return v.receiver, err
 }
 
 func prepareHostTicket(lifetime, startup context.Context, dir, runtimeDir, endpoint, wd, owner string, t accountTicket, allowMobile bool, login accountOwner, peers *accountPeers) error {
-	receiver, err := currentHostReceiver(startup, dir, owner, t, login)
+	receiver, err := currentHostReceiver(startup, dir, owner, t, login, false)
 	if err != nil {
 		return err
 	}

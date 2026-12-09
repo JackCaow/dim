@@ -72,7 +72,7 @@ func (t accountTicket) receiver(device accountDevice) (accountReceiver, error) {
 }
 
 func (op accountOperation) validateTicket(t accountTicket) error {
-	if !validSegment(t.ID) || t.AccountID == "" || t.ComputerID != op.ComputerID || t.AuthorizedClientID == "" || op.AuthorizedClientID != "" && t.AuthorizedClientID != op.AuthorizedClientID || t.Generation != op.Generation || !time.Now().Before(t.ExpiresAt) {
+	if !validSegment(t.ID) || t.AccountID == "" || t.ComputerID != op.ComputerID || t.AuthorizedClientID == "" || op.AuthorizedClientID != "" && t.AuthorizedClientID != op.AuthorizedClientID || t.Generation != op.Generation || !op.Admitted && !time.Now().Before(t.ExpiresAt) {
 		return errors.New("invalid or expired connection ticket")
 	}
 	return nil

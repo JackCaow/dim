@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import tls from 'node:tls';
-import { once } from 'node:events';
+import { on, once } from 'node:events';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { rpc } from './tui-tmux/native-rpc.mjs';
 import { createConnection, createServer } from 'node:net';
@@ -1028,7 +1028,7 @@ async function requestMobileTicket(installation, policy) {
   return { status: response.status, ticket, privateKey, clientPublicKey };
 }
 
-async function mobilePeer({ ticket, privateKey, clientPublicKey }) {
+async function mobilePeer({ ticket, privateKey, clientPublicKey }, capabilities = ['host_message_chunks_v1']) {
   const hostKey = createPublicKey({ format: 'der', type: 'spki', key: Buffer.concat([
     Buffer.from('302a300506032b656e032100', 'hex'), Buffer.from(ticket.hostPublicKey, 'base64'),
   ]) });
@@ -1039,32 +1039,39 @@ async function mobilePeer({ ticket, privateKey, clientPublicKey }) {
   const ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
   const closed = once(ws, 'close');
-  const response = async () => {
-    const [event] = await once(ws, 'message', { signal: AbortSignal.timeout(5000) });
-    const frame = Buffer.from(event.data);
-    assert.equal(frame.readUInt32BE(), 12);
-    const decrypt = createDecipheriv('aes-256-gcm', key, frame.subarray(4, 16));
-    decrypt.setAuthTag(frame.subarray(-16));
-    return JSON.parse(Buffer.concat([decrypt.update(frame.subarray(16, -16)), decrypt.final()]));
+  const response = async id => {
+    for await (const [event] of on(ws, 'message', { signal: AbortSignal.timeout(5000), close: ['close'] })) {
+      const frame = Buffer.from(event.data);
+      assert.equal(frame.readUInt32BE(), 12);
+      const decrypt = createDecipheriv('aes-256-gcm', key, frame.subarray(4, 16));
+      decrypt.setAuthTag(frame.subarray(-16));
+      const message = JSON.parse(Buffer.concat([decrypt.update(frame.subarray(16, -16)), decrypt.final()]));
+      if (message.id === id) return message;
+      assert.equal(message.id, undefined);
+    }
+    assert.fail('mobile connection closed before the reply');
   };
   try {
     await once(ws, 'open', { signal: AbortSignal.timeout(5000) });
-    const pair = response();
+    const pair = response(0);
     ws.send(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'rcp.pair', params: {
-      publicKey: clientPublicKey, capabilities: ['input_accepted_v1', 'host_message_chunks_v1'],
+      publicKey: clientPublicKey, capabilities,
     } }));
-    assert.deepEqual(await pair, { jsonrpc: '2.0', id: 0, result: { ok: true } });
+    const expected = capabilities.includes('input_accepted_v1')
+      ? { ok: true, capabilities: ['input_accepted_v1'] }
+      : { ok: true };
+    assert.deepEqual(await pair, { jsonrpc: '2.0', id: 0, result: expected });
   } catch (error) {
     ws.close();
     throw error;
   }
   let id = 0;
   return { ws, closed, ticket, async call(method, params = {}) {
-    const reply = response();
+    const reply = response(++id);
     const nonce = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', key, nonce);
     ws.send(Buffer.concat([Buffer.from([0, 0, 0, 12]), nonce, cipher.update(JSON.stringify({
-      jsonrpc: '2.0', id: ++id, method, params,
+      jsonrpc: '2.0', id, method, params,
     })), cipher.final(), cipher.getAuthTag()]));
     const result = await reply;
     assert.equal(result.id, id);
@@ -1178,11 +1185,11 @@ test('account device lifecycle isolates two active computers', {
       const listed = await phone.call('session.list', {limit: 50});
       assert.ifError(listed.error);
       assert.ok(listed.result.sessions.some(row => row.id === sessionId));
-      const loaded = await phone.call('session.load', {sessionId, readAccess: true, includeTarget: true});
+      const loaded = await phone.call('session.load', {sessionId, readAccess: true});
       assert.ifError(loaded.error);
       assert.equal(loaded.result.session.id, sessionId);
       assert.equal(loaded.result.access.mode, 'read_only');
-      assert.ok(loaded.result.branchId);
+      assert.equal(loaded.result.branchId, undefined);
       assert.ok(loaded.result.messages.some(message =>
         message.role === 'user' && message.parts.some(part => part.text === 'Native account test')));
       for (const method of ['submit', 'session.create_and_submit']) {
@@ -1215,7 +1222,8 @@ test('account device lifecycle isolates two active computers', {
     const repaired = await repair.json();
     assert.equal(repaired.id, prior.authorizedClientId);
     assert.notEqual(repaired.generation, prior.authorizationGeneration);
-    const repairedPeer = await mobilePeer(await requestMobileTicket('installation-android'));
+    const enhancedMobile = ['host_message_chunks_v1', 'input_accepted_v1'];
+    const repairedPeer = await mobilePeer(await requestMobileTicket('installation-android'), enhancedMobile);
     mobile.push(repairedPeer);
     assert.ok((await repairedPeer.call('rcp.ping')).result.ok);
     await replacement.closed;
@@ -1227,8 +1235,32 @@ test('account device lifecycle isolates two active computers', {
     await iosPeer.closed;
     assert.ok((await repairedPeer.call('rcp.ping')).result.ok);
     assert.equal((await requestMobileTicket('installation-ios')).status, 403);
-    assert.ok(!(await status('mobile-disable', owner)).mobileEnabled);
+    assert.ok((await repairedPeer.call('rcp.ping')).result.capabilities.includes('input_accepted_v1'));
+    const loaded = await repairedPeer.call('session.load', { sessionId, includeTarget: true });
+    assert.ifError(loaded.error);
+    const { branchId } = loaded.result;
+    assert.ok(branchId);
+    const clientMessageId = randomUUID();
+    const input = { clientMessageId, target: { sessionId, branchId }, message: 'Mobile input after re-pair' };
+    const sent = await repairedPeer.call('session.send_input', input);
+    assert.ifError(sent.error);
+    assert.equal(sent.result.state, 'accepted');
+    assert.equal(sent.result.sessionId, sessionId);
+    assert.equal(sent.result.branchId, branchId);
+    assert.ok(sent.result.inputEventId);
+    repairedPeer.ws.close();
     await repairedPeer.closed;
+    const reconnected = await mobilePeer(await requestMobileTicket('installation-android'), enhancedMobile);
+    mobile.push(reconnected);
+    assert.ok((await reconnected.call('rcp.ping')).result.ok);
+    assert.deepEqual((await reconnected.call('session.send_status', { clientMessageId })).result, sent.result);
+    assert.deepEqual((await reconnected.call('session.send_input', input)).result, sent.result);
+    const history = await reconnected.call('session.load', { sessionId });
+    assert.ifError(history.error);
+    assert.equal(history.result.messages.filter(message => message.role === 'user' &&
+      message.parts.some(part => part.text === input.message)).length, 1);
+    assert.ok(!(await status('mobile-disable', owner)).mobileEnabled);
+    await reconnected.closed;
     assert.equal((await requestMobileTicket('installation-android')).status, 409);
     assert.ok((await first.call('session.active', {})).result);
     const saved = path.join(home('host'), 'sharing', 'rcp-host.json');

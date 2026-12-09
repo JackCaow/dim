@@ -29,6 +29,7 @@ import (
 // accountOperation is the local account owner's request over a private pipe.
 type accountOperation struct {
 	Identity           string         `json:"-"`
+	Admitted           bool           `json:"-"`
 	Action             string         `json:"action"`
 	Manager            string         `json:"manager"`
 	AccessToken        string         `json:"accessToken"`

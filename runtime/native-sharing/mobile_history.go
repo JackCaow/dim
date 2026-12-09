@@ -145,6 +145,7 @@ type mobileHistoryCursor struct {
 
 type mobileSubscription struct {
 	v4MobileTarget
+	input        *mobileInputStore
 	endpointID   string
 	projectID    string
 	history      mobileHistoryCursor
@@ -365,6 +366,13 @@ func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget,
 		if err != nil {
 			return mobileLoadReply{}, cursor, err
 		}
+		if b.input != nil {
+			for i := range projected {
+				if projected[i].ClientMessageID != "" {
+					projected[i].ClientMessageID = b.input.projectedID(projected[i].ClientMessageID, target)
+				}
+			}
+		}
 		rows = projected
 		if !done {
 			cursor.before = &events[start].Sequence
@@ -438,6 +446,13 @@ func (b *mobileBusiness) load(ctx context.Context, raw json.RawMessage) (mobileL
 	if err != nil {
 		return mobileLoadReply{}, err
 	}
+	if params.IncludeTarget && b.input == nil {
+		return mobileLoadReply{}, errMobileInputParams
+	}
+	return b.loadSession(ctx, params, limit)
+}
+
+func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParams, limit int) (mobileLoadReply, error) {
 	page, err := b.directory.sessions(ctx, v4CatalogParams{
 		mobileCatalogWindow: mobileCatalogWindow{Limit: 1},
 		SessionIDs:          []string{params.SessionID}, WithACPSessions: true, WithAutomation: true,
@@ -490,7 +505,7 @@ func (b *mobileBusiness) load(ctx context.Context, raw json.RawMessage) (mobileL
 		return mobileLoadReply{}, b.noticeErr
 	}
 	target := v4MobileTarget{SessionID: attached.SessionID, BranchID: attached.DefaultBranch.ID}
-	candidate := &mobileSubscription{v4MobileTarget: target, endpointID: params.EndpointID, projectID: params.ProjectID}
+	candidate := &mobileSubscription{v4MobileTarget: target, input: b.input, endpointID: params.EndpointID, projectID: params.ProjectID}
 	reply, cursor, err := b.historyPage(ctx, target, mobileHistoryCursor{}, limit, candidate)
 	if err != nil {
 		return mobileLoadReply{}, err
@@ -616,6 +631,9 @@ func (active *mobileSubscription) project(event v4MobileFact) (*mobileNotificati
 		message, err := event.user(active.v4MobileTarget)
 		if err != nil {
 			return nil, err
+		}
+		if active.input != nil && message.ClientMessageID != "" {
+			message.ClientMessageID = active.input.projectedID(message.ClientMessageID, active.v4MobileTarget)
 		}
 		method, params = "event/message:user", mobileUserNotice{active.SessionID, message}
 	case "text":
